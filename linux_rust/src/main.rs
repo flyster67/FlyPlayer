@@ -72,7 +72,7 @@ struct AppState {
     search_gen: u64,
     pending_query: String,
     loaded_wallpaper_path: String,
-    art_cache: HashMap<String, (Image, Image, (u8, u8, u8))>,
+    art_cache: HashMap<String, (Image, (u8, u8, u8))>,
     volume_dirty: bool,
 }
 
@@ -169,10 +169,10 @@ fn apply_theme(
 fn track_to_item(
     t: &Track,
     is_fav: bool,
-    art_cache: &HashMap<String, (Image, Image, (u8, u8, u8))>,
+    art_cache: &HashMap<String, (Image, (u8, u8, u8))>,
 ) -> TrackItem {
     let cached_thumb = if !t.art_url.is_empty() {
-        art_cache.get(&t.art_url).map(|(thumb, _, _)| thumb.clone())
+        art_cache.get(&t.art_url).map(|(thumb, _)| thumb.clone())
     } else {
         None
     };
@@ -196,7 +196,7 @@ fn track_to_item(
 
 fn ensure_track_art(
     t: &Track,
-    art_cache: &mut HashMap<String, (Image, Image, (u8, u8, u8))>,
+    art_cache: &mut HashMap<String, (Image, (u8, u8, u8))>,
     art: &ArtManager,
 ) {
     if t.art_url.is_empty() || art_cache.contains_key(&t.art_url) {
@@ -204,8 +204,7 @@ fn ensure_track_art(
     }
     if let Some(res) = art.get_cached(&t.art_url) {
         let thumb = rgba_to_slint_image(&res.thumb_rgba, res.thumb_w, res.thumb_h);
-        let cover = rgba_to_slint_image(&res.cover_rgba, res.cover_w, res.cover_h);
-        art_cache.insert(res.url.clone(), (thumb, cover, res.ambient_rgb));
+        art_cache.insert(res.url.clone(), (thumb, res.ambient_rgb));
     } else {
         art.request(&t.art_url);
     }
@@ -229,7 +228,7 @@ fn current_ambient_rgb(state: &AppState) -> Option<(u8, u8, u8)> {
         .current_track
         .as_ref()
         .and_then(|t| state.art_cache.get(&t.art_url))
-        .map(|(_, _, rgb)| *rgb)
+        .map(|(_, rgb)| *rgb)
 }
 
 fn sync_settings_previews(ui: &AppWindow, cfg: &AppConfig) {
@@ -512,20 +511,12 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
     ui.set_duration_sec(track.duration.max(0) as f32);
     ui.set_duration_str(format_duration(track.duration).into());
 
+    ui.set_current_art(Image::default());
+    ui.set_current_has_art(false);
+    let ambient = current_ambient_rgb(state);
+    apply_theme(ui, &state.config, ambient, &mut state.loaded_wallpaper_path);
     if !track.art_url.is_empty() {
-        if let Some((_, cover, rgb)) = state.art_cache.get(&track.art_url) {
-            ui.set_current_art(cover.clone());
-            ui.set_current_has_art(true);
-            let rgb = *rgb;
-            apply_theme(ui, &state.config, Some(rgb), &mut state.loaded_wallpaper_path);
-        } else {
-            ui.set_current_has_art(false);
-            apply_theme(ui, &state.config, None, &mut state.loaded_wallpaper_path);
-            state.art.request(&track.art_url);
-        }
-    } else {
-        ui.set_current_has_art(false);
-        apply_theme(ui, &state.config, None, &mut state.loaded_wallpaper_path);
+        state.art.request_cover(&track.art_url);
     }
 
     if track.source != "Local" {
@@ -949,36 +940,41 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut state = rc.borrow_mut();
-                let thumb = rgba_to_slint_image(&res.thumb_rgba, res.thumb_w, res.thumb_h);
-                let cover = rgba_to_slint_image(&res.cover_rgba, res.cover_w, res.cover_h);
-                state.art_cache.insert(
-                    res.url.clone(),
-                    (thumb.clone(), cover.clone(), res.ambient_rgb),
-                );
+                if !res.thumb_rgba.is_empty() {
+                    let thumb = rgba_to_slint_image(&res.thumb_rgba, res.thumb_w, res.thumb_h);
+                    state
+                        .art_cache
+                        .insert(res.url.clone(), (thumb.clone(), res.ambient_rgb));
 
-                for i in 0..state.queue.len() {
-                    if state.queue[i].art_url == res.url {
-                        if let Some(mut row) = state.track_model.row_data(i) {
-                            row.art = thumb.clone();
-                            row.has_art = true;
-                            state.track_model.set_row_data(i, row);
+                    for i in 0..state.queue.len() {
+                        if state.queue[i].art_url == res.url {
+                            if let Some(mut row) = state.track_model.row_data(i) {
+                                row.art = thumb.clone();
+                                row.has_art = true;
+                                state.track_model.set_row_data(i, row);
+                            }
+                        }
+                    }
+
+                    if state.active_source == SourceMode::Playlists {
+                        let needs_refresh = state.storage.playlists().iter().any(|pl| {
+                            state.expanded_playlists.contains(&pl.id)
+                                && pl.tracks.iter().any(|t| t.art_url == res.url)
+                        });
+                        if needs_refresh {
+                            let q = ui.get_search_query().to_string();
+                            refresh_playlist_cards(&mut state, &ui, &q);
                         }
                     }
                 }
 
-                if state.active_source == SourceMode::Playlists {
-                    let needs_refresh = state.storage.playlists().iter().any(|pl| {
-                        state.expanded_playlists.contains(&pl.id)
-                            && pl.tracks.iter().any(|t| t.art_url == res.url)
-                    });
-                    if needs_refresh {
-                        let q = ui.get_search_query().to_string();
-                        refresh_playlist_cards(&mut state, &ui, &q);
-                    }
-                }
-
-                if let Some(cur) = &state.current_track {
-                    if cur.art_url == res.url {
+                if !res.cover_rgba.is_empty() {
+                    if state
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|cur| cur.art_url == res.url)
+                    {
+                        let cover = rgba_to_slint_image(&res.cover_rgba, res.cover_w, res.cover_h);
                         ui.set_current_art(cover);
                         ui.set_current_has_art(true);
                         let s = &mut *state;

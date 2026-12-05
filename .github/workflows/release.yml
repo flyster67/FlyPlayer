@@ -86,6 +86,13 @@ jobs:
       - name: Build release
         run: cargo build --release --manifest-path linux_rust/Cargo.toml
 
+      - name: Windows Memory Benchmark
+        shell: pwsh
+        run: |
+          Copy-Item "$env:MPV_LIB_DIR/libmpv-2.dll" 'linux_rust/target/release/'
+          python measure_runs.py --clean linux_rust/target/release/flyplayer.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows memory benchmark failed.' }
+
       - name: Download yt-dlp
         run: |
           Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile "$env:RUNNER_TEMP/yt-dlp.exe"

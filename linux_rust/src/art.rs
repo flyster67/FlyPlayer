@@ -1,7 +1,7 @@
 //! Asynchronous album art downloader, resizer, ambient color extractor, and disk/memory LRU cache.
 
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage};
+use image::{GenericImageView, ImageFormat, RgbaImage};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 const THUMB_SIZE: u32 = 46;
 const COVER_SIZE: u32 = 216;
-const MAX_MEMORY_ENTRIES: usize = 100;
+const MAX_MEMORY_ENTRIES: usize = 64;
 const WORKER_THREADS: usize = 3;
 const REQUEST_TIMEOUT_SECS: u64 = 5;
 const MAX_DOWNLOAD_BYTES: u64 = 15 * 1024 * 1024;
@@ -29,8 +29,15 @@ pub struct ArtResult {
     pub ambient_rgb: (u8, u8, u8),
 }
 
+struct CachedThumb {
+    thumb_rgba: Vec<u8>,
+    thumb_w: u32,
+    thumb_h: u32,
+    ambient_rgb: (u8, u8, u8),
+}
+
 struct ArtLruCache {
-    entries: Vec<(String, ArtResult)>,
+    entries: Vec<(String, CachedThumb)>,
     cap: usize,
 }
 
@@ -45,25 +52,42 @@ impl ArtLruCache {
     fn get(&mut self, url: &str) -> Option<ArtResult> {
         let idx = self.entries.iter().position(|(k, _)| k == url)?;
         let item = self.entries.remove(idx);
-        let res = item.1.clone();
+        let res = ArtResult {
+            url: item.0.clone(),
+            thumb_rgba: item.1.thumb_rgba.clone(),
+            thumb_w: item.1.thumb_w,
+            thumb_h: item.1.thumb_h,
+            cover_rgba: Vec::new(),
+            cover_w: 0,
+            cover_h: 0,
+            ambient_rgb: item.1.ambient_rgb,
+        };
         self.entries.push(item);
         Some(res)
     }
 
-    fn insert(&mut self, url: String, res: ArtResult) {
+    fn insert(&mut self, url: String, res: &ArtResult) {
         if let Some(idx) = self.entries.iter().position(|(k, _)| k == &url) {
             self.entries.remove(idx);
         } else if self.entries.len() >= self.cap {
             self.entries.remove(0);
         }
-        self.entries.push((url, res));
+        self.entries.push((
+            url,
+            CachedThumb {
+                thumb_rgba: res.thumb_rgba.clone(),
+                thumb_w: res.thumb_w,
+                thumb_h: res.thumb_h,
+                ambient_rgb: res.ambient_rgb,
+            },
+        ));
     }
 }
 
 pub struct ArtManager {
     cache: Arc<Mutex<ArtLruCache>>,
-    in_flight: Arc<Mutex<HashSet<String>>>,
-    tx: Option<mpsc::Sender<String>>,
+    in_flight: Arc<Mutex<HashSet<(String, bool)>>>,
+    tx: Option<mpsc::Sender<(String, bool)>>,
     on_art: Arc<dyn Fn(ArtResult) + Send + Sync>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -88,7 +112,7 @@ impl ArtManager {
     ) -> Self {
         let cache = Arc::new(Mutex::new(ArtLruCache::new(MAX_MEMORY_ENTRIES)));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<(String, bool)>();
         let rx = Arc::new(Mutex::new(rx));
 
         let agent = ureq::AgentBuilder::new()
@@ -109,23 +133,31 @@ impl ArtManager {
                     let Ok(guard) = rx_ref.lock() else { break };
                     guard.recv()
                 };
-                let Ok(url) = job else { break };
+                let Ok((url, include_cover)) = job else { break };
 
-                let result = load_from_disk(&cache_dir_ref, &url).or_else(|| {
+                let result = load_from_disk(&cache_dir_ref, &url, include_cover).or_else(|| {
                     let bytes = download_bytes(&agent_ref, &url)?;
-                    let decoded = process_image_bytes(&url, &bytes).ok()?;
+                    let decoded = process_image_bytes(&bytes).ok();
+                    drop(bytes);
+                    let decoded = decoded?;
                     save_to_disk(&cache_dir_ref, &url, &decoded.thumb, &decoded.cover);
-                    Some(decoded.result)
+                    Some(result_from_images(
+                        &url,
+                        decoded.thumb,
+                        include_cover.then_some(decoded.cover),
+                    ))
                 });
 
+                if let Some(art) = &result {
+                    if let Ok(mut guard) = cache_ref.lock() {
+                        guard.insert(url.clone(), art);
+                    }
+                }
                 if let Ok(mut guard) = in_flight_ref.lock() {
-                    guard.remove(&url);
+                    guard.remove(&(url, include_cover));
                 }
 
                 if let Some(art) = result {
-                    if let Ok(mut guard) = cache_ref.lock() {
-                        guard.insert(url, art.clone());
-                    }
                     on_art_ref(art);
                 }
             }));
@@ -157,18 +189,31 @@ impl ArtManager {
             (self.on_art)(cached);
             return;
         }
+        self.enqueue(key, false);
+    }
+
+    pub fn request_cover(&self, url: &str) {
+        self.enqueue(url, true);
+    }
+
+    fn enqueue(&self, url: &str, include_cover: bool) {
+        let key = url.trim();
+        if key.is_empty() {
+            return;
+        }
+        let job = (key.to_string(), include_cover);
         {
             let Ok(mut guard) = self.in_flight.lock() else {
                 return;
             };
-            if !guard.insert(key.to_string()) {
+            if !guard.insert(job.clone()) {
                 return;
             }
         }
         if let Some(tx) = &self.tx {
-            if tx.send(key.to_string()).is_err() {
+            if tx.send(job.clone()).is_err() {
                 if let Ok(mut guard) = self.in_flight.lock() {
-                    guard.remove(key);
+                    guard.remove(&job);
                 }
             }
         }
@@ -212,12 +257,11 @@ fn download_bytes(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
 }
 
 struct DecodedArt {
-    result: ArtResult,
     thumb: RgbaImage,
     cover: RgbaImage,
 }
 
-fn process_image_bytes(url: &str, bytes: &[u8]) -> Result<DecodedArt, String> {
+fn process_image_bytes(bytes: &[u8]) -> Result<DecodedArt, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("Image decode error: {e}"))?;
     let (w, h) = img.dimensions();
     let side = w.min(h);
@@ -228,23 +272,28 @@ fn process_image_bytes(url: &str, bytes: &[u8]) -> Result<DecodedArt, String> {
     let rgba = cropped.to_rgba8();
     let cover = image::imageops::resize(&rgba, COVER_SIZE, COVER_SIZE, FilterType::Triangle);
     let thumb = image::imageops::resize(&cover, THUMB_SIZE, THUMB_SIZE, FilterType::Triangle);
-    let ambient_rgb = extract_ambient_rgb(thumb.as_raw());
+    Ok(DecodedArt { thumb, cover })
+}
 
-    let result = ArtResult {
+fn result_from_images(url: &str, thumb: RgbaImage, cover: Option<RgbaImage>) -> ArtResult {
+    let ambient_rgb = extract_ambient_rgb(thumb.as_raw());
+    let (cover_rgba, cover_w, cover_h) = cover
+        .map(|cover| {
+            let (w, h) = cover.dimensions();
+            (cover.into_raw(), w, h)
+        })
+        .unwrap_or_default();
+
+    ArtResult {
         url: url.to_string(),
-        thumb_rgba: thumb.as_raw().clone(),
         thumb_w: thumb.width(),
         thumb_h: thumb.height(),
-        cover_rgba: cover.as_raw().clone(),
-        cover_w: cover.width(),
-        cover_h: cover.height(),
+        thumb_rgba: thumb.into_raw(),
+        cover_rgba,
+        cover_w,
+        cover_h,
         ambient_rgb,
-    };
-    Ok(DecodedArt {
-        result,
-        thumb,
-        cover,
-    })
+    }
 }
 
 fn url_hash(url: &str) -> u64 {
@@ -278,13 +327,14 @@ fn write_png_atomic(path: &Path, img: &RgbaImage) {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
-    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let tmp = parent.join(format!(
+        ".{name}.tmp.{}.{:?}",
+        std::process::id(),
+        thread::current().id(),
+    ));
     let Ok(file) = File::create(&tmp) else { return };
     let mut writer = BufWriter::new(file);
-    if DynamicImage::ImageRgba8(img.clone())
-        .write_to(&mut writer, ImageFormat::Png)
-        .is_ok()
-    {
+    if img.write_to(&mut writer, ImageFormat::Png).is_ok() {
         drop(writer);
         let _ = fs::rename(&tmp, path);
     } else {
@@ -293,34 +343,27 @@ fn write_png_atomic(path: &Path, img: &RgbaImage) {
     }
 }
 
-fn load_from_disk(dir: &Path, url: &str) -> Option<ArtResult> {
+fn load_from_disk(dir: &Path, url: &str, include_cover: bool) -> Option<ArtResult> {
     let (thumb_path, cover_path) = cache_paths(dir, url);
-    let thumb_bytes = fs::read(&thumb_path).ok()?;
-    let cover_bytes = fs::read(&cover_path).ok()?;
-    let thumb = image::load_from_memory_with_format(&thumb_bytes, ImageFormat::Png)
-        .ok()?
-        .to_rgba8();
-    let cover = image::load_from_memory_with_format(&cover_bytes, ImageFormat::Png)
-        .ok()?
-        .to_rgba8();
-
-    if thumb.dimensions() != (THUMB_SIZE, THUMB_SIZE)
-        || cover.dimensions() != (COVER_SIZE, COVER_SIZE)
-    {
+    let (path, size) = if include_cover {
+        (cover_path, COVER_SIZE)
+    } else {
+        (thumb_path, THUMB_SIZE)
+    };
+    let rgba = image::open(path).ok()?.into_rgba8();
+    if rgba.dimensions() != (size, size) {
         return None;
     }
 
-    let ambient_rgb = extract_ambient_rgb(thumb.as_raw());
-    Some(ArtResult {
-        url: url.to_string(),
-        thumb_w: thumb.width(),
-        thumb_h: thumb.height(),
-        thumb_rgba: thumb.into_raw(),
-        cover_w: cover.width(),
-        cover_h: cover.height(),
-        cover_rgba: cover.into_raw(),
-        ambient_rgb,
-    })
+    let (thumb, cover) = if include_cover {
+        (
+            image::imageops::resize(&rgba, THUMB_SIZE, THUMB_SIZE, FilterType::Triangle),
+            Some(rgba),
+        )
+    } else {
+        (rgba, None)
+    };
+    Some(result_from_images(url, thumb, cover))
 }
 
 pub(crate) fn extract_ambient_rgb(rgba: &[u8]) -> (u8, u8, u8) {
@@ -420,7 +463,7 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgba;
+    use image::{DynamicImage, Rgba};
     use std::io::Cursor;
 
     #[test]
@@ -444,8 +487,8 @@ mod tests {
             .expect("encode test PNG");
 
         let url = "https://example.com/test_cover.png";
-        let decoded = process_image_bytes(url, &png_bytes).expect("decode and resize");
-        let art = decoded.result;
+        let decoded = process_image_bytes(&png_bytes).expect("decode and resize");
+        let art = result_from_images(url, decoded.thumb.clone(), Some(decoded.cover.clone()));
 
         assert_eq!(art.thumb_w, THUMB_SIZE);
         assert_eq!(art.thumb_h, THUMB_SIZE);
@@ -465,16 +508,57 @@ mod tests {
         );
 
         // Verify disk PNG roundtrip preserves dimensions and ambient RGB.
-        let tmp_dir = std::env::temp_dir().join(format!("flyplayer_art_test_{}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("flyplayer_art_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         save_to_disk(&tmp_dir, url, &decoded.thumb, &decoded.cover);
-        let reloaded = load_from_disk(&tmp_dir, url).expect("reload PNGs from disk");
+        let (_, cover_path) = cache_paths(&tmp_dir, url);
+        fs::remove_file(&cover_path).expect("remove cover for thumb-only cache hit");
+        let reloaded_thumb = load_from_disk(&tmp_dir, url, false).expect("reload thumb from disk");
+        write_png_atomic(&cover_path, &decoded.cover);
+        let (thumb_path, _) = cache_paths(&tmp_dir, url);
+        fs::remove_file(thumb_path).expect("remove thumb for cover-only cache hit");
+        let reloaded_cover = load_from_disk(&tmp_dir, url, true).expect("reload cover from disk");
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        assert_eq!(reloaded.thumb_w, THUMB_SIZE);
-        assert_eq!(reloaded.cover_w, COVER_SIZE);
-        assert_eq!(reloaded.thumb_rgba, art.thumb_rgba);
-        assert_eq!(reloaded.cover_rgba, art.cover_rgba);
-        assert_eq!(reloaded.ambient_rgb, art.ambient_rgb);
+        assert_eq!(reloaded_thumb.thumb_w, THUMB_SIZE);
+        assert_eq!(reloaded_thumb.cover_w, 0);
+        assert_eq!(reloaded_thumb.cover_h, 0);
+        assert!(reloaded_thumb.cover_rgba.is_empty());
+        assert_eq!(reloaded_cover.cover_w, COVER_SIZE);
+        assert_eq!(reloaded_thumb.thumb_rgba, art.thumb_rgba);
+        assert_eq!(reloaded_cover.cover_rgba, art.cover_rgba);
+        assert_eq!(reloaded_thumb.ambient_rgb, art.ambient_rgb);
+    }
+
+    #[test]
+    fn lru_cache_caps_at_64_and_returns_thumbnails_only() {
+        let mut cache = ArtLruCache::new(MAX_MEMORY_ENTRIES);
+        let thumb_rgba = vec![7; (THUMB_SIZE * THUMB_SIZE * 4) as usize];
+        for i in 0..=MAX_MEMORY_ENTRIES {
+            cache.insert(
+                format!("url-{i}"),
+                &ArtResult {
+                    url: format!("url-{i}"),
+                    thumb_rgba: thumb_rgba.clone(),
+                    thumb_w: THUMB_SIZE,
+                    thumb_h: THUMB_SIZE,
+                    cover_rgba: vec![9; (COVER_SIZE * COVER_SIZE * 4) as usize],
+                    cover_w: COVER_SIZE,
+                    cover_h: COVER_SIZE,
+                    ambient_rgb: (1, 2, 3),
+                },
+            );
+        }
+
+        assert_eq!(cache.entries.len(), 64);
+        assert!(cache.get("url-0").is_none());
+        let cached = cache.get("url-1").expect("entry remains cached");
+        assert_eq!(cached.thumb_rgba, thumb_rgba);
+        assert_eq!(cached.thumb_w, THUMB_SIZE);
+        assert_eq!(cached.thumb_h, THUMB_SIZE);
+        assert!(cached.cover_rgba.is_empty());
+        assert_eq!((cached.cover_w, cached.cover_h), (0, 0));
+        assert_eq!(cached.ambient_rgb, (1, 2, 3));
     }
 }
