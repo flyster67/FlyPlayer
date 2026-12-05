@@ -43,13 +43,39 @@ jobs:
           $mpvDir = Join-Path $env:RUNNER_TEMP 'mpv'
           New-Item -ItemType Directory -Path $mpvDir -Force | Out-Null
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
-          7z e $archive "-o$mpvDir" -r 'libmpv-2.dll' 'mpv.def' -y
+          7z x $archive "-o$mpvDir" -y
           if ($LASTEXITCODE -ne 0) { throw 'Failed to extract libmpv.' }
-          if (-not (Test-Path "$mpvDir/libmpv-2.dll") -or -not (Test-Path "$mpvDir/mpv.def")) {
-            throw 'The mpv archive is missing libmpv-2.dll or mpv.def.'
+
+          $dll = Get-ChildItem -LiteralPath $mpvDir -Recurse -File -Filter 'libmpv-2.dll' | Select-Object -First 1
+          if (-not $dll) { throw 'The mpv archive is missing libmpv-2.dll.' }
+          $dllPath = Join-Path $mpvDir 'libmpv-2.dll'
+          $libPath = Join-Path $mpvDir 'mpv.lib'
+          if ($dll.FullName -ne $dllPath) {
+            Copy-Item -LiteralPath $dll.FullName -Destination $dllPath
           }
-          lib.exe "/def:$mpvDir/mpv.def" "/out:$mpvDir/mpv.lib" /machine:x64
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to generate mpv.lib.' }
+
+          $def = Get-ChildItem -LiteralPath $mpvDir -Recurse -File -Filter '*.def' | Select-Object -First 1
+          $importLib = Get-ChildItem -LiteralPath $mpvDir -Recurse -File -Filter 'mpv.lib' | Select-Object -First 1
+          if (-not $def -and -not $importLib) {
+            # Archives with only a MinGW .dll.a also need an MSVC import library.
+            $dump = dumpbin.exe /EXPORTS $dllPath
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to read libmpv exports.' }
+            $exports = @($dump | ForEach-Object {
+              if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') { $Matches[1] }
+            })
+            if ($exports.Count -eq 0) { throw 'No named exports found in libmpv-2.dll.' }
+            $defPath = Join-Path $mpvDir 'mpv.def'
+            @('LIBRARY libmpv-2.dll', 'EXPORTS') + $exports | Set-Content -LiteralPath $defPath -Encoding ascii
+            $def = Get-Item -LiteralPath $defPath
+          }
+
+          if ($def) {
+            lib.exe "/def:$($def.FullName)" "/out:$libPath" /machine:x64
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to generate mpv.lib.' }
+          } elseif ($importLib.FullName -ne $libPath) {
+            Copy-Item -LiteralPath $importLib.FullName -Destination $libPath
+          }
+          if (-not (Test-Path -LiteralPath $libPath -PathType Leaf)) { throw 'mpv.lib was not prepared.' }
 
           "MPV_LIB_DIR=$mpvDir" >> $env:GITHUB_ENV
           $mpvDir >> $env:GITHUB_PATH
