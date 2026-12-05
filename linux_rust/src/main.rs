@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod art;
 mod cache;
 mod config;
@@ -35,7 +37,8 @@ use crate::playlist_share::ExtractedPlaylist;
 use crate::search::{SearchEvent, SearchManager};
 use crate::storage::Storage;
 use crate::types::{
-    format_duration, manual_next_index, manual_prev_index, Playlist, RepeatMode, SourceMode, Track,
+    format_duration, hide_window, manual_next_index, manual_prev_index, Playlist, RepeatMode,
+    SourceMode, Track,
 };
 
 slint::include_modules!();
@@ -670,7 +673,9 @@ fn make_search_callback(
 
 fn read_clipboard_text() -> Option<String> {
     let try_cmd = |bin: &str, args: &[&str]| -> Option<String> {
-        let out = Command::new(bin).args(args).output().ok()?;
+        let mut cmd = Command::new(bin);
+        hide_window(&mut cmd);
+        let out = cmd.args(args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -681,7 +686,23 @@ fn read_clipboard_text() -> Option<String> {
             Some(text)
         }
     };
-    try_cmd("wl-paste", &["--no-newline"]).or_else(|| try_cmd("xclip", &["-o", "-selection", "clipboard"]))
+    #[cfg(unix)]
+    {
+        try_cmd("wl-paste", &["--no-newline"])
+            .or_else(|| try_cmd("xclip", &["-o", "-selection", "clipboard"]))
+    }
+    #[cfg(windows)]
+    {
+        try_cmd(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Clipboard -Raw",
+            ],
+        )
+    }
 }
 
 fn rewrite_track_path(track: &mut Track, old_path: &str, new_path: &str, new_title: &str) -> bool {

@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Prepare libmpv
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{
+            Accept = 'application/vnd.github+json'
+            Authorization = "Bearer $env:GH_TOKEN"
+          }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $headers
+          $assets = @($release.assets | Where-Object { $_.name -like 'mpv-dev-x86_64-*.7z' })
+          $asset = $assets | Where-Object { $_.name -like 'mpv-dev-x86_64-20*.7z' } | Select-Object -First 1
+          if (-not $asset) { $asset = $assets | Select-Object -First 1 }
+          if (-not $asset) { throw 'No x86_64 mpv development archive found in the latest release.' }
+
+          $archive = Join-Path $env:RUNNER_TEMP 'mpv.7z'
+          $mpvDir = Join-Path $env:RUNNER_TEMP 'mpv'
+          New-Item -ItemType Directory -Path $mpvDir -Force | Out-Null
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          7z e $archive "-o$mpvDir" -r 'libmpv-2.dll' 'mpv.def' -y
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract libmpv.' }
+          if (-not (Test-Path "$mpvDir/libmpv-2.dll") -or -not (Test-Path "$mpvDir/mpv.def")) {
+            throw 'The mpv archive is missing libmpv-2.dll or mpv.def.'
+          }
+          lib.exe "/def:$mpvDir/mpv.def" "/out:$mpvDir/mpv.lib" /machine:x64
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to generate mpv.lib.' }
+
+          "MPV_LIB_DIR=$mpvDir" >> $env:GITHUB_ENV
+          $mpvDir >> $env:GITHUB_PATH
+
+      - name: Test
+        run: cargo test --manifest-path linux_rust/Cargo.toml
+
+      - name: Build release
+        run: cargo build --release --manifest-path linux_rust/Cargo.toml
+
+      - name: Download yt-dlp
+        run: |
+          Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile "$env:RUNNER_TEMP/yt-dlp.exe"
+
+      - name: Package Windows release
+        run: |
+          $packageDir = Join-Path $env:RUNNER_TEMP 'FlyPlayer-windows-x86_64'
+          New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
+          Copy-Item 'linux_rust/target/release/flyplayer.exe' $packageDir
+          Copy-Item "$env:MPV_LIB_DIR/libmpv-2.dll" $packageDir
+          Copy-Item "$env:RUNNER_TEMP/yt-dlp.exe" $packageDir
+          Copy-Item 'linux/config.config' $packageDir
+          @'
+          FlyPlayer for Windows 10/11 (x86_64)
+
+          Extract this ZIP, then double-click flyplayer.exe.
+          Install ffmpeg on PATH for .mp4 -> .mp3 export or TikTok MP3 transcoding.
+          '@ | Set-Content -Path "$packageDir/WINDOWS_README.txt" -Encoding utf8
+          Compress-Archive -Path "$packageDir/*" -DestinationPath 'FlyPlayer-windows-x86_64.zip'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlyPlayer-windows-x86_64
+          path: FlyPlayer-windows-x86_64.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: FlyPlayer-windows-x86_64.zip

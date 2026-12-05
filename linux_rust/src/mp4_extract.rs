@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::types::Track;
+use crate::types::{hide_window, Track};
 
 const STDERR_CAP: usize = 4096;
 
@@ -80,7 +80,9 @@ fn extract_mp3(input: &Path) -> Result<PathBuf, String> {
 pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, String> {
     let (part_path, final_path) = part_and_final_paths(input)?;
 
-    let mut child = match Command::new(ffmpeg_bin)
+    let mut command = Command::new(ffmpeg_bin);
+    hide_window(&mut command);
+    let mut child = match command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(input)
         .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])
@@ -202,7 +204,11 @@ mod tests {
         let (part, final_path) = part_and_final_paths(&input).unwrap();
         fs::write(&part, b"stale partial output").unwrap();
 
-        let error = extract_mp3_with_bin("sh", &input).unwrap_err();
+        #[cfg(unix)]
+        let bin = "sh";
+        #[cfg(windows)]
+        let bin = "where.exe";
+        let error = extract_mp3_with_bin(bin, &input).unwrap_err();
         assert!(error.contains("MP3 extraction failed"));
         assert!(!part.exists());
         assert!(!final_path.exists());

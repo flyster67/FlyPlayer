@@ -117,6 +117,7 @@ impl LocalIndex {
     }
 }
 
+#[cfg(unix)]
 pub fn default_music_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_MUSIC_DIR") {
         let p = PathBuf::from(xdg);
@@ -132,6 +133,14 @@ pub fn default_music_dir() -> PathBuf {
         return PathBuf::from(home);
     }
     PathBuf::from(".")
+}
+
+#[cfg(windows)]
+pub fn default_music_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .filter(|path| !path.is_empty())
+        .map(|home| PathBuf::from(home).join("Music"))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn track_from_local_path(path: &Path) -> Track {
@@ -255,6 +264,7 @@ pub fn scan_folder(root: &Path) -> Vec<Track> {
     tracks
 }
 
+#[cfg(unix)]
 fn run_dialog(cmds: Vec<(&str, Vec<String>, Option<&Path>)>) -> Option<PathBuf> {
     for (bin, args, cwd) in cmds {
         let mut cmd = std::process::Command::new(bin);
@@ -275,6 +285,7 @@ fn run_dialog(cmds: Vec<(&str, Vec<String>, Option<&Path>)>) -> Option<PathBuf> 
     None
 }
 
+#[cfg(unix)]
 pub fn pick_folder_dialog(start_dir: &Path) -> Option<PathBuf> {
     run_dialog(vec![
         (
@@ -297,6 +308,7 @@ pub fn pick_folder_dialog(start_dir: &Path) -> Option<PathBuf> {
     ])
 }
 
+#[cfg(unix)]
 pub fn pick_image_dialog(start_dir: &Path) -> Option<PathBuf> {
     run_dialog(vec![
         (
@@ -318,6 +330,53 @@ pub fn pick_image_dialog(start_dir: &Path) -> Option<PathBuf> {
             None,
         ),
     ])
+}
+
+#[cfg(windows)]
+fn run_windows_dialog(script: &str, start_dir: &Path) -> Option<PathBuf> {
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         Add-Type -AssemblyName System.Windows.Forms; {script}"
+    );
+    let mut command = std::process::Command::new("powershell");
+    crate::types::hide_window(&mut command);
+    let output = command
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .env("FLYPLAYER_DIALOG_START_DIR", start_dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[cfg(windows)]
+pub fn pick_folder_dialog(start_dir: &Path) -> Option<PathBuf> {
+    run_windows_dialog(
+        "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $dialog.Description = 'Select Music Folder'; \
+         $dialog.SelectedPath = $env:FLYPLAYER_DIALOG_START_DIR; \
+         if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+             [Console]::Write($dialog.SelectedPath) \
+         }; $dialog.Dispose()",
+        start_dir,
+    )
+}
+
+#[cfg(windows)]
+pub fn pick_image_dialog(start_dir: &Path) -> Option<PathBuf> {
+    run_windows_dialog(
+        "$dialog = New-Object System.Windows.Forms.OpenFileDialog; \
+         $dialog.Title = 'Select Wallpaper Image'; \
+         $dialog.InitialDirectory = $env:FLYPLAYER_DIALOG_START_DIR; \
+         $dialog.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp'; \
+         if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+             [Console]::Write($dialog.FileName) \
+         }; $dialog.Dispose()",
+        start_dir,
+    )
 }
 
 #[cfg(test)]

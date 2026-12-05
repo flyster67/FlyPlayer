@@ -103,8 +103,11 @@ impl AudioEngine {
         F: Fn() + Send + Sync + 'static,
     {
         unsafe {
-            let c_locale = CString::new("C").unwrap();
-            libc::setlocale(libc::LC_NUMERIC, c_locale.as_ptr());
+            #[cfg(unix)]
+            {
+                let c_locale = CString::new("C").unwrap();
+                libc::setlocale(libc::LC_NUMERIC, c_locale.as_ptr());
+            }
 
             let ctx = mpv_create();
             if ctx.is_null() {

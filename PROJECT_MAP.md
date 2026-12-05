@@ -11,6 +11,7 @@
 | **Active codebase** | `linux_rust/` | Rust + Slint + libmpv. Single binary. |
 | **Build output** | `linux/flyplayer` | Release binary copied from `linux_rust/target/release/flyplayer` |
 | **Symlink** | `linux/flyplayer-linux` | Created by `make all` |
+| **Windows release** | `.github/workflows/release.yml` | Manual dispatch or `v*` tags; MSVC x86_64 ZIP artifact, attached to GitHub Releases on tags. |
 | **Vendored patch** | `linux_rust/vendor/softbuffer/` | `Cargo.toml` → `[patch.crates-io] softbuffer = { path = "vendor/softbuffer" }` |
 | **Argb8888 patch file** | `linux_rust/vendor/softbuffer/src/backends/wayland/buffer.rs` | Lines 102, 142: `wl_shm::Format::Argb8888` (not `Xrgb8888`) — enables per-pixel alpha for Wayland transparency |
 | **Legacy backup** | `linux_baseline/` | **DO NOT EDIT.** Qt6/C++ reference. No build targets. |
@@ -32,7 +33,7 @@
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
 | `linux_rust/Cargo.toml` | Package manifest (`flyplayer 0.2.0`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level=3`, `lto=thin`, `codegen-units=1`, `strip=true`. | — | — |
-| `linux_rust/build.rs` | Build script: links `libmpv` (`cargo:rustc-link-lib=mpv`), compiles `ui/app.slint` via `slint_build::compile`. | — | Runs at build time |
+| `linux_rust/build.rs` | Build script: links `libmpv` (`cargo:rustc-link-lib=mpv`), uses `MPV_LIB_DIR` for Windows import-library search, compiles `ui/app.slint` via `slint_build::compile`. | — | Runs at build time |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop. Contains `AppState` struct, `GLOBAL_STATE` thread-local, `generate_frosted_grain_image()`, `apply_theme()`, `play_track_at()`, `spawn_search()`, `spawn_local_scan()`, `spawn_startup_prefetch()`, `flush_dirty_volume()`, settings modal helpers. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread::spawn` for search/local-scan/prefetch. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/types.rs` | Shared domain types. | `SourceMode` (YouTube/SoundCloud/Local/Favorites/Playlists), `RepeatMode` (Off/All/One), `Track` (serde, `identity_eq`, `key`), `Playlist`, `format_duration()` | Pure. No I/O. |
 | `linux_rust/src/mpv_ffi.rs` | Raw `extern "C"` bindings to libmpv. Wakeup-callback event loop. | `AudioEngine` (`new`, `play`, `toggle_play_pause`, `resolve_file_loaded_autoplay`, `stop`, `seek_absolute`, `seek_relative`, `set_volume`, `cycle_repeat`, `drain_events`), `MpvUpdate` enum, `wakeup_trampoline` | `mpv_set_wakeup_callback` → `Arc<dyn Fn()>` → `slint::invoke_from_event_loop`. **Zero CPU at idle.** `AudioEngine` stores `autoplay_on_load` flag; `resolve_file_loaded_autoplay()` gates pause-during-load. All `EOF` events emit `MpvUpdate::TrackFinished` for `main.rs` repeat handling. |
@@ -117,6 +118,13 @@
 - **`mark_synced()`**: called after `AppConfig::save()` to update mtime, preventing self-reload.
 - **Settings modal guard** (`main.rs:1585`): when `show-settings-modal` is true, poll is skipped entirely.
 - `AppConfig::save()` writes via atomic tmp+rename.
+
+### Windows Portability Shims
+
+- `#[cfg(windows)]` branches preserve Unix behavior: `config.rs` and `storage.rs` use `%APPDATA%/flyplayer` for config, volume, favorites, and playlists; `cache.rs`, `art.rs`, and TikTok storage use `%LOCALAPPDATA%/flyplayer`; `local.rs` defaults to `%USERPROFILE%/Music`.
+- `local.rs` uses PowerShell/Windows Forms folder and image pickers; clipboard access uses PowerShell `Get-Clipboard` (`main.rs`) and `clip` (`playlist_share.rs`).
+- `discord_rpc.rs` connects to Windows named pipes (`\\.\pipe\discord-ipc-{0..9}`) instead of Unix sockets. `tiktok.rs` cancels Windows children with `taskkill`; `mpv_ffi.rs` keeps the locale shim Unix-only.
+- `main.rs` selects the Windows GUI subsystem; `types.rs::hide_window()` sets `CREATE_NO_WINDOW` for helper processes (no-op elsewhere). `build.rs` reads `MPV_LIB_DIR` for the generated MSVC `mpv.lib`.
 
 ---
 
@@ -237,6 +245,12 @@ python3 measure_runs.py linux/flyplayer
 linux/flyplayer
 ```
 
+### Windows Release Workflow
+
+`.github/workflows/release.yml` runs on `windows-latest` for manual dispatch and `v*` tag pushes. It installs stable Rust/MSVC, downloads the latest shinchiro mpv development archive (preferring non-v3 x86_64), extracts `libmpv-2.dll`/`mpv.def`, generates `mpv.lib`, and exports `MPV_LIB_DIR` plus the DLL directory on PATH before Cargo tests and the release build.
+
+It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.config`, and `WINDOWS_README.txt` into `FlyPlayer-windows-x86_64.zip`. Every run uploads an artifact; `v*` tags also create/update a GitHub Release with the ZIP. Optional `ffmpeg` on PATH enables MP4→MP3 export and TikTok MP3 transcoding. `README.md` links to releases for Windows 10/11 and source-build instructions for Linux.
+
 ### Maintenance Rule
 
 > **When any file, schema, or callback changes**, update this `PROJECT_MAP.md` using **Sonnet 4.6**
@@ -245,6 +259,7 @@ linux/flyplayer
 
 ### Documentation update — 2026-12-05
 
-- `README.md` documents the Rust/Wayland build, features, configuration, Discord setup, and GPL v3 license. `.gitignore` excludes legacy `linux/*.cpp`, `linux/*.h`, `linux/verify_all.py`, `linux/tests/`, and `/tests/` (root only); `linux/Makefile` builds Rust only.
-- The README labels the user-supplied 56.08 MB Rust / 85.80 MB Qt6 comparison as reported; no raw measurement log was found. The recorded 56.62 MB result in §1 is retained. No build or benchmark was re-run for these documentation changes.
+- `README.md` documents the Windows/Linux downloads, Rust/Wayland build, features, configuration, Discord setup, and GPL v3 license. `.gitignore` excludes legacy `linux/*.cpp`, `linux/*.h`, `linux/verify_all.py`, `linux/tests/`, and `/tests/` (root only); `linux/Makefile` builds Rust only.
+- The README labels the user-supplied 56.08 MB Rust / 85.80 MB Qt6 comparison as reported; no raw measurement log was found. The recorded 56.62 MB result in §1 is retained. No release build or benchmark was run for these documentation changes.
 - The requested header/Discord asset path is `linux_rust/assets/flyplayer_icon.png`; the asset is currently absent.
+- Windows `#[cfg(windows)]` shims and `.github/workflows/release.yml` are documented above. Local Linux `cargo test --manifest-path linux_rust/Cargo.toml` passed (94 tests); the Windows workflow was not run locally.

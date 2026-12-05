@@ -171,12 +171,18 @@ impl AppConfig {
         }
     }
 
-    /// Returns the configured TikTok directory or the XDG data default.
+    /// Returns the configured TikTok directory or the platform data default.
     #[allow(dead_code)]
     pub fn resolved_tiktok_dir(&self) -> PathBuf {
         if !self.tiktok_dir.is_empty() {
             return PathBuf::from(&self.tiktok_dir);
         }
+        #[cfg(windows)]
+        let base = env::var_os("LOCALAPPDATA")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(unix)]
         let base = env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty())
@@ -252,6 +258,12 @@ pub fn save_volume_to(path: &Path, scalar: f32) -> io::Result<()> {
 }
 
 fn volume_config_path() -> PathBuf {
+    #[cfg(windows)]
+    let base = env::var_os("APPDATA")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(unix)]
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
@@ -260,6 +272,7 @@ fn volume_config_path() -> PathBuf {
 }
 
 /// Finds an existing config file, or creates a default one.
+#[cfg(unix)]
 pub fn find_config_path() -> PathBuf {
     let candidates = [
         PathBuf::from("config.config"),
@@ -295,6 +308,22 @@ pub fn find_config_path() -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+pub fn find_config_path() -> PathBuf {
+    user_config_path()
+}
+
+#[cfg(windows)]
+fn user_config_path() -> PathBuf {
+    env::var_os("APPDATA")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("flyplayer")
+        .join("config.config")
+}
+
+#[cfg(unix)]
 fn user_config_path() -> PathBuf {
     env::var_os("HOME")
         .map(PathBuf::from)
@@ -302,6 +331,7 @@ fn user_config_path() -> PathBuf {
         .join(".config/flyplayer/config.config")
 }
 
+#[cfg(unix)]
 fn write_default(path: &Path) -> io::Result<()> {
     AppConfig::default().save(path)
 }
@@ -578,6 +608,27 @@ mod tests {
 
         let default = AppConfig::default().resolved_tiktok_dir();
         assert!(default.ends_with("flyplayer/tiktok"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_paths_use_app_data() {
+        let roaming = env::var_os("APPDATA")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("flyplayer");
+        let local = env::var_os("LOCALAPPDATA")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("flyplayer");
+        assert_eq!(find_config_path(), roaming.join("config.config"));
+        assert_eq!(volume_config_path(), roaming.join("volume"));
+        assert_eq!(
+            AppConfig::default().resolved_tiktok_dir(),
+            local.join("tiktok")
+        );
     }
 
     #[test]

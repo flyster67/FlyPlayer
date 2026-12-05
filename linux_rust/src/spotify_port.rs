@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::search::parse_track_json;
-use crate::types::Track;
+use crate::types::{hide_window, Track};
 
 const SPOTIFY_ID_LEN: usize = 22;
 pub const UNSUPPORTED_SPOTIFY_MSG: &str =
@@ -503,7 +503,9 @@ fn best_match(target: &SpotifyTrack, candidates: Vec<Candidate>) -> Option<Track
 /// Runs a flat yt-dlp search and turns each JSON line into a candidate.
 #[allow(dead_code)]
 pub fn run_yt_dlp_search(query: &str, source_str: &str) -> Vec<Candidate> {
-    let Ok(output) = Command::new("yt-dlp")
+    let mut command = Command::new("yt-dlp");
+    hide_window(&mut command);
+    let Ok(output) = command
         .args([
             "--flat-playlist",
             "-j",

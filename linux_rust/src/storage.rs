@@ -24,8 +24,14 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Uses `$XDG_CONFIG_HOME/flyplayer` or `~/.config/flyplayer`.
+    /// Uses the platform configuration directory for favorites and playlists.
     pub fn new_default() -> Self {
+        #[cfg(windows)]
+        let base = env::var_os("APPDATA")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(unix)]
         let base = match env::var_os("XDG_CONFIG_HOME") {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => env::var_os("HOME")

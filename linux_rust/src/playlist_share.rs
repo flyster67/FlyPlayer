@@ -205,10 +205,18 @@ pub fn resolve_decoded_playlist(
     }
 }
 
-/// Pipes `text` into `wl-copy` via stdin. Returns true when it exits successfully.
+/// Pipes UTF-8 text into the platform clipboard command via stdin.
 #[allow(dead_code)]
 pub fn copy_to_clipboard(text: &str) -> bool {
-    let Ok(mut child) = Command::new("wl-copy")
+    #[cfg(unix)]
+    let mut command = Command::new("wl-copy");
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("clip");
+        crate::types::hide_window(&mut command);
+        command
+    };
+    let Ok(mut child) = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

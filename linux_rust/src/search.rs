@@ -1,6 +1,6 @@
 //! Streaming yt-dlp search engine and stream URL resolver.
 
-use crate::types::{SourceMode, Track};
+use crate::types::{hide_window, SourceMode, Track};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
@@ -293,6 +293,7 @@ fn run_yt_dlp_stage(
     let end_s = end.to_string();
 
     let mut cmd = Command::new("yt-dlp");
+    hide_window(&mut cmd);
     cmd.env("PYTHONUNBUFFERED", "1")
         .args([
             "--lazy-playlist",
@@ -635,7 +636,9 @@ pub fn resolve_stream_url(url: &str) -> Result<String, String> {
         return Err("Empty track URL".to_string());
     }
 
-    let output = Command::new("yt-dlp")
+    let mut cmd = Command::new("yt-dlp");
+    hide_window(&mut cmd);
+    let output = cmd
         .args([
             "-g",
             "--no-playlist",
@@ -674,7 +677,9 @@ pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
         SourceMode::YouTube.as_str()
     };
 
-    let output = Command::new("yt-dlp")
+    let mut cmd = Command::new("yt-dlp");
+    hide_window(&mut cmd);
+    let output = cmd
         .args([
             "--lazy-playlist",
             "--flat-playlist",

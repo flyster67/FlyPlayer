@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+pub(crate) fn hide_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(cmd, 0x08000000); // CREATE_NO_WINDOW
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceMode {
     YouTube = 0,
@@ -137,6 +144,26 @@ pub fn format_duration(total_seconds: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hide_window_preserves_command_settings() {
+        let mut cmd = std::process::Command::new("yt-dlp");
+        cmd.args(["--no-playlist", "https://example.test/song"])
+            .env("PYTHONUNBUFFERED", "1");
+        hide_window(&mut cmd);
+        assert_eq!(cmd.get_program(), "yt-dlp");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["--no-playlist", "https://example.test/song"]
+        );
+        assert_eq!(
+            cmd.get_envs().collect::<Vec<_>>(),
+            [(
+                std::ffi::OsStr::new("PYTHONUNBUFFERED"),
+                Some(std::ffi::OsStr::new("1"))
+            )]
+        );
+    }
 
     #[test]
     fn repeat_mode_cycles() {

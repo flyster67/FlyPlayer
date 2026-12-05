@@ -4,9 +4,12 @@
 //! configured. Disabled, unconfigured, paused and stopped states park the
 //! worker on its channel, so they cost no idle CPU.
 
+#[cfg(unix)]
 use std::env;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -19,6 +22,11 @@ use serde_json::{json, Value};
 use crate::config::AppConfig;
 use crate::types::Track;
 
+#[cfg(unix)]
+type IpcStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+
 pub const STATE_OFF: u8 = 0;
 pub const STATE_WAITING: u8 = 1;
 pub const STATE_CONNECTED: u8 = 2;
@@ -27,6 +35,7 @@ const DEFAULT_ICON_KEY: &str = "flyplayer_icon";
 const MAX_FIELD_BYTES: usize = 128;
 const MAX_URL_BYTES: usize = 512;
 const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
+#[cfg(any(unix, test))]
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const RETRY_DELAYS: [Duration; 3] = [
@@ -150,7 +159,7 @@ fn fingerprint(snapshot: &PlaybackSnapshot) -> Fingerprint {
 
 fn run_worker(client_id: String, rx: Receiver<Message>, state: Arc<AtomicU8>) {
     let (mut stream, mut latest, mut wake_at): (
-        Option<UnixStream>,
+        Option<IpcStream>,
         Option<PlaybackSnapshot>,
         Option<Instant>,
     ) = (None, None, None);
@@ -239,17 +248,21 @@ fn schedule_retry(retry: &mut usize, wake_at: &mut Option<Instant>) {
     *wake_at = Some(Instant::now() + delay);
 }
 
-fn connect(client_id: &str, buf: &mut Vec<u8>) -> io::Result<UnixStream> {
+fn connect(client_id: &str, buf: &mut Vec<u8>) -> io::Result<IpcStream> {
     let mut stream = connect_socket()?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    #[cfg(unix)]
+    {
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    }
     let payload = json!({"v": 1, "client_id": client_id}).to_string();
     send_frame(&mut stream, buf, OP_HANDSHAKE, payload.as_bytes())?;
     let _ = drain_reply(&mut stream, buf);
     Ok(stream)
 }
 
-fn connect_socket() -> io::Result<UnixStream> {
+#[cfg(unix)]
+fn connect_socket() -> io::Result<IpcStream> {
     for index in 0..=9 {
         for path in candidate_paths(index) {
             if let Ok(stream) = UnixStream::connect(&path) {
@@ -260,6 +273,18 @@ fn connect_socket() -> io::Result<UnixStream> {
     Err(io::Error::new(io::ErrorKind::NotFound, "Discord IPC socket not found"))
 }
 
+#[cfg(windows)]
+fn connect_socket() -> io::Result<IpcStream> {
+    for slot in 0..10 {
+        let path = format!(r"\\.\pipe\discord-ipc-{slot}");
+        if let Ok(stream) = std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            return Ok(stream);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::NotFound, "Discord IPC pipe not found"))
+}
+
+#[cfg(unix)]
 fn candidate_paths(index: u8) -> Vec<PathBuf> {
     let name = format!("discord-ipc-{index}");
     let mut paths = Vec::with_capacity(4);
@@ -281,7 +306,7 @@ fn candidate_paths(index: u8) -> Vec<PathBuf> {
 }
 
 fn send_frame(
-    stream: &mut UnixStream,
+    stream: &mut IpcStream,
     buf: &mut Vec<u8>,
     opcode: u32,
     payload: &[u8],
@@ -294,7 +319,7 @@ fn send_frame(
     stream.write_all(buf)
 }
 
-fn read_frame(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<u32> {
+fn read_frame(stream: &mut IpcStream, buf: &mut Vec<u8>) -> io::Result<u32> {
     let mut header = [0u8; 8];
     stream.read_exact(&mut header)?;
     let opcode = u32::from_le_bytes(header[0..4].try_into().expect("opcode"));
@@ -309,7 +334,7 @@ fn read_frame(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<u32> {
 }
 
 /// Always consumes one reply frame; answers a server PING with PONG.
-fn drain_reply(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<()> {
+fn drain_reply(stream: &mut IpcStream, buf: &mut Vec<u8>) -> io::Result<()> {
     if read_frame(stream, buf)? == OP_PING {
         send_frame(stream, buf, OP_PONG, &[])?;
     }
@@ -317,7 +342,7 @@ fn drain_reply(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<()> {
 }
 
 fn send_presence(
-    stream: &mut UnixStream,
+    stream: &mut IpcStream,
     buf: &mut Vec<u8>,
     snapshot: &PlaybackSnapshot,
     sent: &mut Option<SentPresence>,
@@ -341,7 +366,7 @@ fn send_presence(
 
     let payload = json!({
         "cmd": "SET_ACTIVITY",
-        "args": {"pid": unsafe { libc::getpid() }, "activity": activity},
+        "args": {"pid": std::process::id(), "activity": activity},
         "nonce": fresh_nonce(),
     })
     .to_string();
@@ -355,10 +380,10 @@ fn send_presence(
     Ok(())
 }
 
-fn send_close(stream: &mut UnixStream, buf: &mut Vec<u8>) {
+fn send_close(stream: &mut IpcStream, buf: &mut Vec<u8>) {
     let payload = json!({
         "cmd": "SET_ACTIVITY",
-        "args": {"pid": unsafe { libc::getpid() }, "activity": Value::Null},
+        "args": {"pid": std::process::id(), "activity": Value::Null},
         "nonce": fresh_nonce(),
     })
     .to_string();
@@ -509,6 +534,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn frame_header_is_little_endian_and_roundtrips() {
         let (mut writer, mut reader) = UnixStream::pair().unwrap();
         writer.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -616,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn duration_changes_are_not_deduplicated() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
         client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -633,6 +660,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn dedup_compares_timestamp_drift_in_milliseconds() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
         client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();

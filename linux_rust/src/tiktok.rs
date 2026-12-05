@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::local::track_from_local_path;
-use crate::types::Track;
+use crate::types::{hide_window, Track};
 
 const TIKTOK_HOSTS: &[&str] = &[
     "tiktok.com",
@@ -267,10 +267,12 @@ impl TiktokManager {
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
             {
                 let pid = pid.to_string();
-                let _ = Command::new("kill").args(["-9", pid.as_str()]).status();
+                let mut cmd = Command::new("taskkill");
+                hide_window(&mut cmd);
+                let _ = cmd.args(["/F", "/T", "/PID", pid.as_str()]).status();
             }
         }
 
@@ -439,6 +441,7 @@ fn tier_one(
     let home_arg = format!("home:{}", dir.display());
     let temp_arg = format!("temp:{}", staging.display());
     let mut command = Command::new("yt-dlp");
+    hide_window(&mut command);
     command.args([
         "--no-playlist",
         "--no-part",
@@ -733,7 +736,9 @@ fn transcode(
         return Err("canceled".into());
     }
 
-    let child = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    hide_window(&mut command);
+    let child = command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(source)
         .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])

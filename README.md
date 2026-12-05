@@ -15,6 +15,13 @@
 - Stackable, collapsible playlists; `GP1:` sharing that matches local files by size and fingerprint without exposing paths; zero-auth Spotify playlist porting with scored YouTube → SoundCloud matching.
 - Linux Discord Rich Presence without an additional RPC crate, with live progress timestamps, privacy toggles, and clickable YouTube/SoundCloud links.
 
+## Downloads (Windows & Linux)
+
+See [GitHub Releases](https://github.com/flyster67/FlyPlayer/releases).
+
+- **Windows 10/11 (64-bit):** Download `FlyPlayer-windows-x86_64.zip`, extract it, and double-click `flyplayer.exe`.
+- **Linux:** Build from source using the instructions below.
+
 ## Dependencies & Build
 
 Requires a Linux/Wayland session, `make`, the Rust toolchain (`cargo` and `rustc`), `libmpv` (including development/linker files), `yt-dlp`, `ffmpeg`, and `wl-copy` (from `wl-clipboard`).
