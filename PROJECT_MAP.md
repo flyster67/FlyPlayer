@@ -1,0 +1,250 @@
+# FlyPlayer — Project Map
+
+> **Last verified:** 2026-12-01 · **Sonnet 4.6 / Opus 4.6** · All paths, symbols, and callbacks verified against disk.
+
+---
+
+## 1. System Overview & Active vs. Legacy Boundaries
+
+| Component | Location | Notes |
+|---|---|---|
+| **Active codebase** | `linux_rust/` | Rust + Slint + libmpv. Single binary. |
+| **Build output** | `linux/flyplayer` | Release binary copied from `linux_rust/target/release/flyplayer` |
+| **Symlink** | `linux/flyplayer-linux` | Created by `make all` |
+| **Vendored patch** | `linux_rust/vendor/softbuffer/` | `Cargo.toml` → `[patch.crates-io] softbuffer = { path = "vendor/softbuffer" }` |
+| **Argb8888 patch file** | `linux_rust/vendor/softbuffer/src/backends/wayland/buffer.rs` | Lines 102, 142: `wl_shm::Format::Argb8888` (not `Xrgb8888`) — enables per-pixel alpha for Wayland transparency |
+| **Legacy backup** | `linux_baseline/` | **DO NOT EDIT.** Qt6/C++ reference. No build targets. |
+| **Benchmark script** | `measure_runs.py` | Python 3. 3 runs × 10 samples/sec, reports S3/S10/VmHWM medians. |
+
+### Verified Metrics (do not re-run)
+
+| Metric | Value |
+|---|---|
+| `cargo test` | 87 passed, 0 failed, 0 warnings |
+| `make -B -C linux` | Clean release build, 0 warnings |
+| Median S10 & Peak VmHWM (clean XDG) | **57,984 kB (56.62 MB)** (≤ 58.5 MB target) |
+| Idle CPU | **0.00%** (`mpv_set_wakeup_callback`) |
+
+---
+
+## 2. Directory & Module Map
+
+| Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
+|---|---|---|---|
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 0.2.0`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level=3`, `lto=thin`, `codegen-units=1`, `strip=true`. | — | — |
+| `linux_rust/build.rs` | Build script: links `libmpv` (`cargo:rustc-link-lib=mpv`), compiles `ui/app.slint` via `slint_build::compile`. | — | Runs at build time |
+| `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop. Contains `AppState` struct, `GLOBAL_STATE` thread-local, `generate_frosted_grain_image()`, `apply_theme()`, `play_track_at()`, `spawn_search()`, `spawn_local_scan()`, `spawn_startup_prefetch()`, `flush_dirty_volume()`, settings modal helpers. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread::spawn` for search/local-scan/prefetch. `slint::invoke_from_event_loop` marshals results back. |
+| `linux_rust/src/types.rs` | Shared domain types. | `SourceMode` (YouTube/SoundCloud/Local/Favorites/Playlists), `RepeatMode` (Off/All/One), `Track` (serde, `identity_eq`, `key`), `Playlist`, `format_duration()` | Pure. No I/O. |
+| `linux_rust/src/mpv_ffi.rs` | Raw `extern "C"` bindings to libmpv. Wakeup-callback event loop. | `AudioEngine` (`new`, `play`, `toggle_play_pause`, `resolve_file_loaded_autoplay`, `stop`, `seek_absolute`, `seek_relative`, `set_volume`, `cycle_repeat`, `drain_events`), `MpvUpdate` enum, `wakeup_trampoline` | `mpv_set_wakeup_callback` → `Arc<dyn Fn()>` → `slint::invoke_from_event_loop`. **Zero CPU at idle.** `AudioEngine` stores `autoplay_on_load` flag; `resolve_file_loaded_autoplay()` gates pause-during-load. All `EOF` events emit `MpvUpdate::TrackFinished` for `main.rs` repeat handling. |
+| `linux_rust/src/search.rs` | Streaming yt-dlp search and stream URL resolver. | `SearchManager` (`search`, `load_more`, `cancel`), `SearchEvent` enum, `resolve_stream_url()`, `resolve_playlist_url()`, `parse_track_json()`, `format_yt_dlp_error()` | Spawns **single** `yt-dlp --lazy-playlist --flat-playlist -j` child per search. `AtomicU64` generation for cancellation. `PageLruCache` (100 entries). First 3 tracks streamed individually (`STREAM_FIRST_INDIVIDUAL`), then batched (5 tracks / 50ms window). `mpsc::channel` reader thread → main collector. |
+| `linux_rust/src/cache.rs` | Persistent recent/played mix cache. Instant startup via cached tracks. Background stream URL pre-warming. | `TrackCache` (`load_default`, `save`, `record_search_results`, `record_play`, `set_stream_url`, `get_fresh_stream_url`, `recent_mix`, `top_prefetch_candidates`), `CachedTrack` | JSONL file I/O. Max 200 entries (`MAX_ENTRIES`). Score = `last_used_ts + play_count × 600`. Stream URL TTL: `STREAM_URL_TTL_SECS` (2h, set in `main.rs`). Atomic rename on save. |
+| `linux_rust/src/config.rs` | INI config loading/saving/polling. Volume persistence. | `AppConfig`, `BackgroundMode` (Transparent/Wallpaper/Color), `ConfigWatcher` (`new`, `mark_synced`, `poll_changed`), `parse_hex_rgb()`, `load_volume()`/`save_volume()`, `volume_to_mpv()`/`mpv_to_volume()`, `clamp_volume_scalar()` | Filesystem: atomic tmp+rename save. `ConfigWatcher` polls mtime every 1200ms (timer in `main.rs`). `mark_synced()` suppresses self-reload after save. Settings modal open → poll skipped (`show-settings-modal` guard). |
+| `linux_rust/src/discord_rpc.rs` | Zero-crate Linux Unix-socket Discord Rich Presence IPC client. | `DiscordRpc` (`from_config`, `update`, `state`, `is_connected`, `shutdown`), `PlaybackSnapshot`, `STATE_OFF`/`STATE_WAITING`/`STATE_CONNECTED` | Optional 128 KB worker thread spawned only when `discord_rpc && !discord_client_id.is_empty()`. 500ms debounce, 5s→30s→60s backoff while playing, `AtomicU8` state, clean `CLOSE` on drop/exit. |
+| `linux_rust/assets/` | Icon asset directory (`flyplayer_icon.jpg`, `flyplayer_icon.png` when placed). | — | Static assets only; zero runtime RAM overhead. |
+| `linux_rust/src/storage.rs` | Local persistence for favorites and playlists. | `Storage` (`new_default`, `is_favorite`, `toggle_favorite`, `add_favorite`, `remove_favorite`, `favorites`, `playlists`, `create_playlist`, `add_playlist`, `rename_playlist`, `delete_playlist`, `add_track_to_playlist`, `remove_track_from_playlist`) | JSON file I/O via atomic tmp+rename. `HashSet<String>` fast favorite lookup by id+url. Loads both root-array `[…]` and wrapped `{favorites:[…]}` / `{playlists:[…]}` JSON shapes (C++ schema compat). |
+| `linux_rust/src/art.rs` | Async album art downloader, resizer, ambient color extractor, and disk/memory LRU cache. | `ArtManager` (`new`, `get_cached`, `request`), `ArtResult` (thumb 46×46, cover 216×216, ambient_rgb), `extract_ambient_rgb()` | 3 worker threads (`WORKER_THREADS`). `ureq` HTTP (5s timeout, 15 MB max). `mpsc::channel` job queue. Disk cache: `~/.cache/flyplayer/art/{fnv1a_hash}_thumb.png` / `_cover.png`. Memory LRU: 100 entries. Ambient: 24-bin HSV histogram → dominant hue → clamped S/V. |
+| `linux_rust/src/playlist_share.rs` | `GP1:` share code encode/decode. Clipboard (`wl-copy`). Import extraction (share code / Spotify URL / URL / JSON fallback). | `encode_playlist()`, `decode_share_code()`, `extract_from_text()` → `ExtractedPlaylist`, `resolve_decoded_playlist()`, `SharedEntry` (Remote/Local), `DecodedPlaylist`, `ResolvedImport`, `copy_to_clipboard()` | URL-safe Base64 (no `=` padding, `-_` alphabet). Local tracks serialized as `["", display_name, "", "", "", duration, "local", byte_size, fingerprint]` — **never exposes filesystem paths**. Max code 256 KB, decoded 512 KB. `wl-copy` via `stdin` pipe. |
+| `linux_rust/src/spotify_port.rs` | Zero-auth Spotify playlist porting: URL/URI ID parser, `__NEXT_DATA__` embed extractor, 2-stage YouTube→SoundCloud scored matcher. | `extract_spotify_playlist_id()`, `fetch_spotify_playlist()`, `parse_spotify_embed_html()`, `score_candidate()`, `match_spotify_track_with()`, `port_spotify_playlist()`, `unique_playlist_name()`, `PortResult`, `SpotifyTrack`, `SpotifyPlaylistData` | `ureq` embed fetch (10s timeout, 4 MB cap). 3-worker `std::thread::scope` pool (`CONCURRENCY = 3`, 150ms stagger), preserves track order, `AtomicBool` cancel flag, `yt-dlp --flat-playlist -j` search. |
+| `linux_rust/src/local.rs` | Local file scanning, folder/image picker dialogs, FNV-1a fingerprinting, byte-preserving rename. | `scan_folder()`, `track_from_local_path()`, `rename_local_file()`, `sanitize_track_title()`, `compute_file_fingerprint()`, `LocalIndex` | Recursive `fs::read_dir` scan. Audio exts: mp3/m4a/mp4/flac/wav/ogg/opus. `fnv1a_64` fingerprint (≤192 KB full, >192 KB 3×64 KB windows + size). |
+| `linux_rust/src/mp4_extract.rs` | Single-slot background MP4→MP3 extractor via `ffmpeg`. | `Mp4Extractor` (`new`, `start`, `is_busy`), `part_and_final_paths()`, `extract_mp3_with_bin()` | `concurrency = 1`. Writes `.<stem>.mp3.part` in same dir, atomic `rename(2)` to `<stem>.mp3`. |
+| `linux_rust/src/tiktok.rs` | 2-tier TikTok audio importer, URL matcher, self-healing `tiktok_index.json` dedup cache. | `TiktokManager` (`new`, `start_extract`, `cancel`), `TiktokIndex`, `TiktokExtractOutcome`, `is_tiktok_url()`, `extract_tiktok_url()` | Tier 1 `yt-dlp` (`--paths temp:<tiktok_dir>/.staging`); Tier 2 `ureq` + `serde_json` (`tikwm` API, 5s timeout, 15 MB cap) + optional `ffmpeg`. |
+| `linux_rust/ui/app.slint` | Full UI declaration (1764 lines). | `TrackItem`, `PlaylistCardItem` structs; `Theme` global; `AppWindow` component with 50+ properties, 25+ callbacks | Declarative. Frameless (`no-frame: true`), transparent background. 5-tab source switcher (YouTube/SoundCloud/Local/Favorites/Playlists). Glass shell: wallpaper layer → tint → ambient radial gradient → frosted grain → specular rim. |
+| `linux_rust/vendor/softbuffer/src/backends/wayland/buffer.rs` | Vendored Wayland SHM buffer. Patched to use `Argb8888` format for per-pixel alpha compositing. | `WaylandBuffer` (`new`, `resize`, `attach`, `released`, `mapped_mut`), `create_memfile()` | Wayland `wl_shm_pool`. `memfd_create` + `MmapMut`. `AtomicBool` release tracking. Pool grows to next power-of-2. |
+| `linux/Makefile` | Build orchestration. | Targets: `all`, `install`, `clean`, `test` | Calls `cargo build --release`, copies binary, creates the `flyplayer-linux` symlink. `test` target runs `cargo test` + `measure_runs.py`. |
+| `linux/config.config` | Default config file (plain-text INI). | Keys: `opacity`, `background_mode`, `wallpaper_path`, `bg_hex`, `card_hex`, `border_hex`, `accent_hex`, `frosted_grain`, `startup_prefetch_count`, `tiktok_dir`, `tiktok_fallback_api`, `discord_rpc`, `discord_rpc_show_song`, `discord_client_id`, `discord_rpc_icon_key` | — |
+| `measure_runs.py` | RAM benchmark harness. | `run_single()`, `main()` | Spawns binary, samples `/proc/{pid}/status` (VmRSS/VmHWM) every 1s for 10s, 3 runs, reports medians. |
+
+---
+
+## 3. Runtime Architecture & Data Flows
+
+### Wayland Transparency & Glass Rendering
+
+- **`Argb8888`** format in vendored `softbuffer/src/backends/wayland/buffer.rs` (lines 102, 142) enables per-pixel alpha.
+- **`BackgroundMode`** enum (`config.rs`): `Transparent` (0, desktop shows through), `Wallpaper` (1, image behind glass), `Color` (2, solid `bg_hex`).
+- Glass stack in `app.slint` (line 478–526): optional wallpaper image → `bg_color.with-alpha(opacity)` tint → `ambient_color` radial gradient (album-art derived) → procedural frosted grain (128×128 deterministic PRNG texture, `generate_frosted_grain_image()` in `main.rs`) → specular rim border (3-stop linear gradient).
+- **`apply_theme()`** (`main.rs:112`) pushes `AppConfig` values + ambient RGB to the `Theme` global.
+
+### mpv Playback Lifecycle
+
+1. `AudioEngine::new()` creates mpv context with `vo=null`, `ytdl=yes`, `cache=yes`, observes `time-pos`/`duration`/`pause`.
+2. `mpv_set_wakeup_callback` → `wakeup_trampoline` → `slint::invoke_from_event_loop` → `drain_events()`. **Zero idle CPU.**
+3. `play()` sets `autoplay_on_load = true`, issues `loadfile` async command.
+4. On `MPV_EVENT_FILE_LOADED` → `resolve_file_loaded_autoplay()`: if `autoplay_on_load` is true, unpauses; if false (user toggled pause mid-load), stays paused. This is the **mid-load pause guard**.
+5. Double-click / Return in track list → `track-activated` callback → `play_track_at()`. First play also triggered by play-pause when `current_track.is_none()`.
+6. On `TrackFinished`: `RepeatMode::One` re-calls `play()` with same URL (inside `drain_events`); `RepeatMode::All` wraps around queue; `RepeatMode::Off` advances or stops.
+7. **Fallback URL**: if a cached direct stream URL fails, `fallback_url` (original webpage URL) is tried; expired stream entry is cleared from cache.
+
+### Volume Restore & Debounce
+
+- Volume stored as `0.01..1.0` scalar in `~/.config/flyplayer/volume`.
+- On startup: `load_volume()` → `volume_to_mpv()` → `set_volume()`.
+- On drag: `on_volume_changed` sets mpv volume immediately, marks `volume_dirty = true`, starts 350ms debounce timer.
+- On close / `on_close_requested`: `flush_dirty_volume()` writes final value. Also called on `close_window` callback.
+- Conversion: `volume_to_mpv(scalar)` = `(scalar × 100).round()`, `mpv_to_volume(vol)` = `clamp(vol/100, 0.01, 1.0)`.
+
+### Search Pipeline (`search.rs`)
+
+1. `SearchManager::search()` increments `AtomicU64` generation (cancels prior), spawns thread.
+2. Thread runs `yt-dlp --lazy-playlist --flat-playlist -j --playlist-start N --playlist-end M`.
+3. `BufReader` reader thread parses JSON lines → `mpsc::channel` → collector loop.
+4. First 3 tracks emitted individually (`STREAM_FIRST_INDIVIDUAL`); subsequent batched (up to 5 / 50ms).
+5. Callbacks delivered via `Arc<dyn Fn(SearchEvent)>` → `slint::invoke_from_event_loop`.
+6. `PageLruCache` (100 entries) caches `(source, query, start, end)` → tracks for instant re-navigation.
+7. Generation check at every I/O boundary — stale results silently dropped.
+
+### Cache & Prefetch (`cache.rs`)
+
+- `TrackCache` stores `recent_cache.jsonl` (max 200 `CachedTrack` entries).
+- `recent_mix(source, limit)` returns top tracks by score for empty-search instant startup.
+- `top_prefetch_candidates()` returns tracks without fresh stream URLs.
+- `spawn_startup_prefetch()` (`main.rs:621`) resolves stream URLs via `yt-dlp -g` on background thread, stores with 2h TTL.
+
+### Playlist Share (`playlist_share.rs` + `local.rs`)
+
+- **Encode**: `GP1:` + URL-safe Base64 of compact JSON `[name, [[id, title, artist, url, art_url, duration, source], ...]]`.
+- **Local tracks in share codes**: serialized as `["", display_name, "", "", "", duration, "local", byte_size, fnv1a_fingerprint]`. **Never contain filesystem paths.**
+- **Import resolution**: `resolve_decoded_playlist()` matches `SharedEntry::Local` via two-stage `LocalIndex::resolve_match(byte_size, fingerprint)`:
+  1. Filter by `byte_size` match.
+  2. Lazily compute `fnv1a_64` fingerprint (`compute_file_fingerprint`) on first size-match; compare.
+- Unresolved locals → skip notice: `"Did not transfer song: (<name>)---- because it was local"` (control chars stripped).
+- **`extract_from_text()`**: tries `GP1:` share code → bare URL → embedded JSON `{tracks:[…]}` → track array `[…]`.
+
+### Config Watcher (`config.rs`)
+
+- `ConfigWatcher::new(path)` records initial mtime.
+- `poll_changed()` (called every 1200ms by `config_timer` in `main.rs:1583`) compares mtime; returns new `AppConfig` only if file changed.
+- **`mark_synced()`**: called after `AppConfig::save()` to update mtime, preventing self-reload.
+- **Settings modal guard** (`main.rs:1585`): when `show-settings-modal` is true, poll is skipped entirely.
+- `AppConfig::save()` writes via atomic tmp+rename.
+
+---
+
+## 4. Slint UI Contract (`ui/app.slint` ↔ `main.rs`)
+
+### Globals
+
+| Global | Properties |
+|---|---|
+| `Theme` | `opacity`, `bg-mode` (0/1/2), `has-wallpaper`, `wallpaper-image`, `bg-color`, `card-color`, `border-color`, `accent-color`, `ambient-color`, `grain-alpha`, `grain-image` |
+
+### Structs
+
+| Struct | Fields |
+|---|---|
+| `TrackItem` | `id`, `title`, `artist`, `duration-str`, `source`, `has-art`, `art` (image), `is-favorite`, `is-mp4`, `can-rename` |
+| `PlaylistCardItem` | `id`, `name`, `count`, `expanded`, `tracks: [TrackItem]` |
+
+### Key AppWindow Properties (bound in `main.rs`)
+
+- **Source/search**: `active-source` (0–4), `search-query`, `status-text`, `status-is-error`, `show-retry`, `show-load-more`, `is-loading`
+- **Track list**: `tracks: [TrackItem]`, `selected-index`, `playing-index`
+- **Now playing**: `current-title`, `current-artist`, `current-has-art`, `current-art`, `current-is-fav`, `is-playing`, `repeat-label`, `position-sec/str`, `duration-sec/str`, `volume`
+- **Playlists**: `playlist-names: [string]`, `playlist-cards: [PlaylistCardItem]`, `active-playlist-index`, `selected-playlist-index`, `selected-playlist-track-index`, `playing-playlist-index`, `show-playlist-picker`, `picker-track-index`, `picker-playlist-index`
+- **Modals**: `show-settings-modal`, `cfg-opacity/bg-mode/wallpaper-path/bg-hex/card-hex/border-hex/accent-hex/frosted-grain/prefetch-count` + `cfg-*-preview` colors + `cfg-discord-rpc`, `cfg-discord-rpc-show-song`, `cfg-discord-client-id`, `cfg-discord-rpc-status`; `show-name-modal`, `modal-is-rename`, `rename-track-mode`, `rename-track-index`, `modal-input`; `show-delete-modal`, `delete-track-index`, `delete-track-title`; `show-share-modal`, `share-is-import`, `share-text`, `share-status`, `spotify-porting`, `spotify-port-progress`; `show-spotify-done-modal`, `spotify-done-summary`, `spotify-done-note`, `spotify-failed-tracks`; `show-tiktok-modal`, `tiktok-modal-state`, `tiktok-url-input`, `tiktok-status`, `tiktok-ready-title`, `tiktok-already-in-library`; `mp4-extracting`
+
+### Callbacks (all wired in `main.rs`)
+
+| Category | Callbacks |
+|---|---|
+| Window | `drag-window`, `minimize-window`, `maximize-window`, `close-window` |
+| Navigation | `source-selected(int)`, `search-changed(string)`, `search-submitted(string)`, `retry-search`, `load-more`, `browse-local` |
+| Tracks | `track-activated(int)`, `track-fav-toggled(int)`, `extract-mp3(int)`, `open-rename-track(int)`, `rename-local-track(int,string)`, `open-delete-track(int)`, `confirm-delete-local-track(int)` |
+| TikTok | `tiktok-paste-clipboard`, `tiktok-start-extract(string)`, `tiktok-cancel-extract`, `tiktok-play-now(string)`, `tiktok-finish-ready(string)` |
+| Playlists | `playlist-toggle-expanded(int)`, `playlist-track-activated(int,int)`, `playlist-track-fav-toggled(int,int)`, `playlist-track-remove(int,int)` |
+| Transport | `play-pause`, `prev-track`, `next-track`, `cycle-repeat`, `toggle-current-fav`, `seek-to(float)`, `volume-changed(float)` |
+| Playlist CRUD | `new-playlist(string)`, `rename-playlist(int,string)`, `delete-playlist(int)`, `assign-to-playlist(int,int,int)`, `share-playlist(int)`, `copy-share-code(string)`, `import-playlist(string)`, `cancel-spotify-port()` |
+| Keyboard | `key-shortcut(string)` — `"seek_back"` (−5s), `"seek_fwd"` (+5s); Space=play-pause, Return=activate selected, Escape=close modals |
+| Settings | `open-settings`, `preview-settings`, `save-settings`, `cancel-settings`, `browse-wallpaper` |
+
+### Slint Components (internal)
+
+| Component | Purpose |
+|---|---|
+| `GlassButton` | Reusable glass-effect button with `active`, `enabled`, `clicked` |
+| `HairlineSlider` | Seek bar / volume slider with `value`, `maximum`, `moved`, `released` |
+| `TrackRow` | Single track row with art, title, artist, duration, fav/remove buttons |
+| `ColorHexRow` | Settings modal hex color editor with live preview |
+
+---
+
+## 5. On-Disk Files & Schemas
+
+| File | Path | Format | Notes |
+|---|---|---|---|
+| **Config** | `linux/config.config` or `~/.config/flyplayer/config.config` | Plain-text INI (`key = value`). `#`/`;` comments. | Search order: `./config.config` → `./linux/config.config` → exe dir → XDG. 9 keys (see §2 table). `opacity` clamped 0.0–1.0, `frosted_grain` 0.0–0.25, `startup_prefetch_count` 0–10. `background_mode` accepts aliases: `desktop`→transparent, `image`→wallpaper, `solid`→color. |
+| **Volume** | `~/.config/flyplayer/volume` | Single float `0.01..1.0` + newline. | Atomic tmp+rename. Missing/malformed → `1.0`. |
+| **Favorites** | `~/.config/flyplayer/favorites.json` | JSON: root array `[Track, ...]` or wrapped `{"favorites":[…]}` / `{"tracks":[…]}`. | C++ compat: accepts both shapes on load, saves as root array. `Track` has `artUrl` alias for `art_url`. |
+| **Playlists** | `~/.config/flyplayer/playlists.json` | JSON: root array `[Playlist, ...]` or wrapped `{"playlists":[…]}`. | C++ compat: same dual-shape loading. Each `Playlist` has `id`, `name`, `tracks: [Track]`. |
+| **Recent cache** | `~/.config/flyplayer/recent_cache.jsonl` | Newline-delimited JSON. Each line: `CachedTrack` with fields: `track`, `last_query`, `last_used_ts`, `play_count`, `stream_url`, `stream_expires_ts`. | Max 200 entries. Atomic PID-suffixed tmp+rename. |
+| **Art cache** | `~/.cache/flyplayer/art/` | `{fnv1a_hash:016x}_thumb.png` (46×46) + `{fnv1a_hash:016x}_cover.png` (216×216). | FNV-1a hash of art URL. Atomic tmp+rename writes. |
+
+---
+
+## 6. Hard Invariants & Guardrails (Do Not Break)
+
+### Runtime & Dependency Constraints
+
+- **Zero Mesa/OpenGL/tokio/wgpu.** Rendering is `renderer-software` via Slint + patched softbuffer SHM. No GPU drivers required.
+- **Zero unapproved Cargo crates.** Only: `slint` (1.19), `serde`/`serde_json`, `ureq` (TLS-only), `image`, `libc`. All others come transitively. Never add async runtimes.
+- **RSS ≤ 69 MB.** Verified at 69,028 kB. Any change must be re-measured with `measure_runs.py`.
+- **Idle CPU = 0.00%.** Achieved via `mpv_set_wakeup_callback`. Never poll mpv in a timer loop.
+
+### Vendored Patch
+
+- **`softbuffer` Argb8888 patch must stay intact.** Both `new()` (line 102) and `resize()` (line 142) in `vendor/softbuffer/src/backends/wayland/buffer.rs` must use `wl_shm::Format::Argb8888`. Reverting to `Xrgb8888` breaks Wayland transparency.
+
+### Legacy Boundary
+
+- **Never edit `linux_baseline/`.** It is the unmodified Qt6/C++ reference used for RAM comparison.
+
+### Share Code Invariants
+
+- **`GP1:` must never serialize local filesystem paths.** Local tracks are encoded as `["", display_name, "", "", "", duration, "local", byte_size, fnv1a_fingerprint]`.
+- **FNV-1a fingerprint must use the explicit constants** (`FNV_OFFSET_BASIS = 0xcbf29ce484222325`, `FNV_PRIME = 0x100000001b3`) in `local.rs`. Never use `std::collections::hash_map::DefaultHasher` — it is not stable across Rust versions.
+- **Skip notice format is exact**: `"Did not transfer song: (<name>)---- because it was local"` — C++ client parses this string.
+
+### JSON Schema Compatibility
+
+- `favorites.json` and `playlists.json` must load both root-array and wrapped-object shapes (C++ interop). `Track` must accept `artUrl` as alias for `art_url` (serde `alias` attribute in `types.rs`).
+
+### Model Delegation Rules
+
+- Never use `google/gemini-3.8-flash` for code generation on this project.
+- Use `DeepSeek-V4.1-Flash-1017` for pure-Rust module work.
+- Use `google/gemini-4-hydrogen` with `invoke_subagent` fallback for UI/FFI integration work.
+
+---
+
+## 7. Build, Test & Benchmark Commands
+
+```bash
+# Unit tests (41 tests, 0 failures expected)
+cargo test --manifest-path linux_rust/Cargo.toml
+
+# Release build (creates linux/flyplayer + linux/flyplayer-linux symlink)
+make -B -C linux
+
+# RAM benchmark (target: Median S10 ≤ 69,028 kB)
+python3 measure_runs.py linux/flyplayer
+
+# Visual verification (Sway/Wayland compositor)
+# Launch flyplayer on a Sway session, verify:
+#   - Transparent glass shell composites over desktop
+#   - Album art ambient tinting works
+#   - Frosted grain texture visible at default 0.04 alpha
+#   - Settings modal live-previews theme changes
+linux/flyplayer
+```
+
+### Maintenance Rule
+
+> **When any file, schema, or callback changes**, update this `PROJECT_MAP.md` using **Sonnet 4.6**
+> (or the model that made the change) in the same session. Keep it ≤ 350 lines.
+> Re-verify metrics only when build/runtime behavior changes.
+
+### Documentation update — 2026-12-05
+
+- `README.md` documents the Rust/Wayland build, features, configuration, Discord setup, and GPL v3 license. `.gitignore` excludes legacy `linux/*.cpp`, `linux/*.h`, `linux/verify_all.py`, `linux/tests/`, and `/tests/` (root only); `linux/Makefile` builds Rust only.
+- The README labels the user-supplied 56.08 MB Rust / 85.80 MB Qt6 comparison as reported; no raw measurement log was found. The recorded 56.62 MB result in §1 is retained. No build or benchmark was re-run for these documentation changes.
+- The requested header/Discord asset path is `linux_rust/assets/flyplayer_icon.png`; the asset is currently absent.

@@ -1,0 +1,703 @@
+//! INI configuration loading, saving and polling.
+
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundMode {
+    Transparent = 0,
+    Wallpaper = 1,
+    Color = 2,
+}
+
+impl Default for BackgroundMode {
+    fn default() -> Self {
+        BackgroundMode::Transparent
+    }
+}
+
+impl BackgroundMode {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "transparent" | "desktop" => BackgroundMode::Transparent,
+            "wallpaper" | "image" => BackgroundMode::Wallpaper,
+            "color" | "solid" => BackgroundMode::Color,
+            _ => BackgroundMode::Transparent,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackgroundMode::Transparent => "transparent",
+            BackgroundMode::Wallpaper => "wallpaper",
+            BackgroundMode::Color => "color",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppConfig {
+    pub opacity: f32,
+    pub background_mode: BackgroundMode,
+    pub wallpaper_path: String,
+    pub bg_hex: String,
+    pub card_hex: String,
+    pub border_hex: String,
+    pub accent_hex: String,
+    pub frosted_grain: f32,
+    pub startup_prefetch_count: usize,
+    pub tiktok_dir: String,
+    pub tiktok_fallback_api: String,
+    pub discord_rpc: bool,
+    pub discord_rpc_show_song: bool,
+    pub discord_client_id: String,
+    pub discord_rpc_icon_key: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            opacity: 0.72,
+            background_mode: BackgroundMode::Transparent,
+            wallpaper_path: String::new(),
+            bg_hex: "#0E111A".into(),
+            card_hex: "#161B28".into(),
+            border_hex: "#FFFFFF".into(),
+            accent_hex: "#38BDF8".into(),
+            frosted_grain: 0.04,
+            startup_prefetch_count: 3,
+            tiktok_dir: String::new(),
+            tiktok_fallback_api: "https://www.tikwm.com/api/".into(),
+            discord_rpc: true,
+            discord_rpc_show_song: true,
+            discord_client_id: String::new(),
+            discord_rpc_icon_key: "flyplayer_icon".into(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Loads the first config found, creating a default one when necessary.
+    pub fn load_or_create() -> (AppConfig, PathBuf) {
+        let path = find_config_path();
+        match load_from(&path) {
+            Ok(config) => (config, path),
+            Err(_) => {
+                let config = AppConfig::default();
+                let _ = config.save(&path);
+                (config, path)
+            }
+        }
+    }
+
+    /// Writes a clean, commented INI file, replacing the previous contents.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut config = self.clone();
+        config.clamp();
+
+        let text = format!(
+            "# FlyPlayer Linux Configuration\n\
+             # Window glass background opacity (0.0 = fully transparent, 1.0 = opaque)\n\
+             opacity = {}\n\
+             \n\
+             # Background mode: transparent (desktop shows through), wallpaper (image at\n\
+             # wallpaper_path), or color (solid bg_hex). Aliases: desktop, image, solid.\n\
+             background_mode = {}\n\
+             # Wallpaper image path (used when background_mode = wallpaper)\n\
+             wallpaper_path = {}\n\
+             \n\
+             # Theme & glass surface palette (editable for future wallpaper or theme presets)\n\
+             bg_hex = {}\n\
+             card_hex = {}\n\
+             border_hex = {}\n\
+             accent_hex = {}\n\
+             frosted_grain = {}\n\
+             startup_prefetch_count = {}\n\
+             \n\
+             # TikTok download directory (empty = $XDG_DATA_HOME/flyplayer/tiktok)\n\
+             tiktok_dir = {}\n\
+             # Fallback resolver API used when yt-dlp fails\n\
+             tiktok_fallback_api = {}\n\
+             \n\
+             # Discord Rich Presence (needs a Discord application client ID)\n\
+             discord_rpc = {}\n\
+             discord_rpc_show_song = {}\n\
+             discord_client_id = {}\n\
+             discord_rpc_icon_key = {}\n",
+            config.opacity,
+            config.background_mode.as_str(),
+            config.wallpaper_path,
+            config.bg_hex,
+            config.card_hex,
+            config.border_hex,
+            config.accent_hex,
+            config.frosted_grain,
+            config.startup_prefetch_count,
+            config.tiktok_dir,
+            config.tiktok_fallback_api,
+            config.discord_rpc,
+            config.discord_rpc_show_song,
+            config.discord_client_id,
+            config.discord_rpc_icon_key,
+        );
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, path)
+    }
+
+    pub fn clamp(&mut self) {
+        self.opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0)
+        } else {
+            AppConfig::default().opacity
+        };
+        self.frosted_grain = if self.frosted_grain.is_finite() {
+            self.frosted_grain.clamp(0.0, 0.25)
+        } else {
+            AppConfig::default().frosted_grain
+        };
+        self.startup_prefetch_count = self.startup_prefetch_count.min(10);
+        if self.discord_rpc_icon_key.trim().is_empty() {
+            self.discord_rpc_icon_key = AppConfig::default().discord_rpc_icon_key;
+        }
+    }
+
+    /// Returns the configured TikTok directory or the XDG data default.
+    #[allow(dead_code)]
+    pub fn resolved_tiktok_dir(&self) -> PathBuf {
+        if !self.tiktok_dir.is_empty() {
+            return PathBuf::from(&self.tiktok_dir);
+        }
+        let base = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .unwrap_or_else(|| PathBuf::from(".local/share"));
+        base.join("flyplayer/tiktok")
+    }
+}
+
+/// Parses `#RRGGBB` (the `#` is optional). Invalid input falls back to black.
+pub fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return (0, 0, 0);
+    }
+    match u32::from_str_radix(hex, 16) {
+        Ok(value) => (
+            ((value >> 16) & 0xFF) as u8,
+            ((value >> 8) & 0xFF) as u8,
+            (value & 0xFF) as u8,
+        ),
+        Err(_) => (0, 0, 0),
+    }
+}
+
+/// Clamps a volume scalar into the audible `0.01..=1.0` range.
+pub fn clamp_volume_scalar(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.01, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Converts a volume scalar to mpv's integer percentage.
+pub fn volume_to_mpv(scalar: f32) -> i32 {
+    (clamp_volume_scalar(scalar) * 100.0).round() as i32
+}
+
+/// Converts mpv's integer percentage to a clamped volume scalar.
+pub fn mpv_to_volume(vol: i32) -> f32 {
+    clamp_volume_scalar(vol as f32 / 100.0)
+}
+
+/// Loads the persisted volume scalar, falling back to `1.0`.
+pub fn load_volume() -> f32 {
+    load_volume_from(&volume_config_path())
+}
+
+/// Saves the volume scalar atomically.
+pub fn save_volume(scalar: f32) -> io::Result<()> {
+    save_volume_to(&volume_config_path(), scalar)
+}
+
+pub fn load_volume_from(path: &Path) -> f32 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .map(clamp_volume_scalar)
+        .unwrap_or(1.0)
+}
+
+pub fn save_volume_to(path: &Path, scalar: f32) -> io::Result<()> {
+    let scalar = clamp_volume_scalar(scalar);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, format!("{scalar}\n"))?;
+    fs::rename(&tmp, path)
+}
+
+fn volume_config_path() -> PathBuf {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_default();
+    base.join("flyplayer/volume")
+}
+
+/// Finds an existing config file, or creates a default one.
+pub fn find_config_path() -> PathBuf {
+    let candidates = [
+        PathBuf::from("config.config"),
+        PathBuf::from("linux/config.config"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    if let Some(exe_dir) = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        let candidate = exe_dir.join("config.config");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    let user_path = user_config_path();
+    if user_path.is_file() {
+        return user_path;
+    }
+
+    let local_path = PathBuf::from("config.config");
+    if write_default(&local_path).is_ok() {
+        local_path
+    } else {
+        let _ = write_default(&user_path);
+        user_path
+    }
+}
+
+fn user_config_path() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".config/flyplayer/config.config")
+}
+
+fn write_default(path: &Path) -> io::Result<()> {
+    AppConfig::default().save(path)
+}
+
+fn load_from(path: &Path) -> io::Result<AppConfig> {
+    let text = fs::read_to_string(path)?;
+    let mut config = AppConfig::default();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim().to_ascii_lowercase().as_str() {
+            "opacity" => {
+                if let Ok(v) = value.parse() {
+                    config.opacity = v;
+                }
+            }
+            "background_mode" => {
+                config.background_mode = BackgroundMode::from_str_lossy(value);
+            }
+            "wallpaper_path" => config.wallpaper_path = value.into(),
+            "bg_hex" => config.bg_hex = value.into(),
+            "card_hex" => config.card_hex = value.into(),
+            "border_hex" => config.border_hex = value.into(),
+            "accent_hex" => config.accent_hex = value.into(),
+            "frosted_grain" => {
+                if let Ok(v) = value.parse() {
+                    config.frosted_grain = v;
+                }
+            }
+            "startup_prefetch_count" => {
+                if let Ok(v) = value.parse() {
+                    config.startup_prefetch_count = v;
+                }
+            }
+            "tiktok_dir" => config.tiktok_dir = value.into(),
+            "tiktok_fallback_api" => config.tiktok_fallback_api = value.into(),
+            "discord_rpc" => {
+                if let Ok(v) = value.parse() {
+                    config.discord_rpc = v;
+                }
+            }
+            "discord_rpc_show_song" => {
+                if let Ok(v) = value.parse() {
+                    config.discord_rpc_show_song = v;
+                }
+            }
+            "discord_client_id" => config.discord_client_id = value.into(),
+            "discord_rpc_icon_key" => config.discord_rpc_icon_key = value.into(),
+            _ => {}
+        }
+    }
+
+    config.clamp();
+    Ok(config)
+}
+
+pub struct ConfigWatcher {
+    pub path: PathBuf,
+    last_mtime: Option<SystemTime>,
+}
+
+impl ConfigWatcher {
+    pub fn new(path: PathBuf) -> Self {
+        let last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        Self { path, last_mtime }
+    }
+
+    /// Records the current file mtime so a just-saved config is not reloaded.
+    pub fn mark_synced(&mut self) {
+        self.last_mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+    }
+
+    /// Returns the new config only when the file changed since the previous poll.
+    pub fn poll_changed(&mut self) -> Option<AppConfig> {
+        let mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok()?;
+        if self.last_mtime == Some(mtime) {
+            return None;
+        }
+        self.last_mtime = Some(mtime);
+        load_from(&self.path).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("flyplayer-config-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parsing_hex_colors() {
+        assert_eq!(parse_hex_rgb("#0E111A"), (14, 17, 26));
+        assert_eq!(parse_hex_rgb("38BDF8"), (56, 189, 248));
+        assert_eq!(parse_hex_rgb("#FFFFFF"), (255, 255, 255));
+        assert_eq!(parse_hex_rgb("bogus"), (0, 0, 0));
+        assert_eq!(parse_hex_rgb("#GGGGGG"), (0, 0, 0));
+    }
+
+    #[test]
+    fn clamping_values() {
+        let dir = temp_dir("clamp");
+        let path = dir.join("config.config");
+
+        fs::write(
+            &path,
+            "opacity = -0.5\nfrosted_grain = -1\nstartup_prefetch_count = 99\n",
+        )
+        .unwrap();
+        let config = load_from(&path).unwrap();
+        assert_eq!(config.opacity, 0.0);
+        assert_eq!(config.frosted_grain, 0.0);
+        assert_eq!(config.startup_prefetch_count, 10);
+
+        fs::write(
+            &path,
+            "opacity = 1.7\nfrosted_grain = 0.9\nstartup_prefetch_count = 11\n",
+        )
+        .unwrap();
+        let config = load_from(&path).unwrap();
+        assert_eq!(config.opacity, 1.0);
+        assert_eq!(config.frosted_grain, 0.25);
+        assert_eq!(config.startup_prefetch_count, 10);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("config.config");
+        let config = AppConfig {
+            opacity: 0.42,
+            bg_hex: "#112233".into(),
+            card_hex: "#445566".into(),
+            border_hex: "#778899".into(),
+            accent_hex: "#AABBCC".into(),
+            frosted_grain: 0.2,
+            startup_prefetch_count: 7,
+            ..AppConfig::default()
+        };
+
+        config.save(&path).unwrap();
+        let loaded = load_from(&path).unwrap();
+
+        assert!((loaded.opacity - 0.42).abs() < 1e-6);
+        assert_eq!(loaded.bg_hex, "#112233");
+        assert_eq!(loaded.card_hex, "#445566");
+        assert_eq!(loaded.border_hex, "#778899");
+        assert_eq!(loaded.accent_hex, "#AABBCC");
+        assert_eq!(loaded.frosted_grain, 0.2);
+        assert_eq!(loaded.startup_prefetch_count, 7);
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("# FlyPlayer"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_watcher_suppresses_self_reload_after_save() {
+        let dir = temp_dir("watcher-save");
+        let path = dir.join("config.config");
+        let config = AppConfig {
+            opacity: 0.5,
+            ..AppConfig::default()
+        };
+
+        let mut watcher = ConfigWatcher::new(path.clone());
+        config.save(&path).unwrap();
+        watcher.mark_synced();
+
+        assert!(
+            watcher.poll_changed().is_none(),
+            "saving from settings must not trigger a self-reload"
+        );
+
+        fs::write(&path, "opacity = 0.25\n").unwrap();
+        let mut reloaded = None;
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if let Some(config) = watcher.poll_changed() {
+                reloaded = Some(config);
+                break;
+            }
+        }
+        assert_eq!(reloaded.map(|c| c.opacity), Some(0.25));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_mode_parsing() {
+        assert_eq!(BackgroundMode::default(), BackgroundMode::Transparent);
+        assert_eq!(
+            BackgroundMode::from_str_lossy("transparent"),
+            BackgroundMode::Transparent
+        );
+        assert_eq!(
+            BackgroundMode::from_str_lossy("desktop"),
+            BackgroundMode::Transparent
+        );
+        assert_eq!(
+            BackgroundMode::from_str_lossy("wallpaper"),
+            BackgroundMode::Wallpaper
+        );
+        assert_eq!(
+            BackgroundMode::from_str_lossy("image"),
+            BackgroundMode::Wallpaper
+        );
+        assert_eq!(
+            BackgroundMode::from_str_lossy("color"),
+            BackgroundMode::Color
+        );
+        assert_eq!(
+            BackgroundMode::from_str_lossy("solid"),
+            BackgroundMode::Color
+        );
+        assert_eq!(
+            BackgroundMode::from_str_lossy("unknown"),
+            BackgroundMode::Transparent
+        );
+        assert_eq!(BackgroundMode::Transparent.as_str(), "transparent");
+        assert_eq!(BackgroundMode::Wallpaper.as_str(), "wallpaper");
+        assert_eq!(BackgroundMode::Color.as_str(), "color");
+    }
+
+    #[test]
+    fn wallpaper_path_roundtrip() {
+        let dir = temp_dir("wallpaper");
+        let path = dir.join("config.config");
+        let config = AppConfig {
+            background_mode: BackgroundMode::Wallpaper,
+            wallpaper_path: "/home/user/Pictures/bg image.png".into(),
+            ..AppConfig::default()
+        };
+
+        config.save(&path).unwrap();
+        let loaded = load_from(&path).unwrap();
+
+        assert_eq!(loaded.background_mode, BackgroundMode::Wallpaper);
+        assert_eq!(loaded.wallpaper_path, "/home/user/Pictures/bg image.png");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolved_tiktok_dir_uses_override_or_xdg_default() {
+        let custom = AppConfig {
+            tiktok_dir: "/custom/tiktok".into(),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            custom.resolved_tiktok_dir(),
+            PathBuf::from("/custom/tiktok")
+        );
+
+        let default = AppConfig::default().resolved_tiktok_dir();
+        assert!(default.ends_with("flyplayer/tiktok"));
+    }
+
+    #[test]
+    fn volume_clamping() {
+        assert_eq!(clamp_volume_scalar(0.0), 0.01);
+        assert_eq!(clamp_volume_scalar(1.5), 1.0);
+        assert_eq!(clamp_volume_scalar(f32::NAN), 1.0);
+        assert_eq!(volume_to_mpv(0.5), 50);
+        assert_eq!(mpv_to_volume(150), 1.0);
+    }
+
+    #[test]
+    fn volume_missing_and_malformed_fallback() {
+        let dir = temp_dir("volume-fallback");
+        let path = dir.join("volume");
+
+        assert_eq!(load_volume_from(&path), 1.0);
+
+        fs::write(&path, "not-a-number\n").unwrap();
+        assert_eq!(load_volume_from(&path), 1.0);
+
+        fs::write(&path, "NaN\n").unwrap();
+        assert_eq!(load_volume_from(&path), 1.0);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn volume_atomic_roundtrip() {
+        let dir = temp_dir("volume-roundtrip");
+        let path = dir.join("volume");
+
+        save_volume_to(&path, 0.42).unwrap();
+        assert_eq!(load_volume_from(&path), 0.42);
+        assert!(!dir.join("volume.tmp").exists());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn appconfig_save_roundtrip_edited_settings() {
+        let dir = temp_dir("config-edited");
+        let path = dir.join("config.config");
+        let config = AppConfig {
+            opacity: 0.33,
+            background_mode: BackgroundMode::Color,
+            wallpaper_path: "/tmp/bg.png".into(),
+            bg_hex: "#010203".into(),
+            card_hex: "#040506".into(),
+            border_hex: "#070809".into(),
+            accent_hex: "#0A0B0C".into(),
+            frosted_grain: 0.15,
+            startup_prefetch_count: 8,
+            tiktok_dir: "/tmp/flyplayer-tiktok".into(),
+            tiktok_fallback_api: "https://fallback.example/api/".into(),
+            discord_rpc: false,
+            discord_rpc_show_song: false,
+            discord_client_id: "1234567890".into(),
+            discord_rpc_icon_key: "custom_icon".into(),
+        };
+
+        config.save(&path).unwrap();
+        assert_eq!(load_from(&path).unwrap(), config);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discord_rpc_defaults() {
+        let config = AppConfig::default();
+        assert!(config.discord_rpc);
+        assert!(config.discord_rpc_show_song);
+        assert!(config.discord_client_id.is_empty());
+        assert_eq!(config.discord_rpc_icon_key, "flyplayer_icon");
+    }
+
+    #[test]
+    fn discord_rpc_settings_roundtrip_and_icon_clamp() {
+        let dir = temp_dir("discord-rpc");
+        let path = dir.join("config.config");
+        let config = AppConfig {
+            discord_rpc: false,
+            discord_rpc_show_song: false,
+            discord_client_id: "9876543210".into(),
+            discord_rpc_icon_key: "custom_icon".into(),
+            ..AppConfig::default()
+        };
+
+        config.save(&path).unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert!(!loaded.discord_rpc);
+        assert!(!loaded.discord_rpc_show_song);
+        assert_eq!(loaded.discord_client_id, "9876543210");
+        assert_eq!(loaded.discord_rpc_icon_key, "custom_icon");
+
+        let mut clamped = AppConfig::default();
+        clamped.discord_rpc_icon_key = "   ".into();
+        clamped.clamp();
+        assert_eq!(clamped.discord_rpc_icon_key, "flyplayer_icon");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opacity_clamping() {
+        let dir = temp_dir("opacity");
+        let path = dir.join("config.config");
+
+        fs::write(&path, "opacity = 2.5\n").unwrap();
+        assert_eq!(load_from(&path).unwrap().opacity, 1.0);
+
+        fs::write(&path, "opacity = -1.0\n").unwrap();
+        assert_eq!(load_from(&path).unwrap().opacity, 0.0);
+
+        fs::write(&path, "opacity = NaN\n").unwrap();
+        assert_eq!(
+            load_from(&path).unwrap().opacity,
+            AppConfig::default().opacity
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

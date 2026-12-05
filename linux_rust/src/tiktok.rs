@@ -1,0 +1,999 @@
+//! TikTok audio extraction: yt-dlp primary with a JSON API fallback.
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::local::track_from_local_path;
+use crate::types::Track;
+
+const TIKTOK_HOSTS: &[&str] = &[
+    "tiktok.com",
+    "www.tiktok.com",
+    "m.tiktok.com",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+];
+const MAX_RESPONSE_BYTES: u64 = 15 * 1024 * 1024;
+const HTTP_TIMEOUT_SECS: u64 = 5;
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Matches only http(s) URLs whose authority is a known TikTok host.
+pub fn is_tiktok_url(input: &str) -> bool {
+    parse_tiktok_url(input.trim()).is_some()
+}
+
+/// Extracts the first TikTok URL from a pasted string.
+pub fn extract_tiktok_url(input: &str) -> Option<String> {
+    for token in input.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let start = lower
+            .find("https://")
+            .or_else(|| lower.find("http://"))
+            .unwrap_or(0);
+        let candidate = trim_url_punctuation(&token[start..]);
+        if parse_tiktok_url(candidate).is_some() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn trim_url_punctuation(value: &str) -> &str {
+    let value = value.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '!'
+        )
+    });
+    value.trim_end_matches('.')
+}
+
+fn parse_tiktok_url(input: &str) -> Option<()> {
+    let (scheme, rest) = input.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if rest.is_empty() {
+        return None;
+    }
+
+    let authority_end = rest
+        .find(|ch| ch == '/' || ch == '?' || ch == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    let host = host.trim_end_matches('.');
+    TIKTOK_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        .then_some(())
+}
+
+fn video_id_from_url(url: &str) -> Option<String> {
+    let path = url
+        .split(|ch: char| ch == '?' || ch == '#')
+        .next()
+        .unwrap_or(url);
+    let after_scheme = path.split_once("://").map(|(_, rest)| rest).unwrap_or(path);
+    let path = after_scheme
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+
+    path.split('/')
+        .rev()
+        .find(|segment| segment.len() >= 6 && segment.chars().all(|ch| ch.is_ascii_digit()))
+        .map(str::to_string)
+}
+
+/// One index record: legacy `video_id -> filename` strings still load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum IndexEntry {
+    Legacy(String),
+    Detailed {
+        filename: String,
+        #[serde(default)]
+        title: String,
+    },
+}
+
+impl IndexEntry {
+    fn filename(&self) -> &str {
+        match self {
+            IndexEntry::Legacy(filename) => filename,
+            IndexEntry::Detailed { filename, .. } => filename,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            IndexEntry::Legacy(_) => "",
+            IndexEntry::Detailed { title, .. } => title,
+        }
+    }
+}
+
+/// Map of TikTok video id to downloaded filename and title.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TiktokIndex {
+    entries: HashMap<String, IndexEntry>,
+}
+
+impl TiktokIndex {
+    pub fn load(dir: &Path) -> Self {
+        fs::read(dir.join("tiktok_index.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let data = serde_json::to_vec_pretty(&self.entries)
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+        let temp = dir.join("tiktok_index.json.tmp");
+        fs::write(&temp, data)?;
+        fs::rename(temp, dir.join("tiktok_index.json"))
+    }
+
+    pub fn lookup_existing(&mut self, dir: &Path, video_id: &str) -> Option<PathBuf> {
+        let filename = self.entries.get(video_id)?.filename().to_string();
+        let path = dir.join(filename);
+        if path.exists() {
+            Some(path)
+        } else {
+            self.entries.remove(video_id);
+            let _ = self.save(dir);
+            None
+        }
+    }
+
+    pub fn insert(&mut self, dir: &Path, video_id: &str, filename: &str) -> io::Result<()> {
+        let title = self
+            .entries
+            .get(video_id)
+            .map(|entry| entry.title().to_string())
+            .unwrap_or_default();
+        let entry = if title.is_empty() {
+            IndexEntry::Legacy(filename.to_string())
+        } else {
+            IndexEntry::Detailed {
+                filename: filename.to_string(),
+                title,
+            }
+        };
+        self.entries.insert(video_id.to_string(), entry);
+        self.save(dir)
+    }
+
+    pub fn update_filename(
+        &mut self,
+        dir: &Path,
+        old_filename: &str,
+        new_filename: &str,
+    ) -> io::Result<()> {
+        self.update_track(dir, old_filename, new_filename, "")
+    }
+
+    pub fn update_track(
+        &mut self,
+        dir: &Path,
+        old_filename: &str,
+        new_filename: &str,
+        new_title: &str,
+    ) -> io::Result<()> {
+        let mut changed = false;
+        for entry in self.entries.values_mut() {
+            if entry.filename() == old_filename {
+                *entry = IndexEntry::Detailed {
+                    filename: new_filename.to_string(),
+                    title: new_title.to_string(),
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(dir)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn remove_by_filename(&mut self, dir: &Path, filename: &str) -> io::Result<bool> {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| entry.filename() != filename);
+        if self.entries.len() == before {
+            return Ok(false);
+        }
+        self.save(dir)?;
+        Ok(true)
+    }
+}
+
+#[derive(Debug)]
+pub enum TiktokExtractOutcome {
+    Ready {
+        track: Track,
+        video_id: String,
+        already_in_library: bool,
+    },
+    Error(String),
+    Canceled,
+}
+
+#[derive(Debug, Default)]
+pub struct TiktokManager {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+    canceled: Arc<AtomicBool>,
+    staging_dirs: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl TiktokManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::SeqCst);
+
+        let pid = self
+            .active_pid
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(pid) = pid {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            #[cfg(not(unix))]
+            {
+                let pid = pid.to_string();
+                let _ = Command::new("kill").args(["-9", pid.as_str()]).status();
+            }
+        }
+
+        if let Ok(mut dirs) = self.staging_dirs.lock() {
+            for dir in dirs.drain() {
+                let _ = fs::remove_dir_all(dir.join(".staging"));
+            }
+        }
+    }
+
+    pub fn start_extract(
+        &self,
+        url: String,
+        tiktok_dir: PathBuf,
+        fallback_api: String,
+        on_status: impl Fn(String) + Send + Sync + 'static,
+        on_done: impl FnOnce(TiktokExtractOutcome) + Send + 'static,
+    ) -> Result<(), String> {
+        let key = url.trim().to_string();
+        if key.is_empty() {
+            return Err("Empty TikTok URL".into());
+        }
+
+        {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .map_err(|_| "TikTok manager lock poisoned".to_string())?;
+            if !guard.insert(key.clone()) {
+                return Err("TikTok extraction already in progress".into());
+            }
+        }
+
+        self.canceled.store(false, Ordering::SeqCst);
+        if let Ok(mut dirs) = self.staging_dirs.lock() {
+            dirs.insert(tiktok_dir.clone());
+        }
+
+        let in_flight = Arc::clone(&self.in_flight);
+        let active_pid = Arc::clone(&self.active_pid);
+        let canceled = Arc::clone(&self.canceled);
+        let staging_dirs = Arc::clone(&self.staging_dirs);
+        let dir = tiktok_dir.clone();
+        let job_key = key;
+
+        thread::spawn(move || {
+            let outcome = run_extract(
+                &url,
+                &dir,
+                &fallback_api,
+                &on_status,
+                &active_pid,
+                &canceled,
+            );
+
+            if let Ok(mut guard) = in_flight.lock() {
+                guard.remove(&job_key);
+            }
+            if let Ok(mut guard) = active_pid.lock() {
+                *guard = None;
+            }
+            if let Ok(mut dirs) = staging_dirs.lock() {
+                dirs.remove(&dir);
+            }
+            on_done(outcome);
+        });
+
+        Ok(())
+    }
+}
+
+struct Extracted {
+    track: Track,
+    video_id: String,
+    already_in_library: bool,
+}
+
+fn run_extract(
+    url: &str,
+    dir: &Path,
+    fallback_api: &str,
+    on_status: &(dyn Fn(String) + Send + Sync),
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    canceled: &Arc<AtomicBool>,
+) -> TiktokExtractOutcome {
+    if canceled.load(Ordering::SeqCst) {
+        clean_staging(dir);
+        return TiktokExtractOutcome::Canceled;
+    }
+    on_status("Downloading TikTok...".into());
+
+    match tier_one(url, dir, on_status, active_pid, canceled) {
+        Ok(extracted) => {
+            let _ = fs::remove_dir(dir.join(".staging"));
+            TiktokExtractOutcome::Ready {
+                track: extracted.track,
+                video_id: extracted.video_id,
+                already_in_library: extracted.already_in_library,
+            }
+        }
+        Err(primary_error) => {
+            if canceled.load(Ordering::SeqCst) {
+                clean_staging(dir);
+                return TiktokExtractOutcome::Canceled;
+            }
+
+            let _ = fs::remove_dir_all(dir.join(".staging"));
+            match tier_two(url, dir, fallback_api, on_status, active_pid, canceled) {
+                Ok(extracted) => {
+                    let _ = fs::remove_dir(dir.join(".staging"));
+                    TiktokExtractOutcome::Ready {
+                        track: extracted.track,
+                        video_id: extracted.video_id,
+                        already_in_library: extracted.already_in_library,
+                    }
+                }
+                Err(fallback_error) => {
+                    clean_staging(dir);
+                    if canceled.load(Ordering::SeqCst) {
+                        TiktokExtractOutcome::Canceled
+                    } else {
+                        TiktokExtractOutcome::Error(format!(
+                            "yt-dlp: {primary_error}; fallback: {fallback_error}"
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clean_staging(dir: &Path) {
+    let _ = fs::remove_dir_all(dir.join(".staging"));
+}
+
+fn tier_one(
+    url: &str,
+    dir: &Path,
+    _on_status: &(dyn Fn(String) + Send + Sync),
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    canceled: &Arc<AtomicBool>,
+) -> Result<Extracted, String> {
+    let mut index = TiktokIndex::load(dir);
+
+    if let Some(video_id) = video_id_from_url(url) {
+        if let Some(path) = existing_track(dir, &mut index, &video_id) {
+            let mut track = track_from_local_path(&path);
+            track.source = "Local".into();
+            if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
+                let _ = index.insert(dir, &video_id, filename);
+            }
+            return Ok(Extracted {
+                track,
+                video_id,
+                already_in_library: true,
+            });
+        }
+    }
+
+    let staging = dir.join(".staging");
+    fs::create_dir_all(&staging).map_err(|error| format!("create staging dir: {error}"))?;
+    if canceled.load(Ordering::SeqCst) {
+        return Err("canceled".into());
+    }
+
+    let home_arg = format!("home:{}", dir.display());
+    let temp_arg = format!("temp:{}", staging.display());
+    let mut command = Command::new("yt-dlp");
+    command.args([
+        "--no-playlist",
+        "--no-part",
+        "--newline",
+        "-x",
+        "--audio-format",
+        "mp3",
+        "--audio-quality",
+        "2",
+        "--embed-metadata",
+        "--print-json",
+        "--no-simulate",
+        "--paths",
+        &home_arg,
+        "--paths",
+        &temp_arg,
+        "-o",
+        "%(id)s.%(ext)s",
+        url,
+    ]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let child = command
+        .spawn()
+        .map_err(|error| format!("yt-dlp unavailable: {error}"))?;
+    if let Ok(mut pid) = active_pid.lock() {
+        *pid = Some(child.id());
+    }
+    let output = child.wait_with_output();
+    if let Ok(mut pid) = active_pid.lock() {
+        *pid = None;
+    }
+    let output = output.map_err(|error| format!("yt-dlp wait failed: {error}"))?;
+
+    if canceled.load(Ordering::SeqCst) {
+        return Err("canceled".into());
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            format!("yt-dlp exited with {}", output.status)
+        } else {
+            message.to_string()
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .ok_or_else(|| "yt-dlp returned no JSON metadata".to_string())?;
+
+    let video_id = json
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| video_id_from_url(url))
+        .unwrap_or_else(|| format!("tiktok-{}", unix_nanos()));
+
+    let path = output_path(dir, &staging, &video_id, &json)
+        .ok_or_else(|| "yt-dlp finished without an output file".to_string())?;
+
+    let already_in_library = index.lookup_existing(dir, &video_id).is_some();
+    if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
+        let _ = index.insert(dir, &video_id, filename);
+    }
+
+    let title = json.get("title").and_then(Value::as_str).unwrap_or("");
+    let artist = json.get("uploader").and_then(Value::as_str).unwrap_or("");
+    let duration = json.get("duration").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let track = build_track(&path, title, artist, duration);
+
+    Ok(Extracted {
+        track,
+        video_id,
+        already_in_library,
+    })
+}
+
+fn existing_track(dir: &Path, index: &mut TiktokIndex, video_id: &str) -> Option<PathBuf> {
+    if let Some(path) = index.lookup_existing(dir, video_id) {
+        return Some(path);
+    }
+    let direct = dir.join(format!("{video_id}.mp3"));
+    direct.exists().then_some(direct)
+}
+
+fn output_path(dir: &Path, staging: &Path, video_id: &str, json: &Value) -> Option<PathBuf> {
+    let candidates = [
+        json.get("_filename").and_then(Value::as_str),
+        json.get("requested_downloads")
+            .and_then(Value::as_array)
+            .and_then(|downloads| downloads.first())
+            .and_then(|download| download.get("filepath"))
+            .and_then(Value::as_str),
+    ];
+
+    for candidate in candidates.into_iter().flatten() {
+        let path = PathBuf::from(candidate);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            dir.join(path)
+        };
+        if path.exists() {
+            return Some(path);
+        }
+    }
+
+    let direct = dir.join(format!("{video_id}.mp3"));
+    if direct.exists() {
+        return Some(direct);
+    }
+
+    fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if !path.is_file() || path.starts_with(staging) {
+            return None;
+        }
+        let stem = path.file_stem().and_then(|stem| stem.to_str())?;
+        (stem == video_id).then_some(path)
+    })
+}
+
+fn tier_two(
+    url: &str,
+    dir: &Path,
+    fallback_api: &str,
+    on_status: &(dyn Fn(String) + Send + Sync),
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    canceled: &Arc<AtomicBool>,
+) -> Result<Extracted, String> {
+    if fallback_api.trim().is_empty() {
+        return Err("no fallback API configured".into());
+    }
+
+    on_status("Fallback resolver...".into());
+    if canceled.load(Ordering::SeqCst) {
+        return Err("canceled".into());
+    }
+
+    let staging = dir.join(".staging");
+    fs::create_dir_all(&staging).map_err(|error| format!("create staging dir: {error}"))?;
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .build();
+
+    let api_url = format!(
+        "{}{}url={}",
+        fallback_api,
+        if fallback_api.contains('?') { '&' } else { '?' },
+        urlencode(url)
+    );
+    let response = agent
+        .get(&api_url)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|error| format!("fallback request failed: {error}"))?;
+
+    let content_type = response
+        .header("Content-Type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.contains("text/html") {
+        return Err("fallback resolver returned HTML".into());
+    }
+
+    let body = read_capped(response, MAX_RESPONSE_BYTES)?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|error| format!("fallback JSON parse failed: {error}"))?;
+
+    if let Some(code) = value.get("code").and_then(Value::as_i64) {
+        if code != 0 {
+            let message = value
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!("fallback resolver error: {message}"));
+        }
+    }
+
+    let data = value
+        .get("data")
+        .filter(|data| data.is_object())
+        .ok_or_else(|| "fallback resolver returned no data".to_string())?;
+
+    let media_url = data
+        .get("music")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            data.get("play")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+        .ok_or_else(|| "fallback resolver returned no audio URL".to_string())?;
+
+    let video_id = data
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| video_id_from_url(url))
+        .unwrap_or_else(|| format!("tiktok-{}", unix_nanos()));
+    let file_id = video_id.replace(['/', '\\', '\0'], "_");
+
+    let title = data.get("title").and_then(Value::as_str).unwrap_or("");
+    let artist = data
+        .get("author")
+        .and_then(|author| author.get("nickname").or_else(|| author.get("unique_id")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let duration = data.get("duration").and_then(Value::as_i64).unwrap_or(0) as i32;
+
+    let part = staging.join(format!("{file_id}.mp3.part"));
+    let source = staging.join(format!("{file_id}.source"));
+
+    let media = agent
+        .get(media_url)
+        .set("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|error| format!("fallback media download failed: {error}"))?;
+    let media_type = media
+        .header("Content-Type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !is_media_type(&media_type) {
+        return Err(format!(
+            "fallback media rejected content type: {media_type}"
+        ));
+    }
+
+    let is_mp3 = media_type.contains("audio/mpeg")
+        || media_type.contains("audio/mp3")
+        || media_url
+            .split(|ch: char| ch == '?' || ch == '#')
+            .next()
+            .unwrap_or(media_url)
+            .to_ascii_lowercase()
+            .ends_with(".mp3");
+
+    let bytes = read_capped(media, MAX_RESPONSE_BYTES)?;
+    if canceled.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(&part);
+        return Err("canceled".into());
+    }
+
+    if is_mp3 {
+        fs::write(&part, bytes).map_err(|error| format!("write audio: {error}"))?;
+    } else {
+        fs::write(&source, bytes).map_err(|error| format!("write temp media: {error}"))?;
+        let result = transcode(&source, &part, active_pid, canceled);
+        let _ = fs::remove_file(&source);
+        result?;
+    }
+
+    let final_path = dir.join(format!("{file_id}.mp3"));
+    let mut index = TiktokIndex::load(dir);
+    let already_in_library = index.lookup_existing(dir, &video_id).is_some() || final_path.exists();
+
+    if canceled.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(&part);
+        return Err("canceled".into());
+    }
+    fs::rename(&part, &final_path).map_err(|error| format!("finalize audio: {error}"))?;
+
+    if let Some(filename) = final_path.file_name().and_then(|name| name.to_str()) {
+        let _ = index.insert(dir, &video_id, filename);
+    }
+    let _ = fs::remove_dir(&staging);
+
+    let track = build_track(&final_path, title, artist, duration);
+    Ok(Extracted {
+        track,
+        video_id,
+        already_in_library,
+    })
+}
+
+fn transcode(
+    source: &Path,
+    target: &Path,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    canceled: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    if canceled.load(Ordering::SeqCst) {
+        return Err("canceled".into());
+    }
+
+    let child = Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(source)
+        .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])
+        .arg(target)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("ffmpeg unavailable: {error}"))?;
+    if let Ok(mut pid) = active_pid.lock() {
+        *pid = Some(child.id());
+    }
+    let output = child.wait_with_output();
+    if let Ok(mut pid) = active_pid.lock() {
+        *pid = None;
+    }
+    let output = output.map_err(|error| format!("ffmpeg wait failed: {error}"))?;
+
+    if canceled.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(target);
+        return Err("canceled".into());
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ffmpeg failed: {}", stderr.trim()));
+    }
+    if !target.exists() {
+        return Err("ffmpeg produced no output".into());
+    }
+    Ok(())
+}
+
+fn read_capped(response: ureq::Response, limit: u64) -> Result<Vec<u8>, String> {
+    if let Some(length) = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if length > limit {
+            return Err(format!("response too large ({length} bytes)"));
+        }
+    }
+
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("response read failed: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err("response exceeded size limit".into());
+    }
+    Ok(bytes)
+}
+
+fn is_media_type(content_type: &str) -> bool {
+    if content_type.is_empty() {
+        return true;
+    }
+    content_type.starts_with("audio/")
+        || content_type.starts_with("video/")
+        || content_type.contains("octet-stream")
+        || content_type.contains("mpeg")
+        || content_type.contains("mp3")
+        || content_type.contains("ogg")
+}
+
+fn urlencode(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                encoded.push('%');
+                encoded.push(char::from(HEX[(byte >> 4) as usize]));
+                encoded.push(char::from(HEX[(byte & 0x0F) as usize]));
+            }
+        }
+    }
+    encoded
+}
+
+fn build_track(path: &Path, title: &str, artist: &str, duration: i32) -> Track {
+    let url = path.to_string_lossy().into_owned();
+    Track {
+        id: url.clone(),
+        title: non_empty(title, "TikTok video"),
+        artist: non_empty(artist, "TikTok"),
+        url,
+        art_url: String::new(),
+        duration,
+        source: "Local".into(),
+    }
+}
+
+fn non_empty(value: &str, fallback: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        fallback.into()
+    } else {
+        value.into()
+    }
+}
+
+fn unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "flyplayer-tiktok-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn matches_all_supported_tiktok_hosts() {
+        let urls = [
+            "http://tiktok.com/@user/video/1234567890",
+            "https://www.tiktok.com/@user/video/1234567890",
+            "https://m.tiktok.com/@user/video/1234567890",
+            "https://vm.tiktok.com/ZMabc123/",
+            "https://vt.tiktok.com/ZSabc123/",
+        ];
+
+        for url in urls {
+            assert!(is_tiktok_url(url), "{url}");
+            assert_eq!(extract_tiktok_url(url).as_deref(), Some(url));
+        }
+    }
+
+    #[test]
+    fn rejects_non_tiktok_urls() {
+        let urls = [
+            "https://youtube.com/watch?v=123",
+            "https://not-tiktok.com/@user/video/1234567890",
+            "https://tiktok.com.evil.example/@user/video/1234567890",
+            "https://www.tiktok.com.evil.example/x",
+            "ftp://tiktok.com/@user/video/1234567890",
+            "https://example.com/?next=https://tiktok.com/x",
+        ];
+
+        for url in urls {
+            assert!(!is_tiktok_url(url), "{url}");
+            assert_eq!(extract_tiktok_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn extracts_url_from_surrounding_text() {
+        assert_eq!(
+            extract_tiktok_url("watch: https://vm.tiktok.com/ZMabc123/ now").as_deref(),
+            Some("https://vm.tiktok.com/ZMabc123/")
+        );
+        assert_eq!(
+            extract_tiktok_url("(https://www.tiktok.com/@user/video/1234567890)").as_deref(),
+            Some("https://www.tiktok.com/@user/video/1234567890")
+        );
+    }
+
+    #[test]
+    fn index_dedups_and_self_heals_missing_files() {
+        let dir = temp_dir("index");
+        let file = dir.join("abc123.mp3");
+        fs::write(&file, b"audio").unwrap();
+
+        let mut index = TiktokIndex::load(&dir);
+        index.insert(&dir, "abc123", "abc123.mp3").unwrap();
+        index.insert(&dir, "abc123", "abc123.mp3").unwrap();
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.lookup_existing(&dir, "abc123"), Some(file.clone()));
+
+        index
+            .update_filename(&dir, "abc123.mp3", "renamed.mp3")
+            .unwrap();
+        assert_eq!(
+            index.entries.get("abc123").map(IndexEntry::filename),
+            Some("renamed.mp3")
+        );
+        index
+            .update_filename(&dir, "renamed.mp3", "abc123.mp3")
+            .unwrap();
+
+        fs::remove_file(&file).unwrap();
+        assert_eq!(index.lookup_existing(&dir, "abc123"), None);
+        assert!(!index.entries.contains_key("abc123"));
+        assert!(!TiktokIndex::load(&dir).entries.contains_key("abc123"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_track_persists_filename_and_title_and_keeps_local_fingerprint() {
+        let dir = temp_dir("update-track");
+        let original = dir.join("abc123.mp3");
+        fs::write(&original, b"tiktok audio bytes").unwrap();
+        let before = crate::local::compute_file_fingerprint(&original).unwrap();
+
+        let mut index = TiktokIndex::load(&dir);
+        index.insert(&dir, "abc123", "abc123.mp3").unwrap();
+        index
+            .update_track(&dir, "abc123.mp3", "New Title.mp3", "New Title")
+            .unwrap();
+
+        let renamed = dir.join("New Title.mp3");
+        fs::rename(&original, &renamed).unwrap();
+
+        let reloaded = TiktokIndex::load(&dir);
+        match reloaded.entries.get("abc123") {
+            Some(IndexEntry::Detailed { filename, title }) => {
+                assert_eq!(filename, "New Title.mp3");
+                assert_eq!(title, "New Title");
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
+
+        let scanned = crate::local::scan_folder(&dir);
+        let track = scanned
+            .iter()
+            .find(|track| track.url == renamed.to_string_lossy())
+            .expect("renamed track is scanned");
+        assert_eq!(track.title, "New Title");
+        assert_eq!(track.source, "Local");
+        assert_eq!(
+            crate::local::compute_file_fingerprint(&renamed).unwrap(),
+            before
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remove_by_filename_prunes_entry_and_persists() {
+        let dir = temp_dir("remove-by-filename");
+        let mut index = TiktokIndex::load(&dir);
+        index.insert(&dir, "abc123", "abc123.mp3").unwrap();
+        index.insert(&dir, "def456", "def456.mp3").unwrap();
+
+        assert!(index.remove_by_filename(&dir, "abc123.mp3").unwrap());
+        assert!(!index.entries.contains_key("abc123"));
+        assert!(!index.remove_by_filename(&dir, "missing.mp3").unwrap());
+
+        let reloaded = TiktokIndex::load(&dir);
+        assert!(!reloaded.entries.contains_key("abc123"));
+        assert!(reloaded.entries.contains_key("def456"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}

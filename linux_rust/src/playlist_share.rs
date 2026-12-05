@@ -1,0 +1,1050 @@
+//! Share codes and clipboard helpers for playlists.
+//!
+//! Share codes use a self-contained, URL-safe Base64 payload (no third-party
+//! crates) wrapped in a compact JSON array:
+//!
+//! `GP1:<urlsafe_base64>([name, [[id, title, artist, url, art_url, duration, source], ...]])`
+//!
+//! Local tracks never expose their filesystem paths. They are serialized as
+//! `["", display_name, "", "", "", duration, "local", byte_size, fingerprint]`
+//! and resolved against the recipient's own local index on import.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use crate::local::{compute_file_fingerprint, LocalIndex};
+use crate::types::{Playlist, Track};
+
+const SHARE_PREFIX: &str = "GP1:";
+const MAX_SHARE_CODE_LEN: usize = 256 * 1024;
+const MAX_DECODED_BYTES: usize = 512 * 1024;
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+#[derive(Debug, Clone)]
+pub enum SharedEntry {
+    Remote(Track),
+    Local {
+        name: String,
+        byte_size: u64,
+        fingerprint: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedPlaylist {
+    pub name: String,
+    pub entries: Vec<SharedEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedImport {
+    pub playlist: Playlist,
+    pub skipped_notices: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExtractedPlaylist {
+    ShareCode(DecodedPlaylist),
+    Url(String),
+    /// A playlist ID or a short URL to resolve on the Spotify worker thread.
+    SpotifyUrl(String),
+    Tracks(Vec<Track>),
+}
+
+/// Encodes a playlist as a compact, copy-pasteable `GP1:` share code.
+pub fn encode_playlist(playlist: &Playlist) -> String {
+    let tracks: Vec<Value> = playlist
+        .tracks
+        .iter()
+        .map(|track| {
+            if track.source.eq_ignore_ascii_case("local") {
+                let (byte_size, fingerprint) =
+                    compute_file_fingerprint(Path::new(&track.url)).unwrap_or((0, String::new()));
+
+                json!([
+                    "",
+                    track.title,
+                    "",
+                    "",
+                    "",
+                    track.duration,
+                    "local",
+                    byte_size,
+                    fingerprint,
+                ])
+            } else {
+                let source = if track.source.eq_ignore_ascii_case("soundcloud") {
+                    "soundcloud"
+                } else {
+                    "ytmusic"
+                };
+                json!([
+                    track.id,
+                    track.title,
+                    track.artist,
+                    track.url,
+                    track.art_url,
+                    track.duration,
+                    source,
+                ])
+            }
+        })
+        .collect();
+    let value = json!([playlist.name, tracks]);
+    let text = serde_json::to_string(&value).expect("playlist JSON cannot fail");
+
+    format!("{SHARE_PREFIX}{}", base64_encode(text.as_bytes()))
+}
+
+/// Decodes a `GP1:` share code into playlist metadata and shared entries.
+pub fn decode_share_code(code: &str) -> Result<DecodedPlaylist, String> {
+    let code = code.trim();
+    if code.len() > MAX_SHARE_CODE_LEN {
+        return Err(format!(
+            "share code exceeds the maximum length of {MAX_SHARE_CODE_LEN} bytes"
+        ));
+    }
+
+    let payload = code
+        .strip_prefix(SHARE_PREFIX)
+        .or_else(|| code.strip_prefix("gp1:"))
+        .ok_or_else(|| "share code must start with GP1:".to_string())?;
+
+    let estimated_bytes = payload.len().saturating_mul(3).div_ceil(4);
+    if estimated_bytes > MAX_DECODED_BYTES {
+        return Err(format!(
+            "share payload exceeds the maximum decoded size of {MAX_DECODED_BYTES} bytes"
+        ));
+    }
+
+    let bytes = base64_decode(payload)?;
+    if bytes.len() > MAX_DECODED_BYTES {
+        return Err(format!(
+            "share payload exceeds the maximum decoded size of {MAX_DECODED_BYTES} bytes"
+        ));
+    }
+
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|err| format!("invalid share payload: {err}"))?;
+
+    decoded_from_compact(value)
+}
+
+/// Extracts a share code, URL, or embedded playlist JSON from arbitrary text.
+pub fn extract_from_text(raw: &str) -> Result<ExtractedPlaylist, String> {
+    if let Some(playlist) = find_share_code(raw) {
+        return Ok(ExtractedPlaylist::ShareCode(playlist));
+    }
+    if let Some(id) = crate::spotify_port::extract_spotify_playlist_id(raw) {
+        return Ok(ExtractedPlaylist::SpotifyUrl(id));
+    }
+    if let Some(url) = crate::spotify_port::extract_spotify_short_url(raw) {
+        return Ok(ExtractedPlaylist::SpotifyUrl(url));
+    }
+    if crate::spotify_port::contains_spotify_link(raw) {
+        return Err(crate::spotify_port::UNSUPPORTED_SPOTIFY_MSG.into());
+    }
+
+    let json_values = json_candidates(raw);
+    if let Some(url) = find_url(raw, &json_values) {
+        return Ok(ExtractedPlaylist::Url(url));
+    }
+    if let Some(extracted) = find_json(json_values) {
+        return Ok(extracted);
+    }
+    Err("no share code, URL, or playlist JSON found".into())
+}
+
+/// Resolves decoded entries against the recipient's local library.
+pub fn resolve_decoded_playlist(
+    decoded: DecodedPlaylist,
+    local_index: &mut LocalIndex,
+) -> ResolvedImport {
+    let mut playlist = Playlist {
+        id: fresh_id(),
+        name: decoded.name,
+        tracks: Vec::with_capacity(decoded.entries.len()),
+    };
+    let mut skipped_notices = Vec::new();
+
+    for entry in decoded.entries {
+        match entry {
+            SharedEntry::Remote(mut track) => {
+                let Some(source) = normalize_source(&track.source) else {
+                    continue;
+                };
+                if source == "Local" || !is_http_url(&track.url) {
+                    continue;
+                }
+                track.source = source.to_string();
+                playlist.tracks.push(track);
+            }
+            SharedEntry::Local {
+                name,
+                byte_size,
+                fingerprint,
+            } => match local_index.resolve_match(byte_size, &fingerprint) {
+                Some(track) => playlist.tracks.push(track),
+                None => skipped_notices.push(format!(
+                    "Did not transfer song: ({})---- because it was local",
+                    sanitize_notice_name(&name)
+                )),
+            },
+        }
+    }
+
+    ResolvedImport {
+        playlist,
+        skipped_notices,
+    }
+}
+
+/// Pipes `text` into `wl-copy` via stdin. Returns true when it exits successfully.
+#[allow(dead_code)]
+pub fn copy_to_clipboard(text: &str) -> bool {
+    let Ok(mut child) = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(text.as_bytes()).is_err() {
+            let _ = child.wait();
+            return false;
+        }
+    }
+
+    child.wait().map(|status| status.success()).unwrap_or(false)
+}
+
+fn find_share_code(raw: &str) -> Option<DecodedPlaylist> {
+    let bytes = raw.as_bytes();
+    let mut search_from = 0;
+
+    while let Some(offset) = raw[search_from..].find(SHARE_PREFIX) {
+        let start = search_from + offset;
+        let payload_start = start + SHARE_PREFIX.len();
+        let mut end = payload_start;
+
+        while end < bytes.len() {
+            let ch = bytes[end];
+            if ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' || ch == b'=' {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+
+        if end > payload_start {
+            if let Ok(playlist) = decode_share_code(&raw[start..end]) {
+                return Some(playlist);
+            }
+        }
+        search_from = payload_start;
+    }
+
+    None
+}
+
+fn find_url(raw: &str, json_spans: &[(usize, usize, Value)]) -> Option<String> {
+    let mut starts = Vec::new();
+    for scheme in ["https://", "http://"] {
+        starts.extend(raw.match_indices(scheme).map(|(index, _)| index));
+    }
+    starts.sort_unstable();
+
+    for start in starts {
+        if json_spans
+            .iter()
+            .any(|(begin, end, _)| start >= *begin && start < *end)
+        {
+            continue;
+        }
+
+        let end = raw[start..]
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+            .map(|offset| start + offset)
+            .unwrap_or(raw.len());
+
+        let url = raw[start..end].trim_end_matches(|ch: char| {
+            matches!(ch, ')' | ',' | '.' | ';' | ']' | '}' | '>' | '"' | '\'')
+        });
+
+        if !url.is_empty() {
+            return Some(url.to_string());
+        }
+    }
+
+    None
+}
+
+fn json_candidates(raw: &str) -> Vec<(usize, usize, Value)> {
+    let mut candidates = Vec::new();
+
+    for (index, ch) in raw.char_indices() {
+        if ch != '{' && ch != '[' {
+            continue;
+        }
+
+        let mut stream = serde_json::Deserializer::from_str(&raw[index..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next() {
+            candidates.push((index, index + stream.byte_offset(), value));
+        }
+    }
+
+    candidates
+}
+
+fn find_json(candidates: Vec<(usize, usize, Value)>) -> Option<ExtractedPlaylist> {
+    for (_, _, value) in candidates {
+        if value.get("tracks").is_some() {
+            if let Ok(playlist) = serde_json::from_value::<Playlist>(value) {
+                if let Ok(decoded) = decoded_from_playlist(playlist) {
+                    return Some(ExtractedPlaylist::ShareCode(decoded));
+                }
+            }
+        } else if value.is_array() {
+            if let Ok(tracks) = serde_json::from_value::<Vec<Track>>(value) {
+                if let Ok(tracks) = sanitize_tracks(tracks) {
+                    return Some(ExtractedPlaylist::Tracks(tracks));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn decoded_from_compact(value: Value) -> Result<DecodedPlaylist, String> {
+    let parts = value
+        .as_array()
+        .ok_or_else(|| "share payload must be an array".to_string())?;
+    if parts.len() < 2 {
+        return Err("share payload is missing name or tracks".into());
+    }
+
+    let name = parts[0].as_str().unwrap_or_default().to_string();
+    let raw_tracks = parts[1]
+        .as_array()
+        .ok_or_else(|| "share payload tracks must be an array".to_string())?;
+
+    let mut entries = Vec::with_capacity(raw_tracks.len());
+    for raw_track in raw_tracks {
+        let fields = raw_track
+            .as_array()
+            .ok_or_else(|| "each shared track must be an array".to_string())?;
+        if fields.len() < 7 {
+            return Err("each shared track needs at least 7 fields".into());
+        }
+
+        let text = |index: usize| {
+            fields
+                .get(index)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        let raw_source = text(6);
+        let source = normalize_source(&raw_source)
+            .ok_or_else(|| format!("unsupported track source: {raw_source}"))?;
+
+        if source == "Local" {
+            entries.push(SharedEntry::Local {
+                name: text(1),
+                byte_size: fields.get(7).and_then(Value::as_u64).unwrap_or(0),
+                fingerprint: text(8),
+            });
+        } else {
+            let url = text(3);
+            if !is_http_url(&url) {
+                return Err(format!(
+                    "remote track URL must start with http:// or https://: {url}"
+                ));
+            }
+            entries.push(SharedEntry::Remote(Track {
+                id: text(0),
+                title: text(1),
+                artist: text(2),
+                url,
+                art_url: text(4),
+                duration: fields.get(5).and_then(Value::as_i64).unwrap_or(0) as i32,
+                source: source.to_string(),
+            }));
+        }
+    }
+
+    Ok(DecodedPlaylist { name, entries })
+}
+
+fn decoded_from_playlist(playlist: Playlist) -> Result<DecodedPlaylist, String> {
+    let mut entries = Vec::with_capacity(playlist.tracks.len());
+
+    for track in playlist.tracks {
+        let source = normalize_source(&track.source)
+            .ok_or_else(|| format!("unsupported track source: {}", track.source))?;
+
+        if source == "Local" {
+            entries.push(SharedEntry::Local {
+                name: track.title,
+                byte_size: 0,
+                fingerprint: String::new(),
+            });
+        } else {
+            if !is_http_url(&track.url) {
+                return Err(format!(
+                    "remote track URL must start with http:// or https://: {}",
+                    track.url
+                ));
+            }
+            entries.push(SharedEntry::Remote(Track {
+                source: source.to_string(),
+                ..track
+            }));
+        }
+    }
+
+    Ok(DecodedPlaylist {
+        name: playlist.name,
+        entries,
+    })
+}
+
+fn sanitize_tracks(tracks: Vec<Track>) -> Result<Vec<Track>, String> {
+    let mut sanitized = Vec::with_capacity(tracks.len());
+
+    for mut track in tracks {
+        let source = normalize_source(&track.source)
+            .ok_or_else(|| format!("unsupported track source: {}", track.source))?;
+        if source == "Local" {
+            continue;
+        }
+        if !is_http_url(&track.url) {
+            return Err(format!(
+                "remote track URL must start with http:// or https://: {}",
+                track.url
+            ));
+        }
+        track.source = source.to_string();
+        sanitized.push(track);
+    }
+
+    Ok(sanitized)
+}
+
+fn normalize_source(source: &str) -> Option<&'static str> {
+    if source.eq_ignore_ascii_case("local") {
+        Some("Local")
+    } else if source.eq_ignore_ascii_case("soundcloud") {
+        Some("SoundCloud")
+    } else if source.eq_ignore_ascii_case("ytmusic") || source.eq_ignore_ascii_case("youtube") {
+        Some("YouTube")
+    } else {
+        None
+    }
+}
+
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn sanitize_notice_name(name: &str) -> String {
+    name.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+fn fresh_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("shared-{nanos}-{count}")
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+
+    for chunk in data.chunks(3) {
+        let first = chunk[0] as u32;
+        let second = chunk.get(1).copied().unwrap_or(0) as u32;
+        let third = chunk.get(2).copied().unwrap_or(0) as u32;
+        let bits = (first << 16) | (second << 8) | third;
+
+        out.push(BASE64_ALPHABET[((bits >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64_ALPHABET[((bits >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ALPHABET[((bits >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ALPHABET[(bits & 0x3F) as usize] as char);
+        }
+    }
+
+    out
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ if byte.is_ascii_whitespace() => continue,
+            _ => return Err(format!("invalid base64 character: {}", byte as char)),
+        } as u32;
+
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn sample_playlist() -> Playlist {
+        Playlist {
+            id: "original-id".into(),
+            name: "Road Trip".into(),
+            tracks: vec![
+                Track {
+                    id: "track-1".into(),
+                    title: "First Song".into(),
+                    artist: "Artist One".into(),
+                    url: "https://youtu.be/first".into(),
+                    art_url: "https://img.example/first.jpg".into(),
+                    duration: 215,
+                    source: "YouTube".into(),
+                },
+                Track {
+                    id: "track-2".into(),
+                    title: "Second Song".into(),
+                    artist: "Artist Two".into(),
+                    url: "https://soundcloud.com/artist/second".into(),
+                    art_url: String::new(),
+                    duration: 0,
+                    source: "SoundCloud".into(),
+                },
+            ],
+        }
+    }
+
+    fn temp_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "flyplayer-share-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn compact_code(value: Value) -> String {
+        let text = serde_json::to_string(&value).unwrap();
+        format!("{SHARE_PREFIX}{}", base64_encode(text.as_bytes()))
+    }
+
+    #[test]
+    fn share_code_roundtrip() {
+        let playlist = sample_playlist();
+        let code = encode_playlist(&playlist);
+
+        assert!(code.starts_with("GP1:"));
+        assert!(!code.contains('='));
+
+        let decoded = decode_share_code(&code).unwrap();
+        assert_eq!(decoded.name, "Road Trip");
+        assert_eq!(decoded.entries.len(), 2);
+
+        match &decoded.entries[0] {
+            SharedEntry::Remote(track) => {
+                assert_eq!(track.id, "track-1");
+                assert_eq!(track.title, "First Song");
+                assert_eq!(track.artist, "Artist One");
+                assert_eq!(track.url, "https://youtu.be/first");
+                assert_eq!(track.art_url, "https://img.example/first.jpg");
+                assert_eq!(track.duration, 215);
+                assert_eq!(track.source, "YouTube");
+            }
+            other => panic!("expected remote track, got {other:?}"),
+        }
+
+        let resolved = resolve_decoded_playlist(decoded, &mut LocalIndex::from_tracks(&[]));
+        assert_eq!(resolved.playlist.tracks.len(), 2);
+        assert!(resolved.playlist.id.starts_with("shared-"));
+        assert_ne!(resolved.playlist.id, playlist.id);
+        assert!(resolved.skipped_notices.is_empty());
+    }
+
+    #[test]
+    fn extracts_share_code_from_chat_text() {
+        let playlist = sample_playlist();
+        let code = encode_playlist(&playlist);
+        let text = format!("hey listen to {code}!!");
+
+        match extract_from_text(&text).unwrap() {
+            ExtractedPlaylist::ShareCode(found) => {
+                assert_eq!(found.name, "Road Trip");
+                assert_eq!(found.entries.len(), 2);
+            }
+            other => panic!("expected share code, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_url_from_text() {
+        let text = "check https://www.youtube.com/watch?v=abc&list=PL123, thanks!";
+        match extract_from_text(text).unwrap() {
+            ExtractedPlaylist::Url(url) => {
+                assert_eq!(url, "https://www.youtube.com/watch?v=abc&list=PL123");
+            }
+            other => panic!("expected URL, got {other:?}"),
+        }
+
+        let text = "listen: https://soundcloud.com/artist/sets/mix).";
+        match extract_from_text(text).unwrap() {
+            ExtractedPlaylist::Url(url) => {
+                assert_eq!(url, "https://soundcloud.com/artist/sets/mix");
+            }
+            other => panic!("expected URL, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_spotify_playlist_from_text() {
+        let id = "37i9dQZF1DXcBWIGoYBM5M";
+        let cases = [
+            format!("https://open.spotify.com/playlist/{id}"),
+            format!("https://open.spotify.com/playlist/{id}?si=abc123"),
+            format!("https://open.spotify.com/intl-en/playlist/{id}?si=abc#frag"),
+            format!("https://open.spotify.com/user/alice/playlist/{id}/?si=abc"),
+            format!("https://open.spotify.com/user/playlist/playlist/{id}"),
+            format!("spotify:playlist:{id}"),
+            format!("spotify%3Aplaylist%3A{id}"),
+            format!("listen to this {id} ... https://open.spotify.com/playlist/{id}/ thanks"),
+            format!(
+                "https://example.com/first then [my mix](https://open.spotify.com/playlist/{id})."
+            ),
+        ];
+
+        for text in cases {
+            match extract_from_text(&text).unwrap() {
+                ExtractedPlaylist::SpotifyUrl(found) => assert_eq!(found, id),
+                other => panic!("expected Spotify playlist, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn routes_spotify_short_links_before_generic_urls() {
+        for host in ["spotify.link", "spoti.fi"] {
+            for text in [
+                format!("https://{host}/AbC123?si=test"),
+                format!("listen: <https://{host}/AbC123?si=test> thanks"),
+                format!("https://example.com/first then (https://{host}/AbC123?si=test)."),
+                format!("{host}/AbC123?si=test"),
+            ] {
+                match extract_from_text(&text).unwrap() {
+                    ExtractedPlaylist::SpotifyUrl(url) => {
+                        assert_eq!(url, format!("https://{host}/AbC123?si=test"));
+                    }
+                    other => panic!("expected Spotify short link for {text:?}, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spotify_links_never_fall_through_to_generic_urls() {
+        for host in [
+            "spotify.com",
+            "open.spotify.com",
+            "spotify.link",
+            "spoti.fi",
+        ] {
+            for path in ["", "/", "/track/abc", "/album/abc", "/playlist/invalid"] {
+                let text = format!("listen to https://{host}{path}");
+                let result = extract_from_text(&text);
+                assert!(
+                    !matches!(result, Ok(ExtractedPlaylist::Url(_))),
+                    "Spotify reached generic URL routing: {text}"
+                );
+                if host.ends_with("spotify.com") || path.trim_matches('/').is_empty() {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        crate::spotify_port::UNSUPPORTED_SPOTIFY_MSG
+                    );
+                }
+            }
+        }
+        for text in [
+            "https://OPEN.SPOTIFY.COM/track/abc",
+            "spotify:track:abc",
+            "spotify:album:abc",
+            "https://example.com/first then https://open.spotify.com/album/abc",
+        ] {
+            assert_eq!(
+                extract_from_text(text).unwrap_err(),
+                crate::spotify_port::UNSUPPORTED_SPOTIFY_MSG,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_json_fallback() {
+        let playlist = sample_playlist();
+
+        let object_json = serde_json::to_string(&playlist).unwrap();
+        let text = format!("here is my playlist: {object_json}");
+        match extract_from_text(&text).unwrap() {
+            ExtractedPlaylist::ShareCode(found) => {
+                assert_eq!(found.name, "Road Trip");
+                assert_eq!(found.entries.len(), 2);
+            }
+            other => panic!("expected playlist object, got {other:?}"),
+        }
+
+        let tracks_json = serde_json::to_string(&playlist.tracks).unwrap();
+        let text = format!("tracks: {tracks_json} end");
+        match extract_from_text(&text).unwrap() {
+            ExtractedPlaylist::Tracks(found) => {
+                assert_eq!(found.len(), 2);
+                assert_eq!(found[1].title, "Second Song");
+            }
+            other => panic!("expected track list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gp1_export_hides_local_filesystem_paths() {
+        let path = temp_path("hidden-path.mp3");
+        fs::write(&path, b"not really audio, but enough for a fingerprint").unwrap();
+
+        let playlist = Playlist {
+            id: "local-list".into(),
+            name: "Local Mix".into(),
+            tracks: vec![Track {
+                id: path.to_string_lossy().into_owned(),
+                title: "Private Song".into(),
+                artist: "Local".into(),
+                url: path.to_string_lossy().into_owned(),
+                art_url: String::new(),
+                duration: 42,
+                source: "Local".into(),
+            }],
+        };
+
+        let code = encode_playlist(&playlist);
+        let payload = code.strip_prefix(SHARE_PREFIX).unwrap();
+        let json_text = String::from_utf8(base64_decode(payload).unwrap()).unwrap();
+        let path_text = path.to_string_lossy();
+
+        assert!(!json_text.contains(path_text.as_ref()));
+        assert!(!json_text.contains(path.file_name().unwrap().to_str().unwrap()));
+        assert!(json_text.contains("\"local\""));
+
+        let decoded = decode_share_code(&code).unwrap();
+        match &decoded.entries[0] {
+            SharedEntry::Local {
+                name,
+                byte_size,
+                fingerprint,
+            } => {
+                assert_eq!(name, "Private Song");
+                assert_eq!(*byte_size, 46);
+                assert_eq!(fingerprint.len(), 16);
+                assert!(!fingerprint.is_empty());
+            }
+            other => panic!("expected local entry, got {other:?}"),
+        }
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn fingerprints_small_and_large_files_deterministically() {
+        let small = temp_path("small.mp3");
+        fs::write(&small, b"tiny audio payload").unwrap();
+        let (small_size, small_hash) = compute_file_fingerprint(&small).unwrap();
+        assert_eq!(small_size, 18);
+        assert_eq!(small_hash.len(), 16);
+        assert_eq!(
+            small_hash,
+            compute_file_fingerprint(&small).unwrap().1,
+            "small-file fingerprint must be deterministic"
+        );
+
+        let large = temp_path("large.mp3");
+        let large_bytes = vec![b'a'; 220 * 1024];
+        fs::write(&large, &large_bytes).unwrap();
+        let (large_size, large_hash) = compute_file_fingerprint(&large).unwrap();
+        assert_eq!(large_size, 220 * 1024);
+        assert_eq!(large_hash.len(), 16);
+        assert_eq!(
+            large_hash,
+            compute_file_fingerprint(&large).unwrap().1,
+            "large-file fingerprint must be deterministic"
+        );
+
+        let mut changed = large_bytes;
+        changed[70 * 1024] = b'b';
+        fs::write(&large, changed).unwrap();
+        assert_eq!(
+            large_hash,
+            compute_file_fingerprint(&large).unwrap().1,
+            "large files only hash the start/middle/end windows"
+        );
+
+        let _ = fs::remove_file(small);
+        let _ = fs::remove_file(large);
+    }
+
+    #[test]
+    fn local_index_matches_and_missing_entries_become_notices() {
+        let matched_path = temp_path("matched.mp3");
+        let missing_path = temp_path("missing.mp3");
+        fs::write(&matched_path, b"matching local audio").unwrap();
+        fs::write(&missing_path, b"different local audio").unwrap();
+
+        let matched_track = Track {
+            id: matched_path.to_string_lossy().into_owned(),
+            title: "Matched".into(),
+            artist: "Local".into(),
+            url: matched_path.to_string_lossy().into_owned(),
+            art_url: String::new(),
+            duration: 1,
+            source: "Local".into(),
+        };
+        let (byte_size, fingerprint) = compute_file_fingerprint(&matched_path).unwrap();
+        let (_missing_size, missing_fingerprint) =
+            compute_file_fingerprint(&missing_path).unwrap();
+
+        let mut index = LocalIndex::from_tracks(&[matched_track.clone()]);
+        let decoded = DecodedPlaylist {
+            name: "Incoming".into(),
+            entries: vec![
+                SharedEntry::Local {
+                    name: "Matched".into(),
+                    byte_size,
+                    fingerprint,
+                },
+                SharedEntry::Local {
+                    name: "Bad\nName\tHere".into(),
+                    byte_size,
+                    fingerprint: missing_fingerprint,
+                },
+            ],
+        };
+
+        let resolved = resolve_decoded_playlist(decoded, &mut index);
+        assert_eq!(resolved.playlist.tracks.len(), 1);
+        assert_eq!(resolved.playlist.tracks[0].url, matched_track.url);
+        assert_eq!(
+            resolved.skipped_notices,
+            vec!["Did not transfer song: (BadNameHere)---- because it was local".to_string()]
+        );
+
+        let _ = fs::remove_file(matched_path);
+        let _ = fs::remove_file(missing_path);
+    }
+
+    #[test]
+    fn renamed_local_file_matches_via_fingerprint() {
+        let source_dir = temp_path("fingerprint-source");
+        let renamed_dir = temp_path("fingerprint-renamed");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&renamed_dir).unwrap();
+        let original = source_dir.join("original.mp3");
+        let renamed = renamed_dir.join("renamed.mp3");
+        let bytes = b"exact same audio bytes for fingerprint matching";
+        fs::write(&original, bytes).unwrap();
+        fs::write(&renamed, bytes).unwrap();
+
+        let playlist = Playlist {
+            id: "local-rename".into(),
+            name: "Renamed Mix".into(),
+            tracks: vec![Track {
+                id: original.to_string_lossy().into_owned(),
+                title: "Renamed Song".into(),
+                artist: "Local".into(),
+                url: original.to_string_lossy().into_owned(),
+                art_url: String::new(),
+                duration: 10,
+                source: "Local".into(),
+            }],
+        };
+
+        let code = encode_playlist(&playlist);
+        let decoded = decode_share_code(&code).unwrap();
+        let renamed_track = Track {
+            id: renamed.to_string_lossy().into_owned(),
+            title: "Renamed Song".into(),
+            artist: "Local".into(),
+            url: renamed.to_string_lossy().into_owned(),
+            art_url: String::new(),
+            duration: 10,
+            source: "Local".into(),
+        };
+        let mut index = LocalIndex::from_tracks(&[renamed_track]);
+        let resolved = resolve_decoded_playlist(decoded, &mut index);
+
+        assert!(resolved.skipped_notices.is_empty());
+        assert_eq!(resolved.playlist.tracks.len(), 1);
+        assert_eq!(
+            resolved.playlist.tracks[0].url,
+            renamed.to_string_lossy().as_ref()
+        );
+        assert_ne!(
+            resolved.playlist.tracks[0].url,
+            original.to_string_lossy().as_ref()
+        );
+
+        let _ = fs::remove_dir_all(source_dir);
+        let _ = fs::remove_dir_all(renamed_dir);
+    }
+
+    #[test]
+    fn missing_local_track_partial_import_preserves_valid_tracks() {
+        let matched_path = temp_path("partial-matched.mp3");
+        let missing_path = temp_path("partial-missing.mp3");
+        fs::write(&matched_path, b"matched local audio bytes").unwrap();
+        fs::write(&missing_path, b"missing local audio bytes").unwrap();
+
+        let matched_track = Track {
+            id: matched_path.to_string_lossy().into_owned(),
+            title: "Matched".into(),
+            artist: "Local".into(),
+            url: matched_path.to_string_lossy().into_owned(),
+            art_url: String::new(),
+            duration: 3,
+            source: "Local".into(),
+        };
+        let (_missing_size, missing_fingerprint) =
+            compute_file_fingerprint(&missing_path).unwrap();
+
+        let playlist = Playlist {
+            id: "partial".into(),
+            name: "Partial Mix".into(),
+            tracks: vec![
+                Track {
+                    id: "remote-1".into(),
+                    title: "Remote Song".into(),
+                    artist: "Remote Artist".into(),
+                    url: "https://youtu.be/remote".into(),
+                    art_url: String::new(),
+                    duration: 120,
+                    source: "YouTube".into(),
+                },
+                matched_track.clone(),
+                Track {
+                    id: missing_path.to_string_lossy().into_owned(),
+                    title: "Missing".into(),
+                    artist: "Local".into(),
+                    url: missing_path.to_string_lossy().into_owned(),
+                    art_url: String::new(),
+                    duration: 4,
+                    source: "Local".into(),
+                },
+            ],
+        };
+
+        let code = encode_playlist(&playlist);
+        let mut decoded = decode_share_code(&code).unwrap();
+        // Force the missing track's fingerprint to one no local file can match.
+        if let Some(SharedEntry::Local { fingerprint, .. }) = decoded.entries.last_mut() {
+            *fingerprint = missing_fingerprint;
+        }
+        let mut index = LocalIndex::from_tracks(&[matched_track]);
+        let resolved = resolve_decoded_playlist(decoded, &mut index);
+
+        assert_eq!(resolved.playlist.tracks.len(), 2);
+        assert_eq!(resolved.playlist.tracks[0].title, "Remote Song");
+        assert_eq!(resolved.playlist.tracks[1].url, playlist.tracks[1].url);
+        assert_eq!(
+            resolved.skipped_notices,
+            vec!["Did not transfer song: (Missing)---- because it was local".to_string()]
+        );
+
+        let _ = fs::remove_file(matched_path);
+        let _ = fs::remove_file(missing_path);
+    }
+
+    #[test]
+    fn rejects_oversized_share_codes_before_decoding() {
+        let oversized = format!("{SHARE_PREFIX}{}", "A".repeat(MAX_SHARE_CODE_LEN));
+        let error = decode_share_code(&oversized).unwrap_err();
+        assert!(error.contains("maximum length"));
+    }
+
+    #[test]
+    fn source_allowlist_normalizes_and_rejects_unknowns() {
+        let allowed = compact_code(json!([
+            "Allowed",
+            [
+                ["", "Local Song", "", "", "", 12, "local", 0, ""],
+                ["id", "YT Song", "Artist", "https://youtube.com/watch?v=1", "", 30, "ytmusic"],
+                ["id2", "SC Song", "Artist", "https://soundcloud.com/a/b", "", 31, "soundcloud"],
+                ["id3", "YT Alias", "Artist", "http://example.com/song", "", 32, "youtube"],
+            ]
+        ]));
+        let decoded = decode_share_code(&allowed).unwrap();
+        assert_eq!(decoded.entries.len(), 4);
+        assert!(matches!(
+            decoded.entries[0],
+            SharedEntry::Local { ref name, .. } if name == "Local Song"
+        ));
+        assert!(matches!(
+            &decoded.entries[1],
+            SharedEntry::Remote(track) if track.source == "YouTube"
+        ));
+        assert!(matches!(
+            &decoded.entries[2],
+            SharedEntry::Remote(track) if track.source == "SoundCloud"
+        ));
+        assert!(matches!(
+            &decoded.entries[3],
+            SharedEntry::Remote(track) if track.source == "YouTube"
+        ));
+
+        let unknown = compact_code(json!([
+            "Bad",
+            [["id", "Song", "Artist", "https://example.com", "", 0, "spotify"]]
+        ]));
+        assert!(decode_share_code(&unknown).is_err());
+
+        let non_http = compact_code(json!([
+            "Bad URL",
+            [["id", "Song", "Artist", "file:///etc/passwd", "", 0, "youtube"]]
+        ]));
+        assert!(decode_share_code(&non_http).is_err());
+    }
+}

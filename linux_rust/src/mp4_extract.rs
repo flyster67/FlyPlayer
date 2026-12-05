@@ -1,0 +1,224 @@
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::types::Track;
+
+const STDERR_CAP: usize = 4096;
+
+/// Single-slot background MP3 extractor.
+pub struct Mp4Extractor {
+    busy: Arc<AtomicBool>,
+}
+
+impl Mp4Extractor {
+    pub fn new() -> Self {
+        Self {
+            busy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    pub fn start<F>(&self, input_path: PathBuf, on_done: F) -> Result<(), String>
+    where
+        F: FnOnce(Result<Track, String>) + Send + 'static,
+    {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err("MP3 extraction already in progress".into());
+        }
+        let guard = BusyGuard(Arc::clone(&self.busy));
+
+        std::thread::Builder::new()
+            .name("mp4-extract".into())
+            .spawn(move || {
+                let _guard = guard;
+                let result = extract_mp3(&input_path)
+                    .map(|final_path| crate::local::track_from_local_path(&final_path));
+                on_done(result);
+            })
+            .map_err(|err| format!("failed to start MP3 extraction thread: {err}"))?;
+
+        Ok(())
+    }
+}
+
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Returns the partial output path and the final MP3 path next to `input`.
+pub fn part_and_final_paths(input: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let dir = input
+        .parent()
+        .ok_or_else(|| "input path has no parent directory".to_string())?;
+    let stem = input
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| "input path has no file stem".to_string())?;
+    Ok((
+        dir.join(format!(".{stem}.mp3.part")),
+        dir.join(format!("{stem}.mp3")),
+    ))
+}
+
+fn extract_mp3(input: &Path) -> Result<PathBuf, String> {
+    extract_mp3_with_bin("ffmpeg", input)
+}
+
+/// Extracts an MP3 next to `input` using `ffmpeg_bin`, exposing the final path.
+pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, String> {
+    let (part_path, final_path) = part_and_final_paths(input)?;
+
+    let mut child = match Command::new(ffmpeg_bin)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(input)
+        .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])
+        .arg(&part_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            let message = if err.kind() == std::io::ErrorKind::NotFound {
+                format!("ffmpeg not found ('{ffmpeg_bin}'): install ffmpeg to extract MP3 audio")
+            } else {
+                format!("failed to start '{ffmpeg_bin}': {err}")
+            };
+            return Err(message);
+        }
+    };
+
+    let stderr = match child.stderr.take() {
+        Some(stderr) => {
+            let mut buffer = Vec::new();
+            let mut capped = stderr.take(STDERR_CAP as u64);
+            let _ = capped.read_to_end(&mut buffer);
+            String::from_utf8_lossy(&buffer).trim().to_string()
+        }
+        None => String::new(),
+    };
+
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("failed to wait for '{ffmpeg_bin}': {err}"));
+        }
+    };
+
+    if !status.success() {
+        let _ = fs::remove_file(&part_path);
+        let mut message = format!("MP3 extraction failed ({status})");
+        if !stderr.is_empty() {
+            message.push_str(&format!(": {stderr}"));
+        }
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("libmp3lame") || lower.contains("encoder") {
+            message.push_str(" (MP3 encoding requires ffmpeg with libmp3lame support)");
+        }
+        return Err(message);
+    }
+
+    if !part_path.exists() {
+        let _ = fs::remove_file(&part_path);
+        return Err("ffmpeg reported success but produced no output file".into());
+    }
+
+    fs::rename(&part_path, &final_path).map_err(|err| {
+        let _ = fs::remove_file(&part_path);
+        format!("failed to finalize MP3 output: {err}")
+    })?;
+
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "flyplayer-mp4-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn part_and_final_paths_are_adjacent_and_hidden() {
+        let input = Path::new("/tmp/Some Artist - Some Title.mp4");
+        let (part, final_path) = part_and_final_paths(input).unwrap();
+        assert_eq!(
+            part,
+            PathBuf::from("/tmp/.Some Artist - Some Title.mp3.part")
+        );
+        assert_eq!(
+            final_path,
+            PathBuf::from("/tmp/Some Artist - Some Title.mp3")
+        );
+    }
+
+    #[test]
+    fn missing_binary_reports_ffmpeg_and_cleans_part() {
+        let dir = temp_dir("missing-bin");
+        let input = dir.join("song.mp4");
+        fs::write(&input, b"fake mp4 bytes").unwrap();
+        let (part, _) = part_and_final_paths(&input).unwrap();
+        fs::write(&part, b"stale partial output").unwrap();
+
+        let error =
+            extract_mp3_with_bin("flyplayer-definitely-missing-ffmpeg", &input).unwrap_err();
+        assert!(error.to_ascii_lowercase().contains("ffmpeg"));
+        assert!(!part.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_zero_exit_cleans_part() {
+        let dir = temp_dir("non-zero-exit");
+        let input = dir.join("song.mp4");
+        fs::write(&input, b"fake mp4 bytes").unwrap();
+        let (part, final_path) = part_and_final_paths(&input).unwrap();
+        fs::write(&part, b"stale partial output").unwrap();
+
+        let error = extract_mp3_with_bin("sh", &input).unwrap_err();
+        assert!(error.contains("MP3 extraction failed"));
+        assert!(!part.exists());
+        assert!(!final_path.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn busy_extractor_rejects_second_start() {
+        let extractor = Mp4Extractor::new();
+        assert!(!extractor.is_busy());
+        extractor.busy.store(true, Ordering::SeqCst);
+
+        let error = extractor
+            .start(PathBuf::from("/tmp/unused.mp4"), |_| {})
+            .unwrap_err();
+        assert_eq!(error, "MP3 extraction already in progress");
+    }
+}

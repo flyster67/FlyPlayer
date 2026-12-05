@@ -1,0 +1,2527 @@
+mod art;
+mod cache;
+mod config;
+mod discord_rpc;
+mod local;
+mod mp4_extract;
+mod mpv_ffi;
+mod playlist_share;
+mod search;
+mod spotify_port;
+mod storage;
+mod tiktok;
+mod types;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use slint::{
+    Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode,
+    VecModel,
+};
+use slint::winit_030::WinitWindowAccessor;
+
+use crate::art::{ArtManager, ArtResult};
+use crate::cache::TrackCache;
+use crate::config::{parse_hex_rgb, AppConfig, BackgroundMode, ConfigWatcher};
+use crate::mpv_ffi::{AudioEngine, MpvUpdate};
+use crate::playlist_share::ExtractedPlaylist;
+use crate::search::{SearchEvent, SearchManager};
+use crate::storage::Storage;
+use crate::types::{
+    format_duration, manual_next_index, manual_prev_index, Playlist, RepeatMode, SourceMode, Track,
+};
+
+slint::include_modules!();
+
+const STREAM_URL_TTL_SECS: u64 = 2 * 3600;
+
+struct AppState {
+    config: AppConfig,
+    watcher: ConfigWatcher,
+    storage: Storage,
+    cache: TrackCache,
+    search: SearchManager,
+    art: ArtManager,
+    audio: AudioEngine,
+    discord_rpc: discord_rpc::DiscordRpc,
+    mp4_extractor: Arc<mp4_extract::Mp4Extractor>,
+    tiktok_manager: Arc<tiktok::TiktokManager>,
+    tiktok_ready_track: Option<Track>,
+    spotify_cancel: Option<Arc<AtomicBool>>,
+    track_model: Rc<VecModel<TrackItem>>,
+    playlist_model: Rc<VecModel<SharedString>>,
+    playlist_cards_model: Rc<VecModel<PlaylistCardItem>>,
+    expanded_playlists: HashSet<String>,
+    queue: Vec<Track>,
+    local_tracks: Vec<Track>,
+    active_source: SourceMode,
+    playing_index: Option<usize>,
+    playing_playlist_id: Option<String>,
+    current_track: Option<Track>,
+    fallback_url: Option<String>,
+    search_gen: u64,
+    pending_query: String,
+    loaded_wallpaper_path: String,
+    art_cache: HashMap<String, (Image, Image, (u8, u8, u8))>,
+    volume_dirty: bool,
+}
+
+fn rgba_to_slint_image(rgba: &[u8], w: u32, h: u32) -> Image {
+    let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba, w, h);
+    Image::from_rgba8(buf)
+}
+
+fn generate_frosted_grain_image() -> Image {
+    const SIZE: u32 = 128;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let mut seed: u32 = 0x9E37_79B9;
+    for chunk in pixels.chunks_exact_mut(4) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let lum = if (seed & 1) == 0 { 255 } else { 180 };
+        let alpha = ((seed >> 8) & 0xFF) as u8;
+        chunk[0] = lum;
+        chunk[1] = lum;
+        chunk[2] = lum;
+        chunk[3] = alpha;
+    }
+    rgba_to_slint_image(&pixels, SIZE, SIZE)
+}
+
+fn color_from_rgb((r, g, b): (u8, u8, u8)) -> Color {
+    Color::from_rgb_u8(r, g, b)
+}
+
+fn is_local_track_source(source: &str) -> bool {
+    source.eq_ignore_ascii_case("Local") || source.eq_ignore_ascii_case("TikTok")
+}
+
+fn load_wallpaper_image(path: &str) -> Option<Image> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = if let Some(rest) = trimmed.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| std::path::PathBuf::from(trimmed))
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    let img = image::open(&resolved).ok()?;
+    let img = if img.width() > 1280 || img.height() > 800 {
+        img.resize(1280, 800, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(rgba_to_slint_image(rgba.as_raw(), w, h))
+}
+
+fn apply_theme(
+    ui: &AppWindow,
+    cfg: &AppConfig,
+    ambient: Option<(u8, u8, u8)>,
+    loaded_wallpaper_path: &mut String,
+) {
+    let theme = ui.global::<Theme>();
+    theme.set_opacity(cfg.opacity);
+    theme.set_bg_mode(cfg.background_mode as i32);
+    theme.set_bg_color(color_from_rgb(parse_hex_rgb(&cfg.bg_hex)));
+    theme.set_card_color(color_from_rgb(parse_hex_rgb(&cfg.card_hex)));
+    theme.set_border_color(color_from_rgb(parse_hex_rgb(&cfg.border_hex)));
+    let accent = parse_hex_rgb(&cfg.accent_hex);
+    theme.set_accent_color(color_from_rgb(accent));
+    theme.set_ambient_color(color_from_rgb(ambient.unwrap_or(accent)));
+    theme.set_grain_alpha(cfg.frosted_grain);
+
+    if cfg.background_mode == BackgroundMode::Wallpaper {
+        if cfg.wallpaper_path != *loaded_wallpaper_path {
+            if let Some(img) = load_wallpaper_image(&cfg.wallpaper_path) {
+                theme.set_wallpaper_image(img);
+                theme.set_has_wallpaper(true);
+                *loaded_wallpaper_path = cfg.wallpaper_path.clone();
+            } else {
+                theme.set_wallpaper_image(Image::default());
+                theme.set_has_wallpaper(false);
+                loaded_wallpaper_path.clear();
+            }
+        }
+    } else if !loaded_wallpaper_path.is_empty() || theme.get_has_wallpaper() {
+        theme.set_wallpaper_image(Image::default());
+        theme.set_has_wallpaper(false);
+        loaded_wallpaper_path.clear();
+    }
+}
+
+fn track_to_item(
+    t: &Track,
+    is_fav: bool,
+    art_cache: &HashMap<String, (Image, Image, (u8, u8, u8))>,
+) -> TrackItem {
+    let cached_thumb = if !t.art_url.is_empty() {
+        art_cache.get(&t.art_url).map(|(thumb, _, _)| thumb.clone())
+    } else {
+        None
+    };
+    TrackItem {
+        id: t.id.as_str().into(),
+        title: t.title.as_str().into(),
+        artist: if t.artist.is_empty() {
+            "Unknown Artist".into()
+        } else {
+            t.artist.as_str().into()
+        },
+        duration_str: format_duration(t.duration).into(),
+        source: t.source.as_str().into(),
+        has_art: cached_thumb.is_some(),
+        art: cached_thumb.unwrap_or_default(),
+        is_favorite: is_fav,
+        is_mp4: t.url.to_ascii_lowercase().ends_with(".mp4"),
+        can_rename: is_local_track_source(&t.source),
+    }
+}
+
+fn ensure_track_art(
+    t: &Track,
+    art_cache: &mut HashMap<String, (Image, Image, (u8, u8, u8))>,
+    art: &ArtManager,
+) {
+    if t.art_url.is_empty() || art_cache.contains_key(&t.art_url) {
+        return;
+    }
+    if let Some(res) = art.get_cached(&t.art_url) {
+        let thumb = rgba_to_slint_image(&res.thumb_rgba, res.thumb_w, res.thumb_h);
+        let cover = rgba_to_slint_image(&res.cover_rgba, res.cover_w, res.cover_h);
+        art_cache.insert(res.url.clone(), (thumb, cover, res.ambient_rgb));
+    } else {
+        art.request(&t.art_url);
+    }
+}
+
+fn filtered_playlist_tracks(pl: &Playlist, query: &str) -> Vec<Track> {
+    let ql = query.trim().to_lowercase();
+    pl.tracks
+        .iter()
+        .filter(|t| {
+            ql.is_empty()
+                || t.title.to_lowercase().contains(&ql)
+                || t.artist.to_lowercase().contains(&ql)
+        })
+        .cloned()
+        .collect()
+}
+
+fn current_ambient_rgb(state: &AppState) -> Option<(u8, u8, u8)> {
+    state
+        .current_track
+        .as_ref()
+        .and_then(|t| state.art_cache.get(&t.art_url))
+        .map(|(_, _, rgb)| *rgb)
+}
+
+fn sync_settings_previews(ui: &AppWindow, cfg: &AppConfig) {
+    ui.set_cfg_bg_preview(color_from_rgb(parse_hex_rgb(&cfg.bg_hex)));
+    ui.set_cfg_card_preview(color_from_rgb(parse_hex_rgb(&cfg.card_hex)));
+    ui.set_cfg_border_preview(color_from_rgb(parse_hex_rgb(&cfg.border_hex)));
+    ui.set_cfg_accent_preview(color_from_rgb(parse_hex_rgb(&cfg.accent_hex)));
+}
+
+fn sync_settings_to_ui(ui: &AppWindow, cfg: &AppConfig) {
+    ui.set_cfg_opacity(cfg.opacity);
+    ui.set_cfg_bg_mode(cfg.background_mode as i32);
+    ui.set_cfg_wallpaper_path(cfg.wallpaper_path.as_str().into());
+    ui.set_cfg_bg_hex(cfg.bg_hex.as_str().into());
+    ui.set_cfg_card_hex(cfg.card_hex.as_str().into());
+    ui.set_cfg_border_hex(cfg.border_hex.as_str().into());
+    ui.set_cfg_accent_hex(cfg.accent_hex.as_str().into());
+    sync_settings_previews(ui, cfg);
+    ui.set_cfg_frosted_grain(cfg.frosted_grain);
+    ui.set_cfg_prefetch_count(cfg.startup_prefetch_count as i32);
+    ui.set_cfg_discord_rpc(cfg.discord_rpc);
+    ui.set_cfg_discord_rpc_show_song(cfg.discord_rpc_show_song);
+    ui.set_cfg_discord_client_id(cfg.discord_client_id.as_str().into());
+}
+
+fn read_settings_from_ui(ui: &AppWindow, config: &AppConfig) -> AppConfig {
+    let bg_mode = match ui.get_cfg_bg_mode() {
+        1 => BackgroundMode::Wallpaper,
+        2 => BackgroundMode::Color,
+        _ => BackgroundMode::Transparent,
+    };
+    let mut cfg = AppConfig {
+        opacity: ui.get_cfg_opacity(),
+        background_mode: bg_mode,
+        wallpaper_path: ui.get_cfg_wallpaper_path().to_string(),
+        bg_hex: ui.get_cfg_bg_hex().to_string(),
+        card_hex: ui.get_cfg_card_hex().to_string(),
+        border_hex: ui.get_cfg_border_hex().to_string(),
+        accent_hex: ui.get_cfg_accent_hex().to_string(),
+        frosted_grain: ui.get_cfg_frosted_grain(),
+        startup_prefetch_count: ui.get_cfg_prefetch_count().max(0) as usize,
+        discord_rpc: ui.get_cfg_discord_rpc(),
+        discord_rpc_show_song: ui.get_cfg_discord_rpc_show_song(),
+        discord_client_id: ui.get_cfg_discord_client_id().trim().to_string(),
+        ..config.clone()
+    };
+    cfg.clamp();
+    cfg
+}
+
+fn set_status(ui: &AppWindow, msg: &str, is_error: bool) {
+    ui.set_status_text(msg.into());
+    ui.set_status_is_error(is_error);
+}
+
+fn flush_dirty_volume(state: &mut AppState) {
+    if state.volume_dirty {
+        let _ = config::save_volume(config::mpv_to_volume(state.audio.volume));
+        state.volume_dirty = false;
+    }
+}
+
+fn push_discord_rpc(state: &AppState) {
+    let playing = state.audio.is_playing || state.audio.autoplay_on_load;
+    state.discord_rpc.update(discord_rpc::PlaybackSnapshot {
+        track: state.current_track.clone().filter(|_| playing || state.audio.paused),
+        playing,
+        paused: state.audio.paused,
+        position_secs: state.audio.position,
+        duration_secs: state.audio.duration,
+        show_song: state.config.discord_rpc_show_song,
+        icon_key: state.config.discord_rpc_icon_key.clone(),
+    });
+}
+
+fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, append: bool) {
+    if !append {
+        state.queue.clear();
+        state.track_model.set_vec(Vec::new());
+    }
+
+    for t in tracks {
+        let is_fav = state.storage.is_favorite(&t);
+        ensure_track_art(&t, &mut state.art_cache, &state.art);
+        let item = track_to_item(&t, is_fav, &state.art_cache);
+        state.track_model.push(item);
+        state.queue.push(t);
+    }
+
+    // Recompute active playing highlight if current track is in the visible list
+    let playing_idx = state.current_track.as_ref().and_then(|cur| {
+        state.queue.iter().position(|t| t.identity_eq(cur))
+    });
+    state.playing_index = playing_idx;
+    ui.set_playing_index(playing_idx.map(|i| i as i32).unwrap_or(-1));
+}
+
+fn refresh_playlist_names(state: &mut AppState, ui: &AppWindow) {
+    let names: Vec<SharedString> = state
+        .storage
+        .playlists()
+        .iter()
+        .map(|p| format!("{} ({})", p.name, p.tracks.len()).into())
+        .collect();
+    state.playlist_model.set_vec(names);
+    let len = state.storage.playlists().len() as i32;
+    if ui.get_active_playlist_index() >= len {
+        ui.set_active_playlist_index(len - 1);
+    }
+}
+
+fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
+    let pls = state.storage.playlists().to_vec();
+    let playing_pl_idx = state
+        .playing_playlist_id
+        .as_ref()
+        .and_then(|pid| pls.iter().position(|p| p.id == *pid))
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    ui.set_playing_playlist_index(playing_pl_idx);
+
+    let mut cards = Vec::with_capacity(pls.len());
+    for pl in &pls {
+        let expanded = state.expanded_playlists.contains(&pl.id);
+        let filtered = filtered_playlist_tracks(pl, query);
+        let count = filtered.len() as i32;
+        let tracks_model = if expanded {
+            let mut items = Vec::with_capacity(filtered.len());
+            for t in &filtered {
+                let is_fav = state.storage.is_favorite(t);
+                ensure_track_art(t, &mut state.art_cache, &state.art);
+                items.push(track_to_item(t, is_fav, &state.art_cache));
+            }
+            ModelRc::from(Rc::new(VecModel::from(items)))
+        } else {
+            ModelRc::default()
+        };
+        cards.push(PlaylistCardItem {
+            id: pl.id.as_str().into(),
+            name: pl.name.as_str().into(),
+            count,
+            expanded,
+            tracks: tracks_model,
+        });
+    }
+    state.playlist_cards_model.set_vec(cards);
+}
+
+fn reset_playlist_import(ui: &AppWindow, cancel: &mut Option<Arc<AtomicBool>>) {
+    if let Some(cancel) = cancel.take() {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    ui.set_spotify_porting(false);
+    ui.set_spotify_port_progress("".into());
+    ui.set_share_text("".into());
+    ui.set_share_status("".into());
+    ui.set_share_is_import(true);
+    ui.set_show_share_modal(false);
+    ui.set_show_spotify_done_modal(false);
+    ui.set_spotify_done_summary("".into());
+    ui.set_spotify_done_note("".into());
+    ui.set_spotify_failed_tracks(ModelRc::default());
+}
+
+fn finish_playlist_import(state: &mut AppState, ui: &AppWindow, playlist: Playlist) -> bool {
+    match state.storage.add_playlist(playlist) {
+        Ok(idx) => {
+            let pl = &state.storage.playlists()[idx];
+            let name = pl.name.clone();
+            state.expanded_playlists.insert(pl.id.clone());
+            state.active_source = SourceMode::Playlists;
+            ui.set_active_source(SourceMode::Playlists as i32);
+            refresh_playlist_names(state, ui);
+            let q = ui.get_search_query().to_string();
+            refresh_view_for_source(state, ui, &q);
+            ui.set_share_text("".into());
+            ui.set_share_status("".into());
+            ui.set_show_share_modal(false);
+            set_status(ui, &format!("Imported playlist '{name}'"), false);
+            true
+        }
+        Err(err) => {
+            let msg = format!("Failed to save playlist: {err}");
+            ui.set_show_share_modal(true);
+            ui.set_share_status(msg.clone().into());
+            set_status(ui, &msg, true);
+            false
+        }
+    }
+}
+
+fn refresh_view_for_source(state: &mut AppState, ui: &AppWindow, query: &str) {
+    let q = query.trim();
+    ui.set_show_retry(false);
+    ui.set_show_load_more(false);
+
+    match state.active_source {
+        SourceMode::Favorites => {
+            let favs: Vec<Track> = state
+                .storage
+                .favorites()
+                .iter()
+                .filter(|t| {
+                    q.is_empty()
+                        || t.title.to_lowercase().contains(&q.to_lowercase())
+                        || t.artist.to_lowercase().contains(&q.to_lowercase())
+                })
+                .cloned()
+                .collect();
+            let count = favs.len();
+            apply_queue_to_ui(state, ui, favs, false);
+            set_status(ui, &format!("{count} favorites"), false);
+        }
+        SourceMode::Playlists => {
+            refresh_playlist_cards(state, ui, q);
+            let count = state.storage.playlists().len();
+            if count == 0 {
+                set_status(ui, "No playlists. Click '+ New' to create one.", false);
+            } else {
+                set_status(ui, &format!("{count} playlists"), false);
+            }
+        }
+        SourceMode::Local => {
+            let ql = q.to_lowercase();
+            let tracks: Vec<Track> = state
+                .local_tracks
+                .iter()
+                .filter(|t| {
+                    ql.is_empty()
+                        || t.title.to_lowercase().contains(&ql)
+                        || t.artist.to_lowercase().contains(&ql)
+                })
+                .cloned()
+                .collect();
+            let count = tracks.len();
+            apply_queue_to_ui(state, ui, tracks, false);
+            set_status(ui, &format!("{count} local tracks"), false);
+        }
+        SourceMode::YouTube | SourceMode::SoundCloud => {
+            if q.is_empty() {
+                let mix = state.cache.recent_mix(state.active_source, 50);
+                let count = mix.len();
+                apply_queue_to_ui(state, ui, mix, false);
+                if count > 0 {
+                    set_status(ui, &format!("Recent & played ({count} cached)"), false);
+                } else {
+                    set_status(ui, "Search to discover tracks", false);
+                }
+            }
+        }
+    }
+}
+
+fn play_track_at(state: &mut AppState, ui: &AppWindow, idx: usize) {
+    let Some(track) = state.queue.get(idx).cloned() else {
+        return;
+    };
+    play_track(state, ui, track, Some(idx));
+}
+
+fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<usize>) {
+    state.playing_index = idx;
+    state.current_track = Some(track.clone());
+    state.audio.duration = 0.0;
+    ui.set_playing_index(idx.map(|i| i as i32).unwrap_or(-1));
+
+    ui.set_current_title(if track.title.is_empty() {
+        "Unknown Title".into()
+    } else {
+        track.title.as_str().into()
+    });
+    ui.set_current_artist(if track.artist.is_empty() {
+        "Unknown Artist".into()
+    } else {
+        track.artist.as_str().into()
+    });
+    ui.set_current_is_fav(state.storage.is_favorite(&track));
+    ui.set_position_sec(0.0);
+    ui.set_position_str("0:00".into());
+    ui.set_duration_sec(track.duration.max(0) as f32);
+    ui.set_duration_str(format_duration(track.duration).into());
+
+    if !track.art_url.is_empty() {
+        if let Some((_, cover, rgb)) = state.art_cache.get(&track.art_url) {
+            ui.set_current_art(cover.clone());
+            ui.set_current_has_art(true);
+            let rgb = *rgb;
+            apply_theme(ui, &state.config, Some(rgb), &mut state.loaded_wallpaper_path);
+        } else {
+            ui.set_current_has_art(false);
+            apply_theme(ui, &state.config, None, &mut state.loaded_wallpaper_path);
+            state.art.request(&track.art_url);
+        }
+    } else {
+        ui.set_current_has_art(false);
+        apply_theme(ui, &state.config, None, &mut state.loaded_wallpaper_path);
+    }
+
+    if track.source != "Local" {
+        state.cache.record_play(&track);
+        let _ = state.cache.save();
+    }
+
+    if let Some(cached_stream) = state.cache.get_fresh_stream_url(&track).map(str::to_string) {
+        state.fallback_url = Some(track.url.clone());
+        state.audio.play(&cached_stream);
+    } else {
+        state.fallback_url = None;
+        state.audio.play(&track.url);
+    }
+
+    set_status(ui, &format!("Playing: {}", track.title), false);
+    push_discord_rpc(state);
+}
+
+fn spawn_search(state: &mut AppState, ui: &AppWindow, query: &str) {
+    let q = query.trim();
+    if q.is_empty() {
+        state.search.cancel();
+        refresh_view_for_source(state, ui, "");
+        return;
+    }
+    if q.starts_with("http://") || q.starts_with("https://") {
+        let direct = Track {
+            id: q.to_string(),
+            title: q.to_string(),
+            artist: "Web Stream".into(),
+            url: q.to_string(),
+            art_url: String::new(),
+            duration: 0,
+            source: "Web".into(),
+        };
+        apply_queue_to_ui(state, ui, vec![direct], false);
+        play_track_at(state, ui, 0);
+        return;
+    }
+
+    ui.set_is_loading(true);
+    ui.set_show_retry(false);
+    ui.set_show_load_more(false);
+    set_status(ui, "Searching...", false);
+
+    let weak = ui.as_weak();
+    let source = state.active_source;
+    let query_owned = q.to_string();
+    let state_ptr = state as *mut AppState;
+    let _ = state_ptr; // not passed across threads
+
+    // Event callback delivered via slint::invoke_from_event_loop in main wiring below.
+    let cb = make_search_callback(weak, source, query_owned);
+    state.search_gen = state.search.search(q, source, cb);
+}
+
+thread_local! {
+    static GLOBAL_STATE: RefCell<Option<Rc<RefCell<AppState>>>> = const { RefCell::new(None) };
+}
+
+fn with_global_state<F: FnOnce(&Rc<RefCell<AppState>>)>(f: F) {
+    GLOBAL_STATE.with(|slot| {
+        if let Some(rc) = slot.borrow().as_ref() {
+            f(rc);
+        }
+    });
+}
+
+fn make_search_callback(
+    weak: slint::Weak<AppWindow>,
+    source: SourceMode,
+    query: String,
+) -> Arc<dyn Fn(SearchEvent) + Send + Sync> {
+    Arc::new(move |ev| {
+        let weak = weak.clone();
+        let query = query.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut state = rc.borrow_mut();
+                match ev {
+                    SearchEvent::Tracks {
+                        gen,
+                        tracks,
+                        replace,
+                        has_more,
+                    } => {
+                        if gen != state.search_gen {
+                            return;
+                        }
+                        if !tracks.is_empty() {
+                            state.cache.record_search_results(source, &query, &tracks);
+                        }
+                        apply_queue_to_ui(&mut state, &ui, tracks, !replace);
+                        ui.set_show_load_more(has_more);
+                        set_status(
+                            &ui,
+                            &format!(
+                                "{} tracks{}",
+                                state.queue.len(),
+                                if has_more { " (more available)" } else { "" }
+                            ),
+                            false,
+                        );
+                    }
+                    SearchEvent::Finished {
+                        gen,
+                        total,
+                        has_more,
+                    } => {
+                        if gen != state.search_gen {
+                            return;
+                        }
+                        ui.set_is_loading(false);
+                        ui.set_show_load_more(has_more);
+                        let _ = state.cache.save();
+                        if total == 0 && state.queue.is_empty() {
+                            set_status(&ui, "No tracks found", false);
+                        } else {
+                            set_status(
+                                &ui,
+                                &format!(
+                                    "{} tracks loaded{}",
+                                    state.queue.len(),
+                                    if has_more { " (Load more available)" } else { "" }
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    SearchEvent::Failed { gen, error } => {
+                        if gen != state.search_gen {
+                            return;
+                        }
+                        ui.set_is_loading(false);
+                        ui.set_show_retry(true);
+                        set_status(&ui, &format!("Search error: {error}"), true);
+                    }
+                }
+            });
+        });
+    })
+}
+
+fn read_clipboard_text() -> Option<String> {
+    let try_cmd = |bin: &str, args: &[&str]| -> Option<String> {
+        let out = Command::new(bin).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+    try_cmd("wl-paste", &["--no-newline"]).or_else(|| try_cmd("xclip", &["-o", "-selection", "clipboard"]))
+}
+
+fn rewrite_track_path(track: &mut Track, old_path: &str, new_path: &str, new_title: &str) -> bool {
+    if track.url == old_path || track.id == old_path {
+        track.id = new_path.into();
+        track.url = new_path.into();
+        track.title = new_title.into();
+        true
+    } else {
+        false
+    }
+}
+
+fn rename_local_track(
+    state: &mut AppState,
+    ui: &AppWindow,
+    old_path: &str,
+    new_title: &str,
+) -> Result<Track, String> {
+    let old = Path::new(old_path);
+    let (new_path, sanitized_title) =
+        local::rename_local_file(old, new_title).map_err(|e| format!("Rename failed: {e}"))?;
+    let new_path_str = new_path.to_string_lossy().to_string();
+
+    let mut updated_track = None;
+    for t in &mut state.local_tracks {
+        if rewrite_track_path(t, old_path, &new_path_str, &sanitized_title) && updated_track.is_none() {
+            updated_track = Some(t.clone());
+        }
+    }
+    for t in &mut state.queue {
+        if rewrite_track_path(t, old_path, &new_path_str, &sanitized_title) && updated_track.is_none() {
+            updated_track = Some(t.clone());
+        }
+    }
+    if let Some(cur) = &mut state.current_track {
+        if rewrite_track_path(cur, old_path, &new_path_str, &sanitized_title) {
+            ui.set_current_title(sanitized_title.as_str().into());
+            if updated_track.is_none() {
+                updated_track = Some(cur.clone());
+            }
+        }
+    }
+    if state.audio.current_url == old_path {
+        state.audio.current_url = new_path_str.clone();
+    }
+
+    if let (Some(old_name), Some(new_name)) = (
+        old.file_name().and_then(|n| n.to_str()),
+        new_path.file_name().and_then(|n| n.to_str()),
+    ) {
+        let tiktok_dir = state.config.resolved_tiktok_dir();
+        let mut idx = tiktok::TiktokIndex::load(&tiktok_dir);
+        let _ = idx.update_track(&tiktok_dir, old_name, new_name, &sanitized_title);
+    }
+
+    let _ = state
+        .storage
+        .update_local_track_path(old_path, &new_path_str, &sanitized_title);
+
+    let q = ui.get_search_query().to_string();
+    match state.active_source {
+        SourceMode::Playlists => {
+            refresh_playlist_names(state, ui);
+            refresh_playlist_cards(state, ui, &q);
+        }
+        SourceMode::Local | SourceMode::Favorites => {
+            refresh_view_for_source(state, ui, &q);
+        }
+        SourceMode::YouTube | SourceMode::SoundCloud => {
+            for (i, t) in state.queue.iter().enumerate() {
+                if t.url == new_path_str {
+                    let is_fav = state.storage.is_favorite(t);
+                    state
+                        .track_model
+                        .set_row_data(i, track_to_item(t, is_fav, &state.art_cache));
+                }
+            }
+            refresh_playlist_cards(state, ui, &q);
+        }
+    }
+
+    Ok(updated_track.unwrap_or_else(|| local::track_from_local_path(&new_path)))
+}
+
+fn finalize_tiktok_ready_track(
+    state: &mut AppState,
+    ui: &AppWindow,
+    edited_title: &str,
+) -> Option<Track> {
+    let mut track = state.tiktok_ready_track.take()?;
+    let trimmed = edited_title.trim();
+    if !trimmed.is_empty() && trimmed != track.title {
+        if let Ok(updated) = rename_local_track(state, ui, &track.url, trimmed) {
+            track = updated;
+        }
+    }
+    Some(track)
+}
+
+fn spawn_local_scan(weak: slint::Weak<AppWindow>, dirs: Vec<PathBuf>) {
+    std::thread::spawn(move || {
+        let mut seen = HashSet::new();
+        let mut tracks = Vec::new();
+        for dir in dirs {
+            for t in local::scan_folder(&dir) {
+                if seen.insert(t.url.clone()) {
+                    tracks.push(t);
+                }
+            }
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut state = rc.borrow_mut();
+                state.local_tracks = tracks;
+                if state.active_source == SourceMode::Local {
+                    let q = ui.get_search_query().to_string();
+                    refresh_view_for_source(&mut state, &ui, &q);
+                }
+            });
+        });
+    });
+}
+
+fn spawn_startup_prefetch(candidates: Vec<Track>) {
+    if candidates.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for t in candidates {
+            if t.url.is_empty() {
+                continue;
+            }
+            if let Ok(resolved) = search::resolve_stream_url(&t.url) {
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_global_state(|rc| {
+                        let mut state = rc.borrow_mut();
+                        state
+                            .cache
+                            .set_stream_url(&t, resolved, STREAM_URL_TTL_SECS);
+                        let _ = state.cache.save();
+                    });
+                });
+            }
+        }
+    });
+}
+
+fn main() {
+    let (config, config_path) = AppConfig::load_or_create();
+    let watcher = ConfigWatcher::new(config_path);
+    let storage = Storage::new_default();
+    let cache = TrackCache::load_default();
+
+    let ui = AppWindow::new().expect("Failed to initialize Slint UI");
+    ui.global::<Theme>()
+        .set_grain_image(generate_frosted_grain_image());
+    let mut loaded_wallpaper_path = String::new();
+    apply_theme(&ui, &config, None, &mut loaded_wallpaper_path);
+
+    let weak_mpv = ui.as_weak();
+    let mut audio = AudioEngine::new(move || {
+        let weak = weak_mpv.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut state = rc.borrow_mut();
+                let updates = state.audio.drain_events();
+                for upd in updates {
+                    match upd {
+                        MpvUpdate::Position(pos) => {
+                            ui.set_position_sec(pos as f32);
+                            ui.set_position_str(format_duration(pos as i32).into());
+                        }
+                        MpvUpdate::Duration(dur) => {
+                            ui.set_duration_sec(dur.max(1.0) as f32);
+                            ui.set_duration_str(format_duration(dur as i32).into());
+                            if let Some(track) = state.current_track.as_mut() {
+                                track.duration = dur.max(0.0) as i32;
+                                push_discord_rpc(&state);
+                            }
+                        }
+                        MpvUpdate::PlayState(playing) => {
+                            ui.set_is_playing(playing);
+                            push_discord_rpc(&state);
+                        }
+                        MpvUpdate::Paused => push_discord_rpc(&state),
+                        MpvUpdate::TrackFinished => {
+                            if state.audio.repeat_mode == RepeatMode::One {
+                                if let Some(cur) =
+                                    state.playing_index.filter(|&i| i < state.queue.len())
+                                {
+                                    play_track_at(&mut state, &ui, cur);
+                                } else if let Some(track) = state.current_track.clone() {
+                                    play_track(&mut state, &ui, track, None);
+                                }
+                            } else {
+                                match state
+                                    .audio
+                                    .repeat_mode
+                                    .next_index_on_finish(state.playing_index, state.queue.len())
+                                {
+                                    Some(next) => play_track_at(&mut state, &ui, next),
+                                    None => {
+                                        if !state.queue.is_empty() {
+                                            set_status(&ui, "Queue finished.", false);
+                                        }
+                                        push_discord_rpc(&state);
+                                    }
+                                }
+                            }
+                        }
+                        MpvUpdate::Error(msg) => {
+                            if let Some(fallback) = state.fallback_url.take() {
+                                // Cached direct stream expired; clear it and play original webpage URL.
+                                if let Some(cur) = state.current_track.clone() {
+                                    state.cache.set_stream_url(&cur, String::new(), 0);
+                                    let _ = state.cache.save();
+                                }
+                                state.audio.play(&fallback);
+                            } else {
+                                set_status(&ui, &format!("Playback error: {msg}"), true);
+                            }
+                        }
+                        MpvUpdate::Shutdown => {
+                            ui.set_is_playing(false);
+                        }
+                    }
+                }
+            });
+        });
+    })
+    .expect("Failed to initialize libmpv");
+
+    let initial_vol = config::volume_to_mpv(config::load_volume());
+    audio.set_volume(initial_vol);
+    ui.set_volume(initial_vol as f32);
+
+    let weak_art = ui.as_weak();
+    let art = ArtManager::new(Arc::new(move |res: ArtResult| {
+        let weak = weak_art.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut state = rc.borrow_mut();
+                let thumb = rgba_to_slint_image(&res.thumb_rgba, res.thumb_w, res.thumb_h);
+                let cover = rgba_to_slint_image(&res.cover_rgba, res.cover_w, res.cover_h);
+                state.art_cache.insert(
+                    res.url.clone(),
+                    (thumb.clone(), cover.clone(), res.ambient_rgb),
+                );
+
+                for i in 0..state.queue.len() {
+                    if state.queue[i].art_url == res.url {
+                        if let Some(mut row) = state.track_model.row_data(i) {
+                            row.art = thumb.clone();
+                            row.has_art = true;
+                            state.track_model.set_row_data(i, row);
+                        }
+                    }
+                }
+
+                if state.active_source == SourceMode::Playlists {
+                    let needs_refresh = state.storage.playlists().iter().any(|pl| {
+                        state.expanded_playlists.contains(&pl.id)
+                            && pl.tracks.iter().any(|t| t.art_url == res.url)
+                    });
+                    if needs_refresh {
+                        let q = ui.get_search_query().to_string();
+                        refresh_playlist_cards(&mut state, &ui, &q);
+                    }
+                }
+
+                if let Some(cur) = &state.current_track {
+                    if cur.art_url == res.url {
+                        ui.set_current_art(cover);
+                        ui.set_current_has_art(true);
+                        let s = &mut *state;
+                        apply_theme(
+                            &ui,
+                            &s.config,
+                            Some(res.ambient_rgb),
+                            &mut s.loaded_wallpaper_path,
+                        );
+                    }
+                }
+            });
+        });
+    }));
+
+    let track_model = Rc::new(VecModel::default());
+    let playlist_model = Rc::new(VecModel::default());
+    let playlist_cards_model = Rc::new(VecModel::default());
+    ui.set_tracks(ModelRc::from(track_model.clone()));
+    ui.set_playlist_names(ModelRc::from(playlist_model.clone()));
+    ui.set_playlist_cards(ModelRc::from(playlist_cards_model.clone()));
+    sync_settings_to_ui(&ui, &config);
+
+    let mut prefetch_list = Vec::new();
+    if config.startup_prefetch_count > 0 {
+        prefetch_list.extend(cache.top_prefetch_candidates(SourceMode::YouTube, config.startup_prefetch_count));
+        prefetch_list.extend(cache.top_prefetch_candidates(SourceMode::SoundCloud, config.startup_prefetch_count));
+    }
+
+    let state = Rc::new(RefCell::new(AppState {
+        discord_rpc: discord_rpc::DiscordRpc::from_config(&config),
+        config,
+        watcher,
+        storage,
+        cache,
+        search: SearchManager::new(),
+        art,
+        audio,
+        mp4_extractor: Arc::new(mp4_extract::Mp4Extractor::new()),
+        tiktok_manager: Arc::new(tiktok::TiktokManager::new()),
+        tiktok_ready_track: None,
+        spotify_cancel: None,
+        track_model,
+        playlist_model,
+        playlist_cards_model,
+        expanded_playlists: HashSet::new(),
+        queue: Vec::new(),
+        local_tracks: Vec::new(),
+        active_source: SourceMode::YouTube,
+        playing_index: None,
+        playing_playlist_id: None,
+        current_track: None,
+        fallback_url: None,
+        search_gen: 0,
+        pending_query: String::new(),
+        loaded_wallpaper_path,
+        art_cache: HashMap::new(),
+        volume_dirty: false,
+    }));
+
+    GLOBAL_STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+
+    {
+        let mut s = state.borrow_mut();
+        refresh_playlist_names(&mut s, &ui);
+        refresh_view_for_source(&mut s, &ui, "");
+    }
+    let startup_tiktok_dir = state.borrow().config.resolved_tiktok_dir();
+    spawn_startup_prefetch(prefetch_list);
+    spawn_local_scan(
+        ui.as_weak(),
+        vec![local::default_music_dir(), startup_tiktok_dir],
+    );
+
+    // Debounce timers for live search typing & volume persistence
+    let debounce_timer = Rc::new(Timer::default());
+    let volume_timer = Rc::new(Timer::default());
+    let weak_ui = ui.as_weak();
+
+    // Window controls
+    {
+        let weak = ui.as_weak();
+        ui.on_drag_window(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let _ = w.drag_window();
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_minimize_window(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().set_minimized(true);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_maximize_window(move || {
+            if let Some(ui) = weak.upgrade() {
+                let max = ui.window().is_maximized();
+                ui.window().set_maximized(!max);
+            }
+        });
+    }
+    {
+        let vtimer = volume_timer.clone();
+        ui.on_close_window(move || {
+            vtimer.stop();
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                s.search.cancel();
+                if let Some(cancel) = s.spotify_cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                flush_dirty_volume(&mut s);
+                let _ = s.cache.save();
+                s.discord_rpc.shutdown();
+            });
+            let _ = slint::quit_event_loop();
+        });
+    }
+    {
+        let vtimer = volume_timer.clone();
+        ui.window().on_close_requested(move || {
+            vtimer.stop();
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                s.search.cancel();
+                if let Some(cancel) = s.spotify_cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                flush_dirty_volume(&mut s);
+                let _ = s.cache.save();
+                s.discord_rpc.shutdown();
+            });
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    // Source selection
+    {
+        let weak = ui.as_weak();
+        let timer = debounce_timer.clone();
+        ui.on_source_selected(move |idx| {
+            timer.stop();
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                s.search.cancel();
+                ui.set_is_loading(false);
+                s.active_source = match idx {
+                    1 => SourceMode::SoundCloud,
+                    2 => SourceMode::Local,
+                    3 => SourceMode::Favorites,
+                    4 => SourceMode::Playlists,
+                    _ => SourceMode::YouTube,
+                };
+                if s.active_source == SourceMode::Local && s.local_tracks.is_empty() {
+                    set_status(&ui, "Scanning local music folder...", false);
+                    let tiktok_dir = s.config.resolved_tiktok_dir();
+                    spawn_local_scan(weak.clone(), vec![local::default_music_dir(), tiktok_dir]);
+                } else {
+                    let q = ui.get_search_query().to_string();
+                    if matches!(s.active_source, SourceMode::YouTube | SourceMode::SoundCloud) && !q.trim().is_empty() {
+                        spawn_search(&mut s, &ui, &q);
+                    } else {
+                        refresh_view_for_source(&mut s, &ui, &q);
+                    }
+                }
+            });
+        });
+    }
+
+    // Search typing (debounced) & submit
+    {
+        let weak = ui.as_weak();
+        let timer = debounce_timer.clone();
+        ui.on_search_changed(move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let q = text.to_string();
+                if matches!(s.active_source, SourceMode::Local | SourceMode::Favorites | SourceMode::Playlists) {
+                    refresh_view_for_source(&mut s, &ui, &q);
+                    return;
+                }
+                if q.trim().is_empty() {
+                    timer.stop();
+                    s.search.cancel();
+                    ui.set_is_loading(false);
+                    refresh_view_for_source(&mut s, &ui, "");
+                    return;
+                }
+                if q.trim().starts_with("http") {
+                    return;
+                }
+                s.pending_query = q;
+                let weak_t = weak.clone();
+                timer.start(TimerMode::SingleShot, Duration::from_millis(300), move || {
+                    let Some(ui) = weak_t.upgrade() else { return };
+                    with_global_state(|rc| {
+                        let mut s = rc.borrow_mut();
+                        let pq = s.pending_query.clone();
+                        if matches!(s.active_source, SourceMode::YouTube | SourceMode::SoundCloud) {
+                            spawn_search(&mut s, &ui, &pq);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let timer = debounce_timer.clone();
+        ui.on_search_submitted(move |text| {
+            timer.stop();
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let q = text.to_string();
+                if matches!(s.active_source, SourceMode::YouTube | SourceMode::SoundCloud) {
+                    spawn_search(&mut s, &ui, &q);
+                } else {
+                    refresh_view_for_source(&mut s, &ui, &q);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_retry_search(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let q = ui.get_search_query().to_string();
+                spawn_search(&mut s, &ui, &q);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_load_more(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if s.search.is_loading() || !s.search.has_more() {
+                    return;
+                }
+                ui.set_is_loading(true);
+                let q = ui.get_search_query().to_string();
+                let cb = make_search_callback(weak.clone(), s.active_source, q);
+                if let Some(gen) = s.search.load_more(cb) {
+                    s.search_gen = gen;
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_browse_local(move || {
+            if let Some(dir) = local::pick_folder_dialog(&local::default_music_dir()) {
+                if let Some(ui) = weak.upgrade() {
+                    set_status(&ui, "Scanning selected folder...", false);
+                }
+                let mut tiktok_dir = None;
+                with_global_state(|rc| {
+                    tiktok_dir = Some(rc.borrow().config.resolved_tiktok_dir());
+                });
+                let mut dirs = vec![dir];
+                if let Some(td) = tiktok_dir {
+                    dirs.push(td);
+                }
+                spawn_local_scan(weak.clone(), dirs);
+            }
+        });
+    }
+
+    // Track actions
+    {
+        let weak = ui.as_weak();
+        ui.on_track_activated(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if idx >= 0 {
+                    s.playing_playlist_id = None;
+                    ui.set_playing_playlist_index(-1);
+                    play_track_at(&mut s, &ui, idx as usize);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_track_fav_toggled(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(track) = s.queue.get(i).cloned() else { return };
+                let is_fav = s.storage.toggle_favorite(&track).unwrap_or(false);
+                if let Some(mut row) = s.track_model.row_data(i) {
+                    row.is_favorite = is_fav;
+                    s.track_model.set_row_data(i, row);
+                }
+                if let Some(cur) = &s.current_track {
+                    if cur.identity_eq(&track) {
+                        ui.set_current_is_fav(is_fav);
+                    }
+                }
+                if matches!(s.active_source, SourceMode::Favorites | SourceMode::Playlists) {
+                    let q = ui.get_search_query().to_string();
+                    refresh_view_for_source(&mut s, &ui, &q);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_extract_mp3(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (input_path, extractor) = {
+                let mut found = None;
+                with_global_state(|rc| {
+                    let s = rc.borrow();
+                    if let Ok(i) = usize::try_from(idx) {
+                        if let Some(track) = s.queue.get(i) {
+                            if track.url.to_ascii_lowercase().ends_with(".mp4") {
+                                found = Some((
+                                    std::path::PathBuf::from(&track.url),
+                                    Arc::clone(&s.mp4_extractor),
+                                ));
+                            }
+                        }
+                    }
+                });
+                let Some(pair) = found else { return };
+                pair
+            };
+
+            ui.set_mp4_extracting(true);
+            set_status(&ui, "Extracting MP3...", false);
+            let weak_done = weak.clone();
+            if let Err(err) = extractor.start(input_path, move |res| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak_done.upgrade() else { return };
+                    ui.set_mp4_extracting(false);
+                    match res {
+                        Ok(mp3_track) => {
+                            let title = mp3_track.title.clone();
+                            with_global_state(|rc| {
+                                let mut s = rc.borrow_mut();
+                                let already = s.local_tracks.iter().any(|t| {
+                                    t.url == mp3_track.url || t.identity_eq(&mp3_track)
+                                });
+                                if !already {
+                                    s.local_tracks.push(mp3_track);
+                                }
+                                if s.active_source == SourceMode::Local {
+                                    let q = ui.get_search_query().to_string();
+                                    refresh_view_for_source(&mut s, &ui, &q);
+                                }
+                            });
+                            set_status(&ui, &format!("Extracted MP3: {title}"), false);
+                        }
+                        Err(err) => {
+                            set_status(&ui, &err, true);
+                        }
+                    }
+                });
+            }) {
+                ui.set_mp4_extracting(false);
+                set_status(&ui, &err, true);
+            }
+        });
+    }
+
+    // Stacked playlist card actions
+    {
+        let weak = ui.as_weak();
+        ui.on_playlist_toggle_expanded(move |pidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(pi) = usize::try_from(pidx) else { return };
+                let Some(id) = s.storage.playlists().get(pi).map(|p| p.id.clone()) else {
+                    return;
+                };
+                if !s.expanded_playlists.remove(&id) {
+                    s.expanded_playlists.insert(id);
+                }
+                let q = ui.get_search_query().to_string();
+                refresh_playlist_cards(&mut s, &ui, &q);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_playlist_track_activated(move |pidx, tidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                    return;
+                };
+                let q = ui.get_search_query().to_string();
+                let Some((pl_id, tracks)) = s
+                    .storage
+                    .playlists()
+                    .get(pi)
+                    .map(|pl| (pl.id.clone(), filtered_playlist_tracks(pl, &q)))
+                else {
+                    return;
+                };
+                if ti >= tracks.len() {
+                    return;
+                }
+                s.playing_playlist_id = Some(pl_id);
+                s.queue = tracks;
+                ui.set_playing_playlist_index(pidx);
+                play_track_at(&mut s, &ui, ti);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_playlist_track_fav_toggled(move |pidx, tidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                    return;
+                };
+                let q = ui.get_search_query().to_string();
+                let Some(track) = s
+                    .storage
+                    .playlists()
+                    .get(pi)
+                    .and_then(|pl| filtered_playlist_tracks(pl, &q).into_iter().nth(ti))
+                else {
+                    return;
+                };
+                let is_fav = s.storage.toggle_favorite(&track).unwrap_or(false);
+                if let Some(cur) = &s.current_track {
+                    if cur.identity_eq(&track) {
+                        ui.set_current_is_fav(is_fav);
+                    }
+                }
+                refresh_playlist_cards(&mut s, &ui, &q);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_playlist_track_remove(move |pidx, tidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                    return;
+                };
+                let q = ui.get_search_query().to_string();
+                let pos = s.storage.playlists().get(pi).and_then(|pl| {
+                    let target = filtered_playlist_tracks(pl, &q).into_iter().nth(ti)?;
+                    pl.tracks.iter().position(|t| t.identity_eq(&target))
+                });
+                if let Some(pos) = pos {
+                    if s.storage.remove_track_from_playlist(pi, pos).unwrap_or(false) {
+                        refresh_playlist_names(&mut s, &ui);
+                        refresh_view_for_source(&mut s, &ui, &q);
+                    }
+                }
+            });
+        });
+    }
+
+    // Playback transport
+    {
+        let weak = ui.as_weak();
+        ui.on_play_pause(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if s.current_track.is_none() && !s.queue.is_empty() {
+                    play_track_at(&mut s, &ui, 0);
+                } else {
+                    let paused = s.audio.paused;
+                    s.audio.toggle_play_pause();
+                    ui.set_is_playing(s.audio.is_playing || s.audio.autoplay_on_load);
+                    if s.audio.paused != paused {
+                        push_discord_rpc(&s);
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_prev_track(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if let Some(idx) = manual_prev_index(s.playing_index, s.queue.len()) {
+                    play_track_at(&mut s, &ui, idx);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_next_track(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if let Some(idx) = manual_next_index(s.playing_index, s.queue.len()) {
+                    play_track_at(&mut s, &ui, idx);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_cycle_repeat(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let mode = s.audio.cycle_repeat();
+                ui.set_repeat_label(mode.label().into());
+                set_status(
+                    &ui,
+                    match mode {
+                        RepeatMode::Off => "Repeat: Off",
+                        RepeatMode::All => "Repeat: Playlist",
+                        RepeatMode::One => "Repeat: Song",
+                    },
+                    false,
+                );
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_current_fav(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Some(cur) = s.current_track.clone() else { return };
+                let is_fav = s.storage.toggle_favorite(&cur).unwrap_or(false);
+                ui.set_current_is_fav(is_fav);
+                for i in 0..s.queue.len() {
+                    if s.queue[i].identity_eq(&cur) {
+                        if let Some(mut row) = s.track_model.row_data(i) {
+                            row.is_favorite = is_fav;
+                            s.track_model.set_row_data(i, row);
+                        }
+                    }
+                }
+                if matches!(s.active_source, SourceMode::Favorites | SourceMode::Playlists) {
+                    let q = ui.get_search_query().to_string();
+                    refresh_view_for_source(&mut s, &ui, &q);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_extract_mp3(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (input_path, extractor) = {
+                let mut found = None;
+                with_global_state(|rc| {
+                    let s = rc.borrow();
+                    if let Ok(i) = usize::try_from(idx) {
+                        if let Some(track) = s.queue.get(i) {
+                            if track.url.to_ascii_lowercase().ends_with(".mp4") {
+                                found = Some((
+                                    std::path::PathBuf::from(&track.url),
+                                    Arc::clone(&s.mp4_extractor),
+                                ));
+                            }
+                        }
+                    }
+                });
+                let Some(pair) = found else { return };
+                pair
+            };
+
+            ui.set_mp4_extracting(true);
+            set_status(&ui, "Extracting MP3...", false);
+            let weak_done = weak.clone();
+            if let Err(err) = extractor.start(input_path, move |res| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak_done.upgrade() else { return };
+                    ui.set_mp4_extracting(false);
+                    match res {
+                        Ok(mp3_track) => {
+                            let title = mp3_track.title.clone();
+                            with_global_state(|rc| {
+                                let mut s = rc.borrow_mut();
+                                let already = s.local_tracks.iter().any(|t| {
+                                    t.url == mp3_track.url || t.identity_eq(&mp3_track)
+                                });
+                                if !already {
+                                    s.local_tracks.push(mp3_track);
+                                }
+                                if s.active_source == SourceMode::Local {
+                                    let q = ui.get_search_query().to_string();
+                                    refresh_view_for_source(&mut s, &ui, &q);
+                                }
+                            });
+                            set_status(&ui, &format!("Extracted MP3: {title}"), false);
+                        }
+                        Err(err) => {
+                            set_status(&ui, &err, true);
+                        }
+                    }
+                });
+            }) {
+                ui.set_mp4_extracting(false);
+                set_status(&ui, &err, true);
+            }
+        });
+    }
+
+    ui.on_seek_to(move |sec| {
+        with_global_state(|rc| {
+            let mut s = rc.borrow_mut();
+            let previous = s.audio.position;
+            s.audio.seek_absolute(sec as f64);
+            s.audio.position = (sec as f64).max(0.0);
+            if (s.audio.position - previous).abs() > 2.0 {
+                push_discord_rpc(&s);
+            }
+        });
+    });
+
+    {
+        let vtimer = volume_timer.clone();
+        ui.on_volume_changed(move |vol| {
+            let vol_i = vol.round() as i32;
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                s.audio.set_volume(vol_i);
+                s.volume_dirty = true;
+            });
+            vtimer.start(TimerMode::SingleShot, Duration::from_millis(350), move || {
+                with_global_state(|rc| {
+                    let mut s = rc.borrow_mut();
+                    flush_dirty_volume(&mut s);
+                });
+            });
+        });
+    }
+
+    ui.on_key_shortcut(move |cmd| {
+        with_global_state(|rc| {
+            let mut s = rc.borrow_mut();
+            let delta = match cmd.as_str() {
+                "seek_back" => -5.0,
+                "seek_fwd" => 5.0,
+                _ => return,
+            };
+            let previous = s.audio.position;
+            s.audio.seek_relative(delta);
+            s.audio.position = (previous + delta).max(0.0);
+            if s.audio.duration > 0.0 {
+                s.audio.position = s.audio.position.min(s.audio.duration);
+            }
+            if (s.audio.position - previous).abs() > 2.0 {
+                push_discord_rpc(&s);
+            }
+        });
+    });
+
+    // Playlist actions
+    {
+        let weak = ui.as_weak();
+        ui.on_new_playlist(move |name| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if let Ok(idx) = s.storage.create_playlist(name.as_str()) {
+                    let id = s.storage.playlists()[idx].id.clone();
+                    s.expanded_playlists.insert(id);
+                    refresh_playlist_names(&mut s, &ui);
+                    if s.active_source == SourceMode::Playlists {
+                        let q = ui.get_search_query().to_string();
+                        refresh_view_for_source(&mut s, &ui, &q);
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_rename_playlist(move |pidx, name| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(idx) = usize::try_from(pidx) else { return };
+                if s.storage.rename_playlist(idx, name.as_str()).unwrap_or(false) {
+                    refresh_playlist_names(&mut s, &ui);
+                    if s.active_source == SourceMode::Playlists {
+                        let q = ui.get_search_query().to_string();
+                        refresh_view_for_source(&mut s, &ui, &q);
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_open_rename_track(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(track) = s.queue.get(i) else { return };
+                if !is_local_track_source(&track.source) {
+                    return;
+                }
+                ui.set_rename_track_mode(true);
+                ui.set_modal_is_rename(false);
+                ui.set_rename_track_index(idx);
+                ui.set_modal_input(track.title.as_str().into());
+                ui.set_show_name_modal(true);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_rename_local_track(move |idx, new_title| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(old_path) = s
+                    .queue
+                    .get(i)
+                    .filter(|t| is_local_track_source(&t.source))
+                    .map(|t| t.url.clone())
+                else {
+                    return;
+                };
+                match rename_local_track(&mut s, &ui, &old_path, new_title.as_str()) {
+                    Ok(updated) => set_status(&ui, &format!("Renamed to {}", updated.title), false),
+                    Err(e) => set_status(&ui, &e, true),
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_open_delete_track(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let state = rc.borrow();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(track) = state
+                    .queue
+                    .get(i)
+                    .filter(|track| is_local_track_source(&track.source))
+                else {
+                    return;
+                };
+                ui.set_delete_track_index(idx);
+                ui.set_delete_track_title(track.title.as_str().into());
+                ui.set_show_delete_modal(true);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_confirm_delete_local_track(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut state = rc.borrow_mut();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(track) = state
+                    .queue
+                    .get(i)
+                    .filter(|track| is_local_track_source(&track.source))
+                    .cloned()
+                else {
+                    return;
+                };
+                let Some(filename) = Path::new(&track.url)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                else {
+                    set_status(&ui, "Failed to delete track: invalid filename", true);
+                    return;
+                };
+
+                let was_playing =
+                    state.current_track.as_ref().is_some_and(|current| {
+                        current.url == track.url || current.identity_eq(&track)
+                    }) || state.audio.current_url == track.url;
+                let playing_index = state.playing_index;
+                let selected_index = ui.get_selected_index();
+                if was_playing {
+                    state.audio.stop();
+                    state.current_track = None;
+                    state.fallback_url = None;
+                    state.playing_index = None;
+                    state.playing_playlist_id = None;
+                    ui.set_playing_playlist_index(-1);
+                    ui.set_playing_index(-1);
+                    ui.set_current_title("Nothing playing".into());
+                    ui.set_current_artist("Pick a track from the list".into());
+                    ui.set_current_has_art(false);
+                    ui.set_current_art(Image::default());
+                    ui.set_current_is_fav(false);
+                    ui.set_is_playing(false);
+                    ui.set_position_sec(0.0);
+                    ui.set_duration_sec(0.0);
+                    ui.set_position_str("0:00".into());
+                    ui.set_duration_str("0:00".into());
+                    {
+                        let state = &mut *state;
+                        apply_theme(
+                            &ui,
+                            &state.config,
+                            None,
+                            &mut state.loaded_wallpaper_path,
+                        );
+                    }
+                }
+                if let Err(err) = std::fs::remove_file(&track.url) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        set_status(&ui, &format!("Failed to delete track: {err}"), true);
+                        return;
+                    }
+                }
+
+                state
+                    .local_tracks
+                    .retain(|local| local.url != track.url && local.id != track.url);
+                state
+                    .queue
+                    .retain(|queued| queued.url != track.url && queued.id != track.url);
+                state.playing_index = if was_playing {
+                    None
+                } else {
+                    playing_index.and_then(|playing| {
+                        (playing != i).then_some(if playing > i { playing - 1 } else { playing })
+                    })
+                };
+                ui.set_playing_index(
+                    state
+                        .playing_index
+                        .map(|playing| playing as i32)
+                        .unwrap_or(-1),
+                );
+                ui.set_selected_index(if selected_index == idx {
+                    -1
+                } else if selected_index > idx {
+                    selected_index - 1
+                } else {
+                    selected_index
+                });
+
+                let tiktok_dir = state.config.resolved_tiktok_dir();
+                let _ = tiktok::TiktokIndex::load(&tiktok_dir)
+                    .remove_by_filename(&tiktok_dir, filename);
+                let _ = state.storage.remove_local_track_path(&track.url);
+
+                let query = ui.get_search_query().to_string();
+                refresh_view_for_source(&mut state, &ui, &query);
+                refresh_playlist_names(&mut state, &ui);
+                refresh_playlist_cards(&mut state, &ui, &query);
+                set_status(&ui, &format!("Deleted {}", track.title), false);
+            });
+        });
+    }
+
+    // TikTok sound extraction modal
+    {
+        let weak = ui.as_weak();
+        ui.on_tiktok_paste_clipboard(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(text) = read_clipboard_text() {
+                ui.set_tiktok_url_input(text.into());
+                ui.set_tiktok_status("".into());
+            } else {
+                ui.set_tiktok_status("Clipboard is empty or unavailable".into());
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_tiktok_start_extract(move |url_text| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(url) = tiktok::extract_tiktok_url(url_text.as_str()) else {
+                ui.set_tiktok_status("Enter a valid TikTok URL".into());
+                return;
+            };
+            ui.set_tiktok_modal_state(1);
+            ui.set_tiktok_status("Resolving link...".into());
+
+            let mut params = None;
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                params = Some((
+                    s.tiktok_manager.clone(),
+                    s.config.resolved_tiktok_dir(),
+                    s.config.tiktok_fallback_api.clone(),
+                ));
+            });
+            let Some((manager, tiktok_dir, fallback_api)) = params else {
+                return;
+            };
+
+            let weak_status = weak.clone();
+            let weak_done = weak.clone();
+            if let Err(err) = manager.start_extract(
+                url,
+                tiktok_dir,
+                fallback_api,
+                move |status| {
+                    let weak = weak_status.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.set_tiktok_status(status.into());
+                        }
+                    });
+                },
+                move |outcome| {
+                    let weak = weak_done.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        match outcome {
+                            tiktok::TiktokExtractOutcome::Ready {
+                                track,
+                                video_id: _,
+                                already_in_library,
+                            } => {
+                                with_global_state(|rc| {
+                                    let mut s = rc.borrow_mut();
+                                    s.tiktok_ready_track = Some(track.clone());
+                                    if !s.local_tracks.iter().any(|t| t.url == track.url) {
+                                        s.local_tracks.push(track.clone());
+                                        if s.active_source == SourceMode::Local {
+                                            let q = ui.get_search_query().to_string();
+                                            refresh_view_for_source(&mut s, &ui, &q);
+                                        }
+                                    }
+                                });
+                                ui.set_tiktok_modal_state(2);
+                                ui.set_tiktok_ready_title(track.title.as_str().into());
+                                ui.set_tiktok_already_in_library(already_in_library);
+                                ui.set_tiktok_status("".into());
+                            }
+                            tiktok::TiktokExtractOutcome::Error(e) => {
+                                ui.set_tiktok_modal_state(0);
+                                ui.set_tiktok_status(e.into());
+                            }
+                            tiktok::TiktokExtractOutcome::Canceled => {
+                                ui.set_tiktok_modal_state(0);
+                                ui.set_tiktok_status("Canceled".into());
+                            }
+                        }
+                    });
+                },
+            ) {
+                ui.set_tiktok_modal_state(0);
+                ui.set_tiktok_status(err.into());
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_tiktok_cancel_extract(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                rc.borrow().tiktok_manager.cancel();
+            });
+            ui.set_tiktok_modal_state(0);
+            ui.set_tiktok_status("Canceled".into());
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_tiktok_play_now(move |edited_title| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if let Some(track) = finalize_tiktok_ready_track(&mut s, &ui, edited_title.as_str()) {
+                    s.playing_playlist_id = None;
+                    ui.set_playing_playlist_index(-1);
+                    let idx = if let Some(pos) = s.queue.iter().position(|t| t.url == track.url) {
+                        pos
+                    } else {
+                        let s = &mut *s;
+                        let is_fav = s.storage.is_favorite(&track);
+                        ensure_track_art(&track, &mut s.art_cache, &s.art);
+                        s.track_model
+                            .push(track_to_item(&track, is_fav, &s.art_cache));
+                        s.queue.push(track.clone());
+                        s.queue.len() - 1
+                    };
+                    play_track(&mut s, &ui, track, Some(idx));
+                }
+            });
+            ui.set_show_tiktok_modal(false);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_tiktok_finish_ready(move |edited_title| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let _ = finalize_tiktok_ready_track(&mut s, &ui, edited_title.as_str());
+            });
+            ui.set_show_tiktok_modal(false);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_delete_playlist(move |pidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(idx) = usize::try_from(pidx) else { return };
+                let deleted_id = s.storage.playlists().get(idx).map(|p| p.id.clone());
+                if s.storage.delete_playlist(idx).unwrap_or(false) {
+                    if let Some(id) = deleted_id {
+                        s.expanded_playlists.remove(&id);
+                        if s.playing_playlist_id.as_deref() == Some(&id) {
+                            s.playing_playlist_id = None;
+                            ui.set_playing_playlist_index(-1);
+                        }
+                    }
+                    refresh_playlist_names(&mut s, &ui);
+                    if s.active_source == SourceMode::Playlists {
+                        let q = ui.get_search_query().to_string();
+                        refresh_view_for_source(&mut s, &ui, &q);
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_assign_to_playlist(move |pl_idx, src_pl_idx, track_idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(pidx) = usize::try_from(pl_idx) else { return };
+                let q = ui.get_search_query().to_string();
+                let track = if track_idx < 0 {
+                    s.current_track.clone()
+                } else if src_pl_idx >= 0 {
+                    s.storage
+                        .playlists()
+                        .get(src_pl_idx as usize)
+                        .and_then(|pl| filtered_playlist_tracks(pl, &q).into_iter().nth(track_idx as usize))
+                } else {
+                    s.queue.get(track_idx as usize).cloned()
+                };
+                if let Some(t) = track {
+                    if s.storage.add_track_to_playlist(pidx, &t).unwrap_or(false) {
+                        refresh_playlist_names(&mut s, &ui);
+                        if s.active_source == SourceMode::Playlists {
+                            refresh_playlist_cards(&mut s, &ui, &q);
+                        }
+                        set_status(&ui, "Added to playlist", false);
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_share_playlist(move |pidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                let Some(pl) = usize::try_from(pidx)
+                    .ok()
+                    .and_then(|i| s.storage.playlists().get(i))
+                else {
+                    set_status(&ui, "Select a playlist to share", true);
+                    return;
+                };
+                let code = playlist_share::encode_playlist(pl);
+                let copied = playlist_share::copy_to_clipboard(&code);
+                ui.set_share_text(code.into());
+                ui.set_share_is_import(false);
+                ui.set_share_status(
+                    if copied {
+                        format!("Share code for '{}' copied to clipboard", pl.name)
+                    } else {
+                        format!("Share code ready for '{}' (copy manually)", pl.name)
+                    }
+                    .into(),
+                );
+                ui.set_show_share_modal(true);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_copy_share_code(move |code| {
+            let Some(ui) = weak.upgrade() else { return };
+            let copied = playlist_share::copy_to_clipboard(code.as_str());
+            ui.set_share_status(
+                if copied {
+                    "Copied share code to clipboard"
+                } else {
+                    "Clipboard copy failed; select and copy manually"
+                }
+                .into(),
+            );
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_cancel_spotify_port(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                reset_playlist_import(&ui, &mut s.spotify_cancel);
+                set_status(&ui, "Spotify import cancelled", false);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_import_playlist(move |raw| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_spotify_porting() {
+                return;
+            }
+            with_global_state(|rc| {
+                reset_playlist_import(&ui, &mut rc.borrow_mut().spotify_cancel);
+            });
+            ui.set_share_text(raw.clone());
+            ui.set_show_share_modal(true);
+            match playlist_share::extract_from_text(raw.as_str()) {
+                Ok(ExtractedPlaylist::ShareCode(decoded)) => {
+                    with_global_state(|rc| {
+                        let mut s = rc.borrow_mut();
+                        let mut local_index = local::LocalIndex::from_tracks(&s.local_tracks);
+                        let resolved =
+                            playlist_share::resolve_decoded_playlist(decoded, &mut local_index);
+                        let skipped = resolved.skipped_notices;
+                        finish_playlist_import(&mut s, &ui, resolved.playlist);
+                        if !skipped.is_empty() {
+                            set_status(&ui, &skipped.join("\n"), false);
+                        }
+                    });
+                }
+                Ok(ExtractedPlaylist::Tracks(tracks)) => {
+                    with_global_state(|rc| {
+                        let mut s = rc.borrow_mut();
+                        finish_playlist_import(
+                            &mut s,
+                            &ui,
+                            Playlist {
+                                id: String::new(),
+                                name: "Imported Playlist".into(),
+                                tracks,
+                            },
+                        );
+                    });
+                }
+                Ok(ExtractedPlaylist::Url(url)) => {
+                    // Spotify must never be sent to yt-dlp, even if extraction regresses.
+                    if spotify_port::contains_spotify_link(&url) {
+                        ui.set_share_status(spotify_port::UNSUPPORTED_SPOTIFY_MSG.into());
+                        set_status(&ui, spotify_port::UNSUPPORTED_SPOTIFY_MSG, true);
+                        return;
+                    }
+                    ui.set_share_text("".into());
+                    ui.set_share_status("".into());
+                    ui.set_show_share_modal(false);
+                    ui.set_is_loading(true);
+                    set_status(&ui, "Extracting playlist from URL...", false);
+                    let weak_bg = weak.clone();
+                    std::thread::spawn(move || {
+                        let result = search::resolve_playlist_url(&url);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(ui) = weak_bg.upgrade() else { return };
+                            ui.set_is_loading(false);
+                            with_global_state(|rc| {
+                                let mut s = rc.borrow_mut();
+                                match result {
+                                    Ok((name, tracks)) => {
+                                        finish_playlist_import(
+                                            &mut s,
+                                            &ui,
+                                            Playlist {
+                                                id: String::new(),
+                                                name,
+                                                tracks,
+                                            },
+                                        );
+                                    }
+                                    Err(err) => set_status(&ui, &err, true),
+                                }
+                            });
+                        });
+                    });
+                }
+                Ok(ExtractedPlaylist::SpotifyUrl(input)) => {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    with_global_state(|rc| {
+                        rc.borrow_mut().spotify_cancel = Some(cancel.clone());
+                    });
+                    ui.set_spotify_porting(true);
+                    ui.set_spotify_port_progress("Fetching Spotify playlist...".into());
+                    ui.set_share_status("".into());
+
+                    let weak_progress = weak.clone();
+                    let weak_done = weak.clone();
+                    let progress_cancel = cancel.clone();
+                    let done_cancel = cancel.clone();
+                    std::thread::spawn(move || {
+                        let result = spotify_port::port_spotify_playlist(
+                            &input,
+                            cancel,
+                            move |name, done, total| {
+                                let weak = weak_progress.clone();
+                                let progress_cancel = progress_cancel.clone();
+                                let name = name.to_owned();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = weak.upgrade() {
+                                        if ui.get_spotify_porting()
+                                            && !progress_cancel.load(Ordering::SeqCst)
+                                        {
+                                            ui.set_spotify_port_progress(
+                                                format!("Porting \"{name}\": {done} / {total}...")
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                });
+                            },
+                        );
+
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(ui) = weak_done.upgrade() else { return };
+                            with_global_state(|rc| {
+                                let mut s = rc.borrow_mut();
+                                // A cancelled worker can finish after the next import starts.
+                                if !s.spotify_cancel.as_ref().is_some_and(|active| {
+                                    Arc::ptr_eq(active, &done_cancel)
+                                }) {
+                                    return;
+                                }
+                                reset_playlist_import(&ui, &mut s.spotify_cancel);
+                                match result {
+                                    Err(err) => {
+                                        ui.set_show_share_modal(true);
+                                        ui.set_share_status(err.clone().into());
+                                        set_status(&ui, &err, true);
+                                    }
+                                    Ok(res) if res.cancelled => {
+                                        ui.set_show_share_modal(false);
+                                        set_status(&ui, "Spotify import cancelled", false);
+                                    }
+                                    Ok(res) => {
+                                        let existing_names = s
+                                            .storage
+                                            .playlists()
+                                            .iter()
+                                            .map(|playlist| playlist.name.clone())
+                                            .collect::<Vec<_>>();
+                                        let final_name = spotify_port::unique_playlist_name(
+                                            &res.playlist_name,
+                                            &existing_names,
+                                        );
+                                        let matched_count = res.tracks.len();
+                                        let total = res.total;
+                                        let note = if res.truncated_at_100 {
+                                            "Note: Spotify's public embed caps playlists at 100 tracks."
+                                        } else {
+                                            ""
+                                        };
+                                        if !finish_playlist_import(
+                                            &mut s,
+                                            &ui,
+                                            Playlist {
+                                                id: String::new(),
+                                                name: final_name.clone(),
+                                                tracks: res.tracks,
+                                            },
+                                        ) {
+                                            return;
+                                        }
+                                        ui.set_spotify_done_summary(
+                                            format!(
+                                                "Ported {matched_count}/{total} songs into \"{final_name}\""
+                                            )
+                                            .into(),
+                                        );
+                                        ui.set_spotify_done_note(note.into());
+                                        ui.set_spotify_failed_tracks(
+                                            Rc::new(VecModel::from(
+                                                res.failed
+                                                    .into_iter()
+                                                    .map(SharedString::from)
+                                                    .collect::<Vec<_>>(),
+                                            ))
+                                            .into(),
+                                        );
+                                        ui.set_show_spotify_done_modal(true);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+                Err(err) => {
+                    ui.set_share_status(err.clone().into());
+                    set_status(&ui, &err, true);
+                }
+            }
+        });
+    }
+
+    // Settings modal actions
+    {
+        let weak = ui.as_weak();
+        ui.on_open_settings(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                sync_settings_to_ui(&ui, &s.config);
+                ui.set_cfg_discord_rpc_status(s.discord_rpc.state() as i32);
+                ui.set_show_settings_modal(true);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_preview_settings(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let preview = read_settings_from_ui(&ui, &s.config);
+                sync_settings_previews(&ui, &preview);
+                let ambient = current_ambient_rgb(&s);
+                apply_theme(&ui, &preview, ambient, &mut s.loaded_wallpaper_path);
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_browse_wallpaper(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let current_path = ui.get_cfg_wallpaper_path().to_string();
+            let start_dir = std::path::Path::new(current_path.trim())
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(std::path::Path::to_path_buf)
+                .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            if let Some(chosen) = local::pick_image_dialog(&start_dir) {
+                ui.set_cfg_wallpaper_path(chosen.to_string_lossy().as_ref().into());
+                ui.set_cfg_bg_mode(BackgroundMode::Wallpaper as i32);
+                with_global_state(|rc| {
+                    let mut s = rc.borrow_mut();
+                    let preview = read_settings_from_ui(&ui, &s.config);
+                    sync_settings_previews(&ui, &preview);
+                    let ambient = current_ambient_rgb(&s);
+                    apply_theme(&ui, &preview, ambient, &mut s.loaded_wallpaper_path);
+                });
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_save_settings(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let new_cfg = read_settings_from_ui(&ui, &s.config);
+                let restart_rpc = s.config.discord_rpc != new_cfg.discord_rpc
+                    || s.config.discord_client_id != new_cfg.discord_client_id;
+                let path = s.watcher.path.clone();
+                match new_cfg.save(&path) {
+                    Ok(()) => {
+                        s.watcher.mark_synced();
+                        s.config = new_cfg;
+                        if restart_rpc {
+                            s.discord_rpc = discord_rpc::DiscordRpc::from_config(&s.config);
+                        }
+                        push_discord_rpc(&s);
+                        let ambient = current_ambient_rgb(&s);
+                        let s = &mut *s;
+                        apply_theme(&ui, &s.config, ambient, &mut s.loaded_wallpaper_path);
+                        sync_settings_to_ui(&ui, &s.config);
+                        ui.set_show_settings_modal(false);
+                        set_status(&ui, "Settings saved", false);
+                    }
+                    Err(err) => {
+                        set_status(&ui, &format!("Failed to save settings: {err}"), true);
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_cancel_settings(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let ambient = current_ambient_rgb(&s);
+                let cfg = s.config.clone();
+                apply_theme(&ui, &cfg, ambient, &mut s.loaded_wallpaper_path);
+                sync_settings_to_ui(&ui, &cfg);
+                ui.set_show_settings_modal(false);
+            });
+        });
+    }
+
+    // Live config.config watcher (updates opacity & theme colors on disk edit)
+    let config_timer = Timer::default();
+    config_timer.start(TimerMode::Repeated, Duration::from_millis(1200), move || {
+        let Some(ui) = weak_ui.upgrade() else { return };
+        if ui.get_show_settings_modal() {
+            return;
+        }
+        with_global_state(|rc| {
+            let mut s = rc.borrow_mut();
+            if let Some(new_cfg) = s.watcher.poll_changed() {
+                let restart_rpc = s.config.discord_rpc != new_cfg.discord_rpc
+                    || s.config.discord_client_id != new_cfg.discord_client_id;
+                s.config = new_cfg.clone();
+                if restart_rpc {
+                    s.discord_rpc = discord_rpc::DiscordRpc::from_config(&s.config);
+                }
+                push_discord_rpc(&s);
+                let ambient = current_ambient_rgb(&s);
+                apply_theme(&ui, &new_cfg, ambient, &mut s.loaded_wallpaper_path);
+                sync_settings_to_ui(&ui, &new_cfg);
+            }
+        });
+    });
+
+    let run_result = ui.run();
+    volume_timer.stop();
+    with_global_state(|rc| {
+        let mut s = rc.borrow_mut();
+        flush_dirty_volume(&mut s);
+        s.discord_rpc.shutdown();
+    });
+    run_result.expect("Slint event loop exited with error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_import_reset_clears_worker_and_modal_state() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+
+        struct TestPlatform;
+        impl slint::platform::Platform for TestPlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+        let ui = AppWindow::new().unwrap();
+        let worker_cancel = Arc::new(AtomicBool::new(false));
+        let mut active_cancel = Some(worker_cancel.clone());
+        ui.set_spotify_porting(true);
+        ui.set_spotify_port_progress("Porting...".into());
+        ui.set_share_text("https://spotify.link/previous".into());
+        ui.set_share_status("Previous error".into());
+        ui.set_share_is_import(false);
+        ui.set_show_share_modal(true);
+        ui.set_show_spotify_done_modal(true);
+        ui.set_spotify_done_summary("Previous import".into());
+        ui.set_spotify_done_note("Previous note".into());
+        ui.set_spotify_failed_tracks(Rc::new(VecModel::from(vec!["Failed song".into()])).into());
+
+        reset_playlist_import(&ui, &mut active_cancel);
+
+        assert!(active_cancel.is_none());
+        assert!(worker_cancel.load(Ordering::SeqCst));
+        assert!(!ui.get_spotify_porting());
+        assert!(ui.get_spotify_port_progress().is_empty());
+        assert!(ui.get_share_text().is_empty());
+        assert!(ui.get_share_status().is_empty());
+        assert!(ui.get_share_is_import());
+        assert!(!ui.get_show_share_modal());
+        assert!(!ui.get_show_spotify_done_modal());
+        assert!(ui.get_spotify_done_summary().is_empty());
+        assert!(ui.get_spotify_done_note().is_empty());
+        assert_eq!(ui.get_spotify_failed_tracks().row_count(), 0);
+    }
+
+    #[test]
+    fn recognizes_local_track_sources_case_insensitively() {
+        assert!(is_local_track_source("Local"));
+        assert!(is_local_track_source("tiktok"));
+        assert!(!is_local_track_source("YouTube"));
+    }
+
+    #[test]
+    fn rewrite_track_path_updates_playing_track_for_repeat_one() {
+        let old_path = "/tmp/music/old_song.mp3";
+        let new_path = "/tmp/music/New Song.mp3";
+        let mut queue = vec![Track {
+            id: old_path.into(),
+            title: "old_song".into(),
+            artist: "Local".into(),
+            url: old_path.into(),
+            art_url: String::new(),
+            duration: 120,
+            source: "local".into(),
+        }];
+
+        assert!(rewrite_track_path(&mut queue[0], old_path, new_path, "New Song"));
+        let repeat_idx = RepeatMode::One
+            .next_index_on_finish(Some(0), queue.len())
+            .expect("RepeatMode::One should replay current index");
+        assert_eq!(queue[repeat_idx].id, new_path);
+        assert_eq!(queue[repeat_idx].url, new_path);
+        assert_eq!(queue[repeat_idx].title, "New Song");
+    }
+}

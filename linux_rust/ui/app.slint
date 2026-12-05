@@ -1,0 +1,2438 @@
+import { CheckBox, ListView, ScrollView } from "std-widgets.slint";
+
+export struct TrackItem {
+    id: string,
+    title: string,
+    artist: string,
+    duration-str: string,
+    source: string,
+    has-art: bool,
+    art: image,
+    is-favorite: bool,
+    is-mp4: bool,
+    can-rename: bool,
+}
+
+export struct PlaylistCardItem {
+    id: string,
+    name: string,
+    count: int,
+    expanded: bool,
+    tracks: [TrackItem],
+}
+
+export global Theme {
+    in-out property <float> opacity: 0.72;
+    in-out property <int> bg-mode: 0; // 0:Transparent, 1:Wallpaper, 2:Color
+    in-out property <bool> has-wallpaper: false;
+    in-out property <image> wallpaper-image;
+    in-out property <color> bg-color: #0E111A;
+    in-out property <color> card-color: #161B28;
+    in-out property <color> border-color: #FFFFFF;
+    in-out property <color> accent-color: #38BDF8;
+    in-out property <color> ambient-color: #38BDF8;
+    in-out property <float> grain-alpha: 0.04;
+    in-out property <image> grain-image;
+}
+
+component GlassButton inherits Rectangle {
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    background: !enabled ? Theme.border-color.with-alpha(0.03)
+              : touch.pressed ? Theme.border-color.with-alpha(0.20)
+              : touch.has-hover ? Theme.border-color.with-alpha(0.13)
+              : active ? Theme.border-color.with-alpha(0.11)
+              : Theme.border-color.with-alpha(0.06);
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: active ? Theme.accent-color.with-alpha(0.55)
+                : touch.has-hover ? Theme.border-color.with-alpha(0.22)
+                : Theme.border-color.with-alpha(0.11);
+    animate background { duration: 120ms; }
+    animate border-color { duration: 120ms; }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component HairlineSlider inherits Rectangle {
+    in-out property <float> value: 0.0;
+    in property <float> maximum: 100.0;
+    in property <color> fill-color: Theme.accent-color;
+    callback moved(float);
+    callback released(float);
+
+    height: 18px;
+    background: transparent;
+
+    // Track groove
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        width: 100%;
+        border-radius: 2px;
+        background: Theme.border-color.with-alpha(0.14);
+
+        // Filled progress
+        Rectangle {
+            x: 0;
+            y: 0;
+            height: 100%;
+            width: root.maximum > 0 ? parent.width * clamp(root.value / root.maximum, 0.0, 1.0) : 0px;
+            border-radius: 2px;
+            background: root.fill-color;
+        }
+    }
+
+    // Thumb
+    Rectangle {
+        property <float> ratio: root.maximum > 0 ? clamp(root.value / root.maximum, 0.0, 1.0) : 0.0;
+        x: (parent.width - self.width) * ratio;
+        y: (parent.height - self.height) / 2;
+        width: touch.has-hover || touch.pressed ? 13px : 9px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: #FFFFFF;
+        border-width: 1px;
+        border-color: root.fill-color;
+        animate width { duration: 90ms; }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left) {
+                if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
+                    let ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                    root.value = ratio * root.maximum;
+                    root.moved(root.value);
+                } else if (ev.kind == PointerEventKind.up) {
+                    let ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                    root.value = ratio * root.maximum;
+                    root.released(root.value);
+                }
+            }
+        }
+    }
+}
+
+component TrackRow inherits Rectangle {
+    in property <TrackItem> track;
+    in property <bool> is-playing-row: false;
+    in property <bool> is-selected-row: false;
+    in property <bool> show-remove: false;
+    in property <bool> allow-rename: false;
+    in property <bool> allow-delete: false;
+    in property <bool> mp4-extract-busy: false;
+    callback row-clicked();
+    callback row-double-clicked();
+    callback row-right-clicked();
+    callback fav-clicked();
+    callback remove-clicked();
+    callback rename-track-clicked();
+    callback delete-track-clicked();
+    callback extract-mp3-clicked();
+
+    height: 58px;
+
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: 11px;
+        background: root.is-playing-row ? Theme.accent-color.with-alpha(0.18)
+                  : root.is-selected-row ? Theme.border-color.with-alpha(0.12)
+                  : row-touch.has-hover ? Theme.border-color.with-alpha(0.08)
+                  : transparent;
+        border-width: 1px;
+        border-color: root.is-playing-row ? Theme.accent-color.with-alpha(0.50)
+                    : row-touch.has-hover ? Theme.border-color.with-alpha(0.14)
+                    : transparent;
+        animate background { duration: 100ms; }
+
+        if root.is-playing-row : Rectangle {
+            x: 3px;
+            y: 11px;
+            width: 3px;
+            height: parent.height - 22px;
+            border-radius: 1.5px;
+            background: Theme.accent-color;
+        }
+
+        row-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.row-clicked(); }
+            double-clicked => { root.row-double-clicked(); }
+            pointer-event(ev) => {
+                if (ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down) {
+                    root.row-right-clicked();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 10px;
+
+            Rectangle {
+                width: 42px;
+                height: 42px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 8px;
+                clip: true;
+                background: Theme.border-color.with-alpha(0.08);
+                border-width: 1px;
+                border-color: Theme.border-color.with-alpha(0.12);
+
+                if root.track.has-art : Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.track.art;
+                    image-fit: cover;
+                }
+                if !root.track.has-art : Path {
+                    width: 16px; height: 16px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: Theme.border-color.with-alpha(0.38);
+                    commands: "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z";
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.track.title;
+                    color: root.is-playing-row ? Theme.accent-color : #FFFFFF;
+                    font-size: 13px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.track.artist;
+                    color: Theme.border-color.with-alpha(0.66);
+                    font-size: 11.5px;
+                    overflow: elide;
+                }
+            }
+
+            if root.track.is-mp4 : Rectangle {
+                width: 36px;
+                height: 20px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 6px;
+                background: Theme.border-color.with-alpha(0.08);
+                border-width: 1px;
+                border-color: Theme.border-color.with-alpha(0.16);
+                Text {
+                    text: "MP4";
+                    color: Theme.border-color.with-alpha(0.85);
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.track.is-mp4 : Rectangle {
+                width: 78px;
+                height: 22px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 11px;
+                background: extract-touch.has-hover && !root.mp4-extract-busy
+                    ? Theme.accent-color.with-alpha(0.28)
+                    : Theme.accent-color.with-alpha(0.14);
+                border-width: 1px;
+                border-color: Theme.accent-color.with-alpha(0.38);
+                Text {
+                    text: root.mp4-extract-busy ? "Busy" : "Extract MP3";
+                    color: #FFFFFF;
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                extract-touch := TouchArea {
+                    mouse-cursor: root.mp4-extract-busy ? default : pointer;
+                    enabled: !root.mp4-extract-busy;
+                    clicked => { root.extract-mp3-clicked(); }
+                }
+            }
+
+            Rectangle {
+                width: 44px;
+                height: 20px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 6px;
+                background: Theme.border-color.with-alpha(0.06);
+                Text {
+                    text: root.track.duration-str;
+                    color: Theme.border-color.with-alpha(0.75);
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.allow-rename && root.track.can-rename : TouchArea {
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                mouse-cursor: pointer;
+                clicked => { root.rename-track-clicked(); }
+                Path {
+                    width: 13px; height: 13px;
+                    x: 5px; y: 5px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: parent.has-hover ? Theme.accent-color : Theme.border-color.with-alpha(0.45);
+                    commands: "M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a.9959.9959 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z";
+                }
+            }
+
+            if root.show-remove : TouchArea {
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                mouse-cursor: pointer;
+                clicked => { root.remove-clicked(); }
+                Path {
+                    width: 13px; height: 13px;
+                    x: 5px; y: 5px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: parent.has-hover ? #FB7185 : Theme.border-color.with-alpha(0.45);
+                    commands: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z";
+                }
+            }
+
+            if root.allow-delete && root.track.can-rename : TouchArea {
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                mouse-cursor: pointer;
+                clicked => { root.delete-track-clicked(); }
+                Path {
+                    width: 13px; height: 13px;
+                    x: 5px; y: 5px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: parent.has-hover ? #FB7185 : Theme.border-color.with-alpha(0.45);
+                    commands: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z";
+                }
+            }
+
+            TouchArea {
+                width: 26px;
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                mouse-cursor: pointer;
+                clicked => { root.fav-clicked(); }
+                Path {
+                    width: 15px; height: 15px;
+                    x: 5px; y: 5px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: root.track.is-favorite ? #FB3768 : Theme.border-color.with-alpha(0.42);
+                    commands: root.track.is-favorite
+                        ? "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+                        : "M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z";
+                }
+            }
+        }
+    }
+}
+
+component ColorHexRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <color> preview;
+    in-out property <string> hex;
+    callback edited();
+
+    height: 28px;
+    spacing: 8px;
+
+    Text {
+        width: 84px;
+        text: root.label;
+        color: Theme.border-color.with-alpha(0.75);
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        width: 22px; height: 22px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 6px;
+        background: root.preview;
+        border-width: 1px;
+        border-color: Theme.border-color.with-alpha(0.30);
+    }
+    Rectangle {
+        horizontal-stretch: 1;
+        height: 28px;
+        border-radius: 8px;
+        background: Theme.border-color.with-alpha(0.08);
+        border-width: 1px;
+        border-color: Theme.border-color.with-alpha(0.16);
+
+        TextInput {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text <=> root.hex;
+            color: #FFFFFF;
+            font-size: 12px;
+            vertical-alignment: center;
+            single-line: true;
+            edited => { root.edited(); }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "FlyPlayer";
+    no-frame: true;
+    background: transparent;
+    preferred-width: 1020px;
+    preferred-height: 660px;
+    min-width: 820px;
+    min-height: 540px;
+
+    // App state properties
+    in-out property <int> active-source: 0; // 0:YT, 1:SC, 2:Local, 3:Fav, 4:Playlists
+    in-out property <string> search-query: "";
+    in-out property <string> status-text: "Ready";
+    in-out property <bool> status-is-error: false;
+    in-out property <bool> show-retry: false;
+    in-out property <bool> show-load-more: false;
+    in-out property <bool> is-loading: false;
+    in-out property <bool> mp4-extracting: false;
+
+    in-out property <[TrackItem]> tracks: [];
+    in-out property <int> selected-index: -1;
+    in-out property <int> playing-index: -1;
+
+    // Now playing properties
+    in-out property <string> current-title: "Nothing playing";
+    in-out property <string> current-artist: "Pick a track from the list";
+    in-out property <bool> current-has-art: false;
+    in-out property <image> current-art;
+    in-out property <bool> current-is-fav: false;
+    in-out property <bool> is-playing: false;
+    in-out property <string> repeat-label: "Off";
+    in-out property <float> position-sec: 0.0;
+    in-out property <float> duration-sec: 0.0;
+    in-out property <string> position-str: "0:00";
+    in-out property <string> duration-str: "0:00";
+    in-out property <float> volume: 100.0;
+
+    // Playlists state
+    in-out property <[string]> playlist-names: [];
+    in-out property <[PlaylistCardItem]> playlist-cards: [];
+    in-out property <int> active-playlist-index: -1;
+    in-out property <int> selected-playlist-index: -1;
+    in-out property <int> selected-playlist-track-index: -1;
+    in-out property <int> playing-playlist-index: -1;
+    in-out property <bool> show-playlist-picker: false;
+    in-out property <int> picker-track-index: -1; // -1 means current track
+    in-out property <int> picker-playlist-index: -1; // >= 0 means track inside playlist-cards
+
+    // Settings modal state
+    in-out property <bool> show-settings-modal: false;
+    in-out property <bool> show-delete-modal: false;
+    in-out property <int> delete-track-index: -1;
+    in-out property <string> delete-track-title: "";
+    in-out property <bool> spotify-porting: false;
+    in-out property <string> spotify-port-progress: "";
+    in-out property <bool> show-spotify-done-modal: false;
+    in-out property <string> spotify-done-summary: "";
+    in-out property <string> spotify-done-note: "";
+    in-out property <[string]> spotify-failed-tracks: [];
+    in-out property <float> cfg-opacity: 0.72;
+    in-out property <int> cfg-bg-mode: 0;
+    in-out property <string> cfg-wallpaper-path: "";
+    in-out property <string> cfg-bg-hex: "#0E111A";
+    in-out property <string> cfg-card-hex: "#161B28";
+    in-out property <string> cfg-border-hex: "#FFFFFF";
+    in-out property <string> cfg-accent-hex: "#38BDF8";
+    in-out property <color> cfg-bg-preview: #0E111A;
+    in-out property <color> cfg-card-preview: #161B28;
+    in-out property <color> cfg-border-preview: #FFFFFF;
+    in-out property <color> cfg-accent-preview: #38BDF8;
+    in-out property <float> cfg-frosted-grain: 0.04;
+    in-out property <int> cfg-prefetch-count: 3;
+    in-out property <bool> cfg-discord-rpc: true;
+    in-out property <bool> cfg-discord-rpc-show-song: true;
+    in-out property <string> cfg-discord-client-id: "";
+    in-out property <int> cfg-discord-rpc-status: 0;
+
+    // Callbacks
+    callback drag-window();
+    callback minimize-window();
+    callback maximize-window();
+    callback close-window();
+
+    callback source-selected(int);
+    callback search-changed(string);
+    callback search-submitted(string);
+    callback retry-search();
+    callback load-more();
+    callback browse-local();
+
+    callback track-activated(int);
+    callback track-fav-toggled(int);
+    callback extract-mp3(int);
+
+    callback playlist-toggle-expanded(int);
+    callback playlist-track-activated(int, int);
+    callback playlist-track-fav-toggled(int, int);
+    callback playlist-track-remove(int, int);
+
+    callback play-pause();
+    callback prev-track();
+    callback next-track();
+    callback cycle-repeat();
+    callback toggle-current-fav();
+    callback seek-to(float);
+    callback volume-changed(float);
+
+    callback new-playlist(string);
+    callback rename-playlist(int, string);
+    callback delete-playlist(int);
+    callback assign-to-playlist(int, int, int); // (target_pl_idx, src_pl_idx, track_idx)
+    callback share-playlist(int);
+    callback copy-share-code(string);
+    callback import-playlist(string);
+    callback cancel-spotify-port();
+    callback key-shortcut(string);
+
+    callback open-settings();
+    callback preview-settings();
+    callback save-settings();
+    callback cancel-settings();
+    callback browse-wallpaper();
+
+    callback open-rename-track(int);
+    callback rename-local-track(int, string);
+    callback open-delete-track(int);
+    callback confirm-delete-local-track(int);
+
+    callback tiktok-paste-clipboard();
+    callback tiktok-start-extract(string);
+    callback tiktok-cancel-extract();
+    callback tiktok-play-now(string);
+    callback tiktok-finish-ready(string);
+
+    // Inline playlist / track creation & rename prompt state
+    in-out property <bool> show-name-modal: false;
+    in-out property <bool> modal-is-rename: false;
+    in-out property <bool> rename-track-mode: false;
+    in-out property <int> rename-track-index: -1;
+    in-out property <string> modal-input: "";
+
+    // Playlist share / import modal state
+    in-out property <bool> show-share-modal: false;
+    in-out property <bool> share-is-import: false;
+    in-out property <string> share-text: "";
+    in-out property <string> share-status: "";
+
+    // TikTok sound import modal state
+    in-out property <bool> show-tiktok-modal: false;
+    in-out property <int> tiktok-modal-state: 0; // 0: Paste, 1: Extracting, 2: Ready
+    in-out property <string> tiktok-url-input: "";
+    in-out property <string> tiktok-status: "";
+    in-out property <string> tiktok-ready-title: "";
+    in-out property <bool> tiktok-already-in-library: false;
+
+    forward-focus: key-handler;
+
+    key-handler := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.play-pause();
+                return accept;
+            }
+            if (event.text == Key.LeftArrow) {
+                root.key-shortcut("seek_back");
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                root.key-shortcut("seek_fwd");
+                return accept;
+            }
+            if ((event.text == "r" || event.text == "R")
+                && !root.show-playlist-picker && !root.show-name-modal && !root.show-share-modal && !root.show-settings-modal && !root.show-tiktok-modal && !root.show-delete-modal && !root.show-spotify-done-modal) {
+                root.cycle-repeat();
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                if (!root.show-playlist-picker && !root.show-name-modal && !root.show-share-modal && !root.show-settings-modal && !root.show-tiktok-modal && !root.show-delete-modal && !root.show-spotify-done-modal) {
+                    if (root.active-source == 4) {
+                        if (root.selected-playlist-index >= 0 && root.selected-playlist-track-index >= 0) {
+                            root.playlist-track-activated(root.selected-playlist-index, root.selected-playlist-track-index);
+                            return accept;
+                        }
+                    } else if (root.selected-index >= 0) {
+                        root.track-activated(root.selected-index);
+                        return accept;
+                    }
+                }
+            }
+            if (event.text == Key.Escape) {
+                root.show-spotify-done-modal = false;
+                root.show-playlist-picker = false;
+                root.show-name-modal = false;
+                if (root.show-share-modal && root.spotify-porting) {
+                    root.cancel-spotify-port();
+                } else {
+                    root.show-share-modal = false;
+                }
+                root.show-delete-modal = false;
+                if (root.show-tiktok-modal) {
+                    if (root.tiktok-modal-state == 1) {
+                        root.tiktok-cancel-extract();
+                    }
+                    root.show-tiktok-modal = false;
+                }
+                if (root.show-settings-modal) {
+                    root.cancel-settings();
+                }
+                return accept;
+            }
+            reject
+        }
+
+        // Main Translucent Glass Shell
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 20px;
+            clip: true;
+            background: transparent;
+
+            if Theme.bg-mode == 1 && Theme.has-wallpaper : Image {
+                width: 100%;
+                height: 100%;
+                source: Theme.wallpaper-image;
+                image-fit: cover;
+            }
+
+            // Glass tint layer (over wallpaper or transparent Wayland surface)
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                background: Theme.bg-color.with-alpha(Theme.opacity);
+            }
+
+            // Subtle ambient tint derived from active album art (scales with glass opacity)
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                background: @radial-gradient(circle, Theme.ambient-color.with-alpha(0.16 * max(Theme.opacity, 0.25)) 0%, transparent 68%);
+            }
+
+            // Frosted micro-grain optical texture
+            if Theme.grain-alpha > 0.001 : Image {
+                width: 100%;
+                height: 100%;
+                source: Theme.grain-image;
+                horizontal-tiling: repeat;
+                vertical-tiling: repeat;
+                opacity: Theme.grain-alpha;
+            }
+
+            // Specular physical glass rim (top-left bright reflection, bottom-right subtle sheen)
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                border-radius: 20px;
+                border-width: 1px;
+                border-color: @linear-gradient(135deg,
+                    Theme.border-color.with-alpha(0.30) 0%,
+                    Theme.border-color.with-alpha(0.06) 48%,
+                    Theme.border-color.with-alpha(0.16) 100%);
+            }
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                // =============================================================
+                // 1. Header Bar: Source Switcher + Drag Region + Window Controls
+                // =============================================================
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 10px;
+
+                    // Source tabs capsule
+                    Rectangle {
+                        height: 38px;
+                        border-radius: 13px;
+                        background: Theme.card-color.with-alpha(Theme.opacity * 0.65);
+                        border-width: 1px;
+                        border-color: Theme.border-color.with-alpha(0.12);
+
+                        HorizontalLayout {
+                            padding: 3px;
+                            spacing: 4px;
+
+                            for tab[idx] in [
+                                { name: "YouTube", icon: "M10 15l5.19-3L10 9v6zm11.56-7.83c.13.47.22 1.1.28 1.9.07.8.1 1.49.1 2.09L22 12c0 2.19-.16 3.8-.44 4.83-.25.9-.83 1.48-1.73 1.73-.47.13-1.33.22-2.65.28-1.3.07-2.49.1-3.59.1L12 19c-4.19 0-6.8-.16-7.83-.44-.9-.25-1.48-.83-1.73-1.73-.13-.47-.22-1.1-.28-1.9-.07-.8-.1-1.49-.1-2.09L2 12c0-2.19.16-3.8.44-4.83.25-.9.83-1.48 1.73-1.73.47-.13 1.33-.22 2.65-.28 1.3-.07 2.49-.1 3.59-.1L12 5c4.19 0 6.8.16 7.83.44.9.25 1.48.83 1.73 1.73z" },
+                                { name: "SoundCloud", icon: "M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z" },
+                                { name: "Local", icon: "M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" },
+                                { name: "Favorites", icon: "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" },
+                                { name: "Playlists", icon: "M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z" },
+                            ] : Rectangle {
+                                height: 32px;
+                                min-width: 88px;
+                                border-radius: 10px;
+                                background: root.active-source == idx ? Theme.border-color.with-alpha(0.16)
+                                          : tab-touch.has-hover ? Theme.border-color.with-alpha(0.08)
+                                          : transparent;
+                                border-width: 1px;
+                                border-color: root.active-source == idx ? Theme.border-color.with-alpha(0.28) : transparent;
+                                animate background { duration: 120ms; }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 6px;
+                                    alignment: center;
+
+                                    Path {
+                                        width: 13px;
+                                        height: 13px;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: root.active-source == idx ? Theme.accent-color : Theme.border-color.with-alpha(0.65);
+                                        commands: tab.icon;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+
+                                    Text {
+                                        text: tab.name;
+                                        color: root.active-source == idx ? #FFFFFF : Theme.border-color.with-alpha(0.72);
+                                        font-size: 12.5px;
+                                        font-weight: root.active-source == idx ? 600 : 500;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                tab-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.active-source = idx;
+                                        root.source-selected(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Draggable title spacer
+                    TouchArea {
+                        horizontal-stretch: 1;
+                        pointer-event(ev) => {
+                            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                                root.drag-window();
+                            }
+                        }
+                    }
+
+                    if root.active-source == 2 : GlassButton {
+                        width: 112px;
+                        height: 32px;
+                        clicked => { root.browse-local(); }
+                        Text {
+                            text: "Choose Folder";
+                            color: #FFFFFF;
+                            font-size: 12px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Minimal Wayland-native window controls + TikTok import + Settings gear
+                    HorizontalLayout {
+                        spacing: 6px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            active: root.show-tiktok-modal;
+                            clicked => {
+                                root.tiktok-modal-state = 0;
+                                root.tiktok-url-input = "";
+                                root.tiktok-status = "";
+                                root.tiktok-already-in-library = false;
+                                root.show-tiktok-modal = true;
+                            }
+                            Path {
+                                width: 18px; height: 18px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                stroke: root.show-tiktok-modal ? Theme.accent-color : Theme.border-color.with-alpha(0.8);
+                                stroke-width: 1.8px;
+                                fill: transparent;
+                                commands: "M9 12a4 4 0 1 0 4 4V4a5 5 0 0 0 5 5";
+                            }
+                        }
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            active: root.show-settings-modal;
+                            clicked => { root.open-settings(); }
+                            Path {
+                                width: 15px; height: 15px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                fill: root.show-settings-modal ? Theme.accent-color : Theme.border-color.with-alpha(0.8);
+                                commands: "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z";
+                            }
+                        }
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            clicked => { root.minimize-window(); }
+                            Path {
+                                width: 12px; height: 12px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                fill: Theme.border-color.with-alpha(0.8);
+                                commands: "M5 12h14v2H5z";
+                            }
+                        }
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            clicked => { root.maximize-window(); }
+                            Path {
+                                width: 11px; height: 11px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                fill: Theme.border-color.with-alpha(0.8);
+                                commands: "M4 4h16v16H4V4zm2 2v12h12V6H6z";
+                            }
+                        }
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            clicked => { root.close-window(); }
+                            Path {
+                                width: 12px; height: 12px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                fill: Theme.border-color.with-alpha(0.85);
+                                commands: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
+                            }
+                        }
+                    }
+                }
+
+                // =============================================================
+                // 2. Main Split View: Track Library (Left) & Now Playing (Right)
+                // =============================================================
+                HorizontalLayout {
+                    spacing: 14px;
+                    vertical-stretch: 1;
+
+                    // Left Glass Card
+                    Rectangle {
+                        horizontal-stretch: 5;
+                        min-width: 360px;
+                        border-radius: 16px;
+                        background: Theme.card-color.with-alpha(max(Theme.opacity * 0.58, 0.14));
+                        border-width: 1px;
+                        border-color: @linear-gradient(135deg,
+                            Theme.border-color.with-alpha(0.20) 0%,
+                            Theme.border-color.with-alpha(0.05) 60%,
+                            Theme.border-color.with-alpha(0.12) 100%);
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            // Search Input Row
+                            HorizontalLayout {
+                                height: 38px;
+                                spacing: 8px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 11px;
+                                    background: Theme.border-color.with-alpha(search-input.has-focus ? 0.09 : 0.06);
+                                    border-width: 1px;
+                                    border-color: search-input.has-focus
+                                        ? Theme.accent-color.with-alpha(0.70)
+                                        : Theme.border-color.with-alpha(0.13);
+
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+
+                                        Path {
+                                            width: 14px; height: 14px;
+                                            y: (parent.height - self.height) / 2;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                            fill: Theme.border-color.with-alpha(0.5);
+                                            commands: "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            clip: true;
+
+                                            if root.search-query == "" : Text {
+                                                text: "Search songs, artists, or paste URL...";
+                                                color: Theme.border-color.with-alpha(0.42);
+                                                font-size: 13px;
+                                                vertical-alignment: center;
+                                                x: 0;
+                                                width: parent.width;
+                                                height: parent.height;
+                                            }
+
+                                            search-input := TextInput {
+                                                text <=> root.search-query;
+                                                color: #FFFFFF;
+                                                font-size: 13px;
+                                                vertical-alignment: center;
+                                                single-line: true;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                edited => { root.search-changed(self.text); }
+                                                accepted => {
+                                                    root.search-submitted(self.text);
+                                                    key-handler.focus();
+                                                }
+                                            }
+                                        }
+
+                                        if root.search-query != "" : GlassButton {
+                                            width: 22px; height: 22px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 11px;
+                                            clicked => {
+                                                root.search-query = "";
+                                                root.search-changed("");
+                                            }
+                                            Path {
+                                                width: 11px; height: 11px;
+                                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                fill: Theme.border-color.with-alpha(0.75);
+                                                commands: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
+                                            }
+                                        }
+                                    }
+                                }
+
+                                GlassButton {
+                                    width: 78px;
+                                    active: true;
+                                    clicked => {
+                                        root.search-submitted(root.search-query);
+                                        key-handler.focus();
+                                    }
+                                    Text {
+                                        text: root.is-loading ? "..." : "Search";
+                                        color: Theme.accent-color;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // Playlist Management Bar (only in Playlists mode)
+                            if root.active-source == 4 : HorizontalLayout {
+                                height: 32px;
+                                spacing: 6px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.playlist-cards.length == 0 ? "Playlists" : "Playlists (" + root.playlist-cards.length + ")";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                GlassButton {
+                                    width: 58px;
+                                    clicked => {
+                                        root.rename-track-mode = false;
+                                        root.modal-is-rename = false;
+                                        root.modal-input = "";
+                                        root.show-name-modal = true;
+                                    }
+                                    Text { text: "+ New"; color: #FFFFFF; font-size: 11.5px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                GlassButton {
+                                    width: 58px;
+                                    clicked => {
+                                        root.share-is-import = true;
+                                        root.share-text = "";
+                                        root.share-status = "Paste a GP1: share code, playlist URL, or JSON";
+                                        root.show-share-modal = true;
+                                    }
+                                    Text { text: "Import"; color: #FFFFFF; font-size: 11.5px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+
+                            // Track List / Stacked Playlists Container
+                            Rectangle {
+                                vertical-stretch: 1;
+
+                                // Virtualized Track List (non-Playlists views)
+                                if root.active-source != 4 : ListView {
+                                    width: 100%;
+                                    height: 100%;
+                                    for track[idx] in root.tracks : TrackRow {
+                                        track: track;
+                                        is-playing-row: idx == root.playing-index && root.playing-playlist-index < 0;
+                                        is-selected-row: idx == root.selected-index;
+                                        show-remove: false;
+                                        allow-rename: true;
+                                        allow-delete: root.active-source == 2;
+                                        mp4-extract-busy: root.mp4-extracting;
+                                        row-clicked => { root.selected-index = idx; }
+                                        row-double-clicked => {
+                                            root.selected-index = idx;
+                                            root.track-activated(idx);
+                                        }
+                                        row-right-clicked => {
+                                            root.selected-index = idx;
+                                            root.picker-playlist-index = -1;
+                                            root.picker-track-index = idx;
+                                            root.show-playlist-picker = true;
+                                        }
+                                        fav-clicked => { root.track-fav-toggled(idx); }
+                                        rename-track-clicked => { root.open-rename-track(idx); }
+                                        delete-track-clicked => { root.open-delete-track(idx); }
+                                        extract-mp3-clicked => { root.extract-mp3(idx); }
+                                    }
+                                }
+
+                                // Empty-state placeholders for standard track views
+                                if root.active-source != 4 && root.tracks.length == 0 && !root.is-loading : Text {
+                                    x: 20px;
+                                    width: parent.width - 40px;
+                                    height: parent.height;
+                                    text: root.active-source == 3 ? "No favourites chosen yet."
+                                        : root.active-source == 2 ? "No local audio files found. Choose a folder to scan."
+                                        : root.search-query == "" ? "No recent tracks yet. Search to discover music."
+                                        : "No tracks found.";
+                                    color: Theme.border-color.with-alpha(0.45);
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                // Stacked Collapsible Playlists View
+                                if root.active-source == 4 : ScrollView {
+                                    width: 100%;
+                                    height: 100%;
+
+                                    VerticalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+                                        padding-right: 4px;
+
+                                        for pl[pidx] in root.playlist-cards : Rectangle {
+                                            border-radius: 12px;
+                                            background: Theme.card-color.with-alpha(max(Theme.opacity * 0.65, 0.18));
+                                            border-width: 1px;
+                                            border-color: @linear-gradient(135deg,
+                                                Theme.border-color.with-alpha(0.22) 0%,
+                                                Theme.border-color.with-alpha(0.06) 60%,
+                                                Theme.border-color.with-alpha(0.14) 100%);
+
+                                            VerticalLayout {
+                                                padding: 8px;
+                                                spacing: 6px;
+
+                                                HorizontalLayout {
+                                                    height: 34px;
+                                                    spacing: 4px;
+
+                                                    // Header click area beside action buttons
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                        border-radius: 8px;
+                                                        background: hdr-touch.has-hover ? Theme.border-color.with-alpha(0.06) : transparent;
+
+                                                        hdr-touch := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.playlist-toggle-expanded(pidx); }
+                                                        }
+
+                                                        HorizontalLayout {
+                                                            padding-left: 8px;
+                                                            padding-right: 8px;
+                                                            spacing: 8px;
+
+                                                            Text {
+                                                                text: pl.expanded ? "<" : ">";
+                                                                color: Theme.accent-color;
+                                                                font-size: 13px;
+                                                                font-weight: 700;
+                                                                vertical-alignment: center;
+                                                            }
+                                                            Text {
+                                                                horizontal-stretch: 1;
+                                                                text: pl.name;
+                                                                color: #FFFFFF;
+                                                                font-size: 13px;
+                                                                font-weight: 600;
+                                                                overflow: elide;
+                                                                vertical-alignment: center;
+                                                            }
+                                                            Rectangle {
+                                                                width: 34px;
+                                                                height: 20px;
+                                                                y: (parent.height - self.height) / 2;
+                                                                border-radius: 6px;
+                                                                background: Theme.border-color.with-alpha(0.08);
+                                                                Text {
+                                                                    text: pl.count;
+                                                                    color: Theme.border-color.with-alpha(0.75);
+                                                                    font-size: 11px;
+                                                                    horizontal-alignment: center;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    GlassButton {
+                                                        width: 44px; height: 26px; border-radius: 7px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        clicked => { root.share-playlist(pidx); }
+                                                        Text { text: "Share"; color: Theme.accent-color; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                                    }
+                                                    GlassButton {
+                                                        width: 50px; height: 26px; border-radius: 7px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        clicked => {
+                                                            root.active-playlist-index = pidx;
+                                                            root.rename-track-mode = false;
+                                                            root.modal-is-rename = true;
+                                                            root.modal-input = pl.name;
+                                                            root.show-name-modal = true;
+                                                        }
+                                                        Text { text: "Rename"; color: #FFFFFF; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                                    }
+                                                    GlassButton {
+                                                        width: 46px; height: 26px; border-radius: 7px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        clicked => { root.delete-playlist(pidx); }
+                                                        Text { text: "Delete"; color: #FB7185; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                                    }
+                                                }
+
+                                                if pl.expanded && pl.tracks.length == 0 : Rectangle {
+                                                    height: 44px;
+                                                    Text {
+                                                        text: "No songs in this playlist yet.";
+                                                        color: Theme.border-color.with-alpha(0.45);
+                                                        font-size: 12px;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                if pl.expanded && pl.tracks.length > 0 : VerticalLayout {
+                                                    spacing: 2px;
+                                                    for track[tidx] in pl.tracks : TrackRow {
+                                                        height: 54px;
+                                                        track: track;
+                                                        is-playing-row: pidx == root.playing-playlist-index && tidx == root.playing-index;
+                                                        is-selected-row: pidx == root.selected-playlist-index && tidx == root.selected-playlist-track-index;
+                                                        show-remove: true;
+                                                        mp4-extract-busy: false;
+                                                        row-clicked => {
+                                                            root.selected-playlist-index = pidx;
+                                                            root.selected-playlist-track-index = tidx;
+                                                        }
+                                                        row-double-clicked => {
+                                                            root.selected-playlist-index = pidx;
+                                                            root.selected-playlist-track-index = tidx;
+                                                            root.playlist-track-activated(pidx, tidx);
+                                                        }
+                                                        row-right-clicked => {
+                                                            root.selected-playlist-index = pidx;
+                                                            root.selected-playlist-track-index = tidx;
+                                                            root.picker-playlist-index = pidx;
+                                                            root.picker-track-index = tidx;
+                                                            root.show-playlist-picker = true;
+                                                        }
+                                                        fav-clicked => { root.playlist-track-fav-toggled(pidx, tidx); }
+                                                        remove-clicked => { root.playlist-track-remove(pidx, tidx); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.active-source == 4 && root.playlist-cards.length == 0 : Text {
+                                    x: 20px;
+                                    width: parent.width - 40px;
+                                    height: parent.height;
+                                    text: "No playlists created yet.";
+                                    color: Theme.border-color.with-alpha(0.45);
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // Status & Pagination Footer
+                            HorizontalLayout {
+                                height: 26px;
+                                spacing: 8px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.status-text;
+                                    color: root.status-is-error ? #FB7185 : Theme.border-color.with-alpha(0.62);
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+
+                                if root.show-load-more && !root.is-loading : GlassButton {
+                                    width: 76px; height: 24px; border-radius: 7px;
+                                    clicked => { root.load-more(); }
+                                    Text { text: "Load more"; color: #FFFFFF; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+
+                                if root.show-retry : GlassButton {
+                                    width: 58px; height: 24px; border-radius: 7px;
+                                    clicked => { root.retry-search(); }
+                                    Text { text: "Retry"; color: #FB7185; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+
+                    // Right Glass Card: Now Playing & Transport
+                    Rectangle {
+                        horizontal-stretch: 4;
+                        min-width: 340px;
+                        border-radius: 16px;
+                        background: Theme.card-color.with-alpha(max(Theme.opacity * 0.50, 0.12));
+                        border-width: 1px;
+                        border-color: @linear-gradient(135deg,
+                            Theme.border-color.with-alpha(0.20) 0%,
+                            Theme.border-color.with-alpha(0.05) 60%,
+                            Theme.border-color.with-alpha(0.12) 100%);
+
+                        VerticalLayout {
+                            padding-left: 30px;
+                            padding-right: 30px;
+                            padding-top: 22px;
+                            padding-bottom: 20px;
+                            spacing: 12px;
+                            alignment: center;
+
+                            // Album Art Stage with dynamic ambient glow
+                            Rectangle {
+                                height: 240px;
+
+                                Rectangle {
+                                    width: 240px;
+                                    height: 240px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: 0;
+                                    background: @radial-gradient(circle, Theme.ambient-color.with-alpha(0.32) 0%, transparent 72%);
+                                }
+
+                                Rectangle {
+                                    width: 216px;
+                                    height: 216px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: 12px;
+                                    border-radius: 20px;
+                                    clip: true;
+                                    background: Theme.border-color.with-alpha(0.07);
+                                    border-width: 1px;
+                                    border-color: Theme.border-color.with-alpha(0.22);
+
+                                    if root.current-has-art : Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: root.current-art;
+                                        image-fit: cover;
+                                    }
+                                    if !root.current-has-art : Path {
+                                        width: 54px; height: 54px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: Theme.border-color.with-alpha(0.28);
+                                        commands: "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z";
+                                    }
+                                }
+                            }
+
+                            // Track Title & Artist
+                            VerticalLayout {
+                                spacing: 3px;
+                                Text {
+                                    text: root.current-title;
+                                    color: #FFFFFF;
+                                    font-size: 18px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.current-artist;
+                                    color: Theme.border-color.with-alpha(0.68);
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+
+                            // Seek Bar + Timestamps
+                            VerticalLayout {
+                                spacing: 2px;
+                                HairlineSlider {
+                                    value <=> root.position-sec;
+                                    maximum: max(root.duration-sec, 1.0);
+                                    released(v) => { root.seek-to(v); }
+                                }
+                                HorizontalLayout {
+                                    Text { text: root.position-str; color: Theme.border-color.with-alpha(0.55); font-size: 11px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Text { text: root.duration-str; color: Theme.border-color.with-alpha(0.55); font-size: 11px; }
+                                }
+                            }
+
+                            // Transport Row
+                            HorizontalLayout {
+                                height: 54px;
+                                spacing: 14px;
+                                alignment: center;
+
+                                // Repeat
+                                GlassButton {
+                                    width: 38px; height: 38px; border-radius: 19px;
+                                    y: (parent.height - self.height) / 2;
+                                    active: root.repeat-label != "Off";
+                                    clicked => { root.cycle-repeat(); }
+                                    Path {
+                                        width: 16px; height: 16px;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: root.repeat-label != "Off" ? Theme.accent-color : Theme.border-color.with-alpha(0.75);
+                                        commands: "M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z";
+                                    }
+                                    if root.repeat-label == "1" : Rectangle {
+                                        x: 22px; y: 22px;
+                                        width: 11px; height: 11px;
+                                        border-radius: 5.5px;
+                                        background: Theme.bg-color.with-alpha(0.92);
+                                        border-width: 1px;
+                                        border-color: Theme.accent-color;
+                                        Text {
+                                            text: "1";
+                                            color: Theme.accent-color;
+                                            font-size: 7.5px;
+                                            font-weight: 800;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // Prev
+                                GlassButton {
+                                    width: 42px; height: 42px; border-radius: 21px;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.prev-track(); }
+                                    Path {
+                                        width: 18px; height: 18px;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: #FFFFFF;
+                                        commands: "M6 6h2v12H6zm3.5 6l8.5 6V6z";
+                                    }
+                                }
+
+                                // Play / Pause (Frosted luminous accent button)
+                                Rectangle {
+                                    width: 54px; height: 54px; border-radius: 27px;
+                                    background: play-touch.pressed ? Theme.accent-color.with-alpha(0.95)
+                                              : play-touch.has-hover ? #FFFFFF
+                                              : Theme.border-color.with-alpha(0.92);
+                                    border-width: 1px;
+                                    border-color: #FFFFFF;
+                                    animate background { duration: 110ms; }
+
+                                    Path {
+                                        width: 22px; height: 22px;
+                                        x: root.is-playing ? 16px : 18px;
+                                        y: 16px;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: #0B0E17;
+                                        commands: root.is-playing
+                                            ? "M6 19h4V5H6v14zm8-14v14h4V5h-4z"
+                                            : "M8 5v14l11-7z";
+                                    }
+
+                                    play-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.play-pause(); }
+                                    }
+                                }
+
+                                // Next
+                                GlassButton {
+                                    width: 42px; height: 42px; border-radius: 21px;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.next-track(); }
+                                    Path {
+                                        width: 18px; height: 18px;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: #FFFFFF;
+                                        commands: "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z";
+                                    }
+                                }
+
+                                // Favorite
+                                GlassButton {
+                                    width: 38px; height: 38px; border-radius: 19px;
+                                    y: (parent.height - self.height) / 2;
+                                    active: root.current-is-fav;
+                                    clicked => { root.toggle-current-fav(); }
+                                    Path {
+                                        width: 16px; height: 16px;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: root.current-is-fav ? #FB3768 : Theme.border-color.with-alpha(0.75);
+                                        commands: root.current-is-fav
+                                            ? "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+                                            : "M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z";
+                                    }
+                                }
+                            }
+
+                            // Volume + Add to Playlist Row
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 10px;
+                                alignment: center;
+
+                                Path {
+                                    width: 15px; height: 15px;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                    fill: Theme.border-color.with-alpha(0.68);
+                                    commands: "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z";
+                                }
+
+                                HairlineSlider {
+                                    width: 128px;
+                                    y: (parent.height - self.height) / 2;
+                                    value <=> root.volume;
+                                    maximum: 100.0;
+                                    moved(v) => { root.volume-changed(v); }
+                                    released(v) => { root.volume-changed(v); }
+                                }
+
+                                GlassButton {
+                                    width: 92px; height: 30px; border-radius: 9px;
+                                    clicked => {
+                                        root.picker-playlist-index = -1;
+                                        root.picker-track-index = -1;
+                                        root.show-playlist-picker = true;
+                                    }
+                                    Text {
+                                        text: "+ Playlist";
+                                        color: #FFFFFF;
+                                        font-size: 11.5px;
+                                        font-weight: 500;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // Lightweight Glass Overlay: Playlist Picker Modal
+            // =================================================================
+            if root.show-playlist-picker : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.35);
+
+                TouchArea { clicked => { root.show-playlist-picker = false; } }
+
+                Rectangle {
+                    width: 280px;
+                    height: 260px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.85));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {} // absorb clicks inside modal
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Text { text: "Add to Playlist"; color: #FFFFFF; font-size: 14px; font-weight: 600; }
+
+                        if root.playlist-names.length == 0 : Text {
+                            text: "No playlists yet. Create one in Playlists tab.";
+                            color: Theme.border-color.with-alpha(0.6);
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for pname[pidx] in root.playlist-names : GlassButton {
+                                height: 34px;
+                                clicked => {
+                                    root.assign-to-playlist(pidx, root.picker-playlist-index, root.picker-track-index);
+                                    root.show-playlist-picker = false;
+                                }
+                                Text {
+                                    text: pname;
+                                    color: #FFFFFF;
+                                    font-size: 12.5px;
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        GlassButton {
+                            height: 30px;
+                            clicked => { root.show-playlist-picker = false; }
+                            Text { text: "Close"; color: Theme.border-color.with-alpha(0.8); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // Lightweight Glass Overlay: New / Rename Playlist Modal
+            // =================================================================
+            if root.show-name-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.35);
+
+                TouchArea { clicked => { root.show-name-modal = false; } }
+
+                Rectangle {
+                    width: 300px;
+                    height: 140px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.85));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        Text {
+                            text: root.rename-track-mode ? "Rename Track"
+                                : root.modal-is-rename ? "Rename Playlist"
+                                : "New Playlist";
+                            color: #FFFFFF;
+                            font-size: 14px;
+                            font-weight: 600;
+                        }
+
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 9px;
+                            background: Theme.border-color.with-alpha(0.08);
+                            border-width: 1px;
+                            border-color: Theme.accent-color.with-alpha(0.6);
+
+                            modal-input-box := TextInput {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text <=> root.modal-input;
+                                color: #FFFFFF;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                single-line: true;
+                                init => { self.focus(); }
+                                accepted => {
+                                    if (root.rename-track-mode) {
+                                        root.rename-local-track(root.rename-track-index, root.modal-input);
+                                    } else if (root.modal-is-rename) {
+                                        root.rename-playlist(root.active-playlist-index, root.modal-input);
+                                    } else {
+                                        root.new-playlist(root.modal-input);
+                                    }
+                                    root.rename-track-mode = false;
+                                    root.show-name-modal = false;
+                                    key-handler.focus();
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GlassButton {
+                                horizontal-stretch: 1; height: 30px;
+                                clicked => {
+                                    root.rename-track-mode = false;
+                                    root.show-name-modal = false;
+                                    key-handler.focus();
+                                }
+                                Text { text: "Cancel"; color: Theme.border-color.with-alpha(0.75); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            GlassButton {
+                                horizontal-stretch: 1; height: 30px; active: true;
+                                clicked => {
+                                    if (root.rename-track-mode) {
+                                        root.rename-local-track(root.rename-track-index, root.modal-input);
+                                    } else if (root.modal-is-rename) {
+                                        root.rename-playlist(root.active-playlist-index, root.modal-input);
+                                    } else {
+                                        root.new-playlist(root.modal-input);
+                                    }
+                                    root.rename-track-mode = false;
+                                    root.show-name-modal = false;
+                                    key-handler.focus();
+                                }
+                                Text { text: "Save"; color: Theme.accent-color; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // Lightweight Glass Overlay: Share / Import Playlist Modal
+            // =================================================================
+            if root.show-share-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.35);
+
+                TouchArea {
+                    clicked => {
+                        if (!root.share-is-import || !root.spotify-porting) {
+                            root.show-share-modal = false;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 420px;
+                    height: root.share-is-import && root.spotify-porting ? 176px : 240px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.88));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        Text {
+                            text: root.share-is-import ? "Import Playlist" : "Share Playlist";
+                            color: #FFFFFF;
+                            font-size: 14px;
+                            font-weight: 600;
+                        }
+
+                        if root.share-is-import && root.spotify-porting : Rectangle {
+                            height: 48px;
+                            border-radius: 9px;
+                            background: Theme.border-color.with-alpha(0.06);
+                            border-width: 1px;
+                            border-color: Theme.accent-color.with-alpha(0.35);
+
+                            Text {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                text: root.spotify-port-progress;
+                                color: Theme.border-color.with-alpha(0.85);
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        if !(root.share-is-import && root.spotify-porting) : Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 9px;
+                            clip: true;
+                            background: Theme.border-color.with-alpha(0.08);
+                            border-width: 1px;
+                            border-color: Theme.accent-color.with-alpha(0.55);
+
+                            share-input-box := TextInput {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                height: parent.height - 16px;
+                                text <=> root.share-text;
+                                read-only: !root.share-is-import;
+                                single-line: false;
+                                wrap: word-wrap;
+                                color: #FFFFFF;
+                                font-size: 12px;
+                            }
+                        }
+
+                        if root.share-status != "" && !(root.share-is-import && root.spotify-porting) : Text {
+                            text: root.share-status;
+                            color: Theme.border-color.with-alpha(0.75);
+                            font-size: 11.5px;
+                            overflow: elide;
+                        }
+
+                        if root.share-is-import && root.spotify-porting : GlassButton {
+                            horizontal-stretch: 1;
+                            height: 30px;
+                            clicked => { root.cancel-spotify-port(); }
+                            Text {
+                                text: "Cancel";
+                                color: #FB7185;
+                                font-size: 12px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if !(root.share-is-import && root.spotify-porting) : HorizontalLayout {
+                            spacing: 8px;
+                            GlassButton {
+                                horizontal-stretch: 1; height: 30px;
+                                clicked => { root.show-share-modal = false; }
+                                Text {
+                                    text: root.share-is-import ? "Cancel" : "Close";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            GlassButton {
+                                horizontal-stretch: 1; height: 30px; active: true;
+                                clicked => {
+                                    if (root.share-is-import) {
+                                        root.import-playlist(root.share-text);
+                                    } else {
+                                        root.copy-share-code(root.share-text);
+                                    }
+                                }
+                                Text {
+                                    text: root.share-is-import ? "Extract & Import" : "Copy";
+                                    color: Theme.accent-color;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // Lightweight Glass Overlay: Spotify Port Completion
+            // =================================================================
+            if root.show-spotify-done-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.35);
+
+                TouchArea {}
+
+                Rectangle {
+                    width: 420px;
+                    height: root.spotify-failed-tracks.length > 0
+                        ? min(380px, parent.height - 32px)
+                        : root.spotify-done-note != "" ? 220px : 190px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.88));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        Text {
+                            text: root.spotify-done-summary;
+                            color: #FFFFFF;
+                            font-size: 14px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        if root.spotify-done-note != "" : Text {
+                            text: root.spotify-done-note;
+                            color: Theme.border-color.with-alpha(0.58);
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.spotify-failed-tracks.length == 0 : Text {
+                            vertical-stretch: 1;
+                            text: "All songs ported successfully!";
+                            color: Theme.border-color.with-alpha(0.82);
+                            font-size: 12.5px;
+                            vertical-alignment: center;
+                        }
+
+                        if root.spotify-failed-tracks.length > 0 : ScrollView {
+                            vertical-stretch: 1;
+                            width: 100%;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                padding-right: 4px;
+
+                                for failed in root.spotify-failed-tracks : Text {
+                                    text: failed;
+                                    color: Theme.border-color.with-alpha(0.8);
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        GlassButton {
+                            height: 30px;
+                            active: true;
+                            clicked => { root.show-spotify-done-modal = false; }
+                            Text {
+                                text: "Close";
+                                color: Theme.accent-color;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // Lightweight Glass Overlay: In-App Settings Modal
+            // =================================================================
+            if root.show-settings-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.38);
+
+                TouchArea { clicked => { root.cancel-settings(); } }
+
+                Rectangle {
+                    width: 470px;
+                    height: min(540px, parent.height - 24px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.90));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 6px;
+
+                        Text {
+                            text: "Settings";
+                            color: #FFFFFF;
+                            font-size: 15px;
+                            font-weight: 700;
+                        }
+
+                        // Opacity
+                        HorizontalLayout {
+                            height: 26px;
+                            spacing: 10px;
+                            Text {
+                                width: 96px;
+                                text: "Glass Opacity";
+                                color: Theme.border-color.with-alpha(0.75);
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            HairlineSlider {
+                                horizontal-stretch: 1;
+                                y: (parent.height - self.height) / 2;
+                                value <=> root.cfg-opacity;
+                                maximum: 1.0;
+                                moved => { root.preview-settings(); }
+                                released => { root.preview-settings(); }
+                            }
+                            Text {
+                                width: 38px;
+                                text: Math.floor(Math.round(root.cfg-opacity * 100) / 100) + "."
+                                    + (Math.mod(Math.round(root.cfg-opacity * 100), 100) < 10 ? "0" : "")
+                                    + Math.mod(Math.round(root.cfg-opacity * 100), 100);
+                                color: #FFFFFF;
+                                font-size: 12px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // Background Mode pills
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 10px;
+                            Text {
+                                width: 96px;
+                                text: "Background";
+                                color: Theme.border-color.with-alpha(0.75);
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                for mode[midx] in ["Transparent", "Wallpaper", "Color"] : GlassButton {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    border-radius: 8px;
+                                    active: root.cfg-bg-mode == midx;
+                                    clicked => {
+                                        root.cfg-bg-mode = midx;
+                                        root.preview-settings();
+                                    }
+                                    Text {
+                                        text: mode;
+                                        color: root.cfg-bg-mode == midx ? Theme.accent-color : #FFFFFF;
+                                        font-size: 11.5px;
+                                        font-weight: root.cfg-bg-mode == midx ? 600 : 400;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Wallpaper Path + Browse
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 8px;
+                            Text {
+                                width: 96px;
+                                text: "Wallpaper";
+                                color: Theme.border-color.with-alpha(0.75);
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 28px;
+                                border-radius: 8px;
+                                background: Theme.border-color.with-alpha(0.08);
+                                border-width: 1px;
+                                border-color: Theme.border-color.with-alpha(0.16);
+                                clip: true;
+
+                                TextInput {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    text <=> root.cfg-wallpaper-path;
+                                    color: #FFFFFF;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    edited => { root.preview-settings(); }
+                                }
+                            }
+                            GlassButton {
+                                width: 66px; height: 28px; border-radius: 8px;
+                                clicked => { root.browse-wallpaper(); }
+                                Text { text: "Browse"; color: #FFFFFF; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+
+                        // Palette Hex Inputs
+                        ColorHexRow { label: "Bg Color"; preview: root.cfg-bg-preview; hex <=> root.cfg-bg-hex; edited => { root.preview-settings(); } }
+                        ColorHexRow { label: "Card Color"; preview: root.cfg-card-preview; hex <=> root.cfg-card-hex; edited => { root.preview-settings(); } }
+                        ColorHexRow { label: "Border Color"; preview: root.cfg-border-preview; hex <=> root.cfg-border-hex; edited => { root.preview-settings(); } }
+                        ColorHexRow { label: "Accent Color"; preview: root.cfg-accent-preview; hex <=> root.cfg-accent-hex; edited => { root.preview-settings(); } }
+
+                        // Frosted Grain
+                        HorizontalLayout {
+                            height: 26px;
+                            spacing: 10px;
+                            Text {
+                                width: 96px;
+                                text: "Frosted Grain";
+                                color: Theme.border-color.with-alpha(0.75);
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            HairlineSlider {
+                                horizontal-stretch: 1;
+                                y: (parent.height - self.height) / 2;
+                                value <=> root.cfg-frosted-grain;
+                                maximum: 0.25;
+                                moved => { root.preview-settings(); }
+                                released => { root.preview-settings(); }
+                            }
+                            Text {
+                                width: 38px;
+                                text: Math.floor(Math.round(root.cfg-frosted-grain * 100) / 100) + "."
+                                    + (Math.mod(Math.round(root.cfg-frosted-grain * 100), 100) < 10 ? "0" : "")
+                                    + Math.mod(Math.round(root.cfg-frosted-grain * 100), 100);
+                                color: #FFFFFF;
+                                font-size: 12px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // Startup Prefetch Count Stepper
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 8px;
+                            Text {
+                                width: 96px;
+                                text: "Prefetch Tracks";
+                                color: Theme.border-color.with-alpha(0.75);
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            GlassButton {
+                                width: 30px; height: 26px; border-radius: 7px;
+                                enabled: root.cfg-prefetch-count > 0;
+                                clicked => { root.cfg-prefetch-count = max(0, root.cfg-prefetch-count - 1); }
+                                Text { text: "-"; color: #FFFFFF; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            Text {
+                                width: 28px;
+                                text: root.cfg-prefetch-count;
+                                color: #FFFFFF;
+                                font-size: 13px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            GlassButton {
+                                width: 30px; height: 26px; border-radius: 7px;
+                                enabled: root.cfg-prefetch-count < 10;
+                                clicked => { root.cfg-prefetch-count = min(10, root.cfg-prefetch-count + 1); }
+                                Text { text: "+"; color: #FFFFFF; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+
+                        // Discord Rich Presence
+                        VerticalLayout {
+                            spacing: 4px;
+
+                            Text {
+                                height: 16px;
+                                text: "Discord Rich Presence";
+                                color: #FFFFFF;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                            HorizontalLayout {
+                                height: 24px;
+                                spacing: 6px;
+                                CheckBox {
+                                    horizontal-stretch: 1;
+                                    height: 24px;
+                                    text: "Enable Discord RPC";
+                                    checked <=> root.cfg-discord-rpc;
+                                }
+                                Rectangle {
+                                    width: 6px; height: 6px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 3px;
+                                    background: root.cfg-discord-rpc-status == 2 ? #4ADE80
+                                              : root.cfg-discord-rpc-status == 1 ? #FBBF24
+                                              : Theme.border-color.with-alpha(0.4);
+                                }
+                                Text {
+                                    width: 80px;
+                                    text: root.cfg-discord-rpc-status == 2 ? "Connected"
+                                        : root.cfg-discord-rpc-status == 1 ? "Waiting"
+                                        : root.cfg-discord-rpc-status == 0 && root.cfg-discord-client-id == "" ? "Set Client ID"
+                                        : "Off";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            CheckBox {
+                                height: 24px;
+                                text: "Show Playing Song";
+                                checked <=> root.cfg-discord-rpc-show-song;
+                                enabled: root.cfg-discord-rpc;
+                                opacity: root.cfg-discord-rpc ? 1.0 : 0.45;
+                            }
+                            HorizontalLayout {
+                                height: 28px;
+                                spacing: 8px;
+                                Text {
+                                    width: 96px;
+                                    text: "Discord App ID";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 8px;
+                                    clip: true;
+                                    background: Theme.border-color.with-alpha(0.08);
+                                    border-width: 1px;
+                                    border-color: Theme.border-color.with-alpha(0.16);
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text <=> root.cfg-discord-client-id;
+                                        color: #FFFFFF;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        // Save / Cancel
+                        HorizontalLayout {
+                            spacing: 10px;
+                            GlassButton {
+                                horizontal-stretch: 1; height: 32px;
+                                clicked => { root.cancel-settings(); }
+                                Text { text: "Cancel"; color: Theme.border-color.with-alpha(0.8); font-size: 12.5px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            GlassButton {
+                                horizontal-stretch: 1; height: 32px; active: true;
+                                clicked => { root.save-settings(); }
+                                Text { text: "Save"; color: Theme.accent-color; font-size: 12.5px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // Lightweight Glass Overlay: TikTok Sound Import Modal
+            // =================================================================
+            if root.show-tiktok-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.35);
+
+                TouchArea {
+                    clicked => {
+                        if (root.tiktok-modal-state == 1) {
+                            root.tiktok-cancel-extract();
+                        }
+                        root.show-tiktok-modal = false;
+                        key-handler.focus();
+                    }
+                }
+
+                Rectangle {
+                    width: 380px;
+                    height: root.tiktok-modal-state == 2 ? (root.tiktok-already-in-library ? 190px : 165px)
+                          : root.tiktok-modal-state == 1 ? 135px
+                          : (root.tiktok-status != "" ? 165px : 142px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.88));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        Text {
+                            text: root.tiktok-modal-state == 2 ? "Sound Ready"
+                                : root.tiktok-modal-state == 1 ? "Extracting Sound"
+                                : "Import TikTok Sound";
+                            color: #FFFFFF;
+                            font-size: 14px;
+                            font-weight: 600;
+                        }
+
+                        if root.tiktok-modal-state == 0 : VerticalLayout {
+                            spacing: 10px;
+
+                            Rectangle {
+                                height: 34px;
+                                border-radius: 9px;
+                                clip: true;
+                                background: Theme.border-color.with-alpha(0.08);
+                                border-width: 1px;
+                                border-color: tiktok-url-box.has-focus
+                                    ? Theme.accent-color.with-alpha(0.70)
+                                    : Theme.border-color.with-alpha(0.22);
+
+                                if root.tiktok-url-input == "" : Text {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text: "Paste TikTok video URL...";
+                                    color: Theme.border-color.with-alpha(0.42);
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                }
+
+                                tiktok-url-box := TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text <=> root.tiktok-url-input;
+                                    color: #FFFFFF;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    init => { self.focus(); }
+                                    accepted => { root.tiktok-start-extract(root.tiktok-url-input); }
+                                }
+                            }
+
+                            if root.tiktok-status != "" : Text {
+                                text: root.tiktok-status;
+                                color: #FB7185;
+                                font-size: 11.5px;
+                                overflow: elide;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                GlassButton {
+                                    horizontal-stretch: 1; height: 30px;
+                                    clicked => {
+                                        root.show-tiktok-modal = false;
+                                        key-handler.focus();
+                                    }
+                                    Text { text: "Close"; color: Theme.border-color.with-alpha(0.75); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                GlassButton {
+                                    horizontal-stretch: 1; height: 30px;
+                                    clicked => { root.tiktok-paste-clipboard(); }
+                                    Text { text: "Paste"; color: #FFFFFF; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                GlassButton {
+                                    horizontal-stretch: 1; height: 30px; active: true;
+                                    clicked => { root.tiktok-start-extract(root.tiktok-url-input); }
+                                    Text { text: "Extract"; color: Theme.accent-color; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+                        }
+
+                        if root.tiktok-modal-state == 1 : VerticalLayout {
+                            spacing: 10px;
+
+                            Rectangle {
+                                height: 34px;
+                                border-radius: 9px;
+                                background: Theme.border-color.with-alpha(0.06);
+                                border-width: 1px;
+                                border-color: Theme.accent-color.with-alpha(0.35);
+
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    height: parent.height;
+                                    text: root.tiktok-status != "" ? root.tiktok-status : "Resolving link...";
+                                    color: Theme.border-color.with-alpha(0.85);
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                        GlassButton {
+                            horizontal-stretch: 1;
+                            height: 30px;
+                                clicked => { root.tiktok-cancel-extract(); }
+                                Text { text: "Cancel"; color: #FB7185; font-size: 12px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+
+                        if root.tiktok-modal-state == 2 : VerticalLayout {
+                            spacing: 10px;
+
+                            if root.tiktok-already-in-library : Text {
+                                text: "Already in library";
+                                color: Theme.accent-color;
+                                font-size: 11.5px;
+                                font-weight: 500;
+                            }
+
+                            Rectangle {
+                                height: 34px;
+                                border-radius: 9px;
+                                clip: true;
+                                background: Theme.border-color.with-alpha(0.08);
+                                border-width: 1px;
+                                border-color: Theme.accent-color.with-alpha(0.6);
+
+                                tiktok-ready-box := TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text <=> root.tiktok-ready-title;
+                                    color: #FFFFFF;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    init => { self.focus(); }
+                                    accepted => {
+                                        root.tiktok-play-now(root.tiktok-ready-title);
+                                        key-handler.focus();
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                GlassButton {
+                                    horizontal-stretch: 1; height: 30px;
+                                    clicked => {
+                                        root.tiktok-finish-ready(root.tiktok-ready-title);
+                                        key-handler.focus();
+                                    }
+                                    Text { text: "Done"; color: #FFFFFF; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                GlassButton {
+                                    horizontal-stretch: 1; height: 30px; active: true;
+                                    clicked => {
+                                        root.tiktok-play-now(root.tiktok-ready-title);
+                                        key-handler.focus();
+                                    }
+                                    Text { text: "Play Now"; color: Theme.accent-color; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Lightweight Glass Overlay: Confirm Local Track Deletion
+            if root.show-delete-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.35);
+
+                TouchArea {
+                    clicked => {
+                        root.show-delete-modal = false;
+                        key-handler.focus();
+                    }
+                }
+
+                Rectangle {
+                    width: 320px;
+                    height: 150px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.90));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Delete Local Song?";
+                            color: #FFFFFF;
+                            font-size: 14px;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: root.delete-track-title;
+                            color: Theme.border-color.with-alpha(0.72);
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GlassButton {
+                                horizontal-stretch: 1;
+                                height: 30px;
+                                clicked => {
+                                    root.show-delete-modal = false;
+                                    key-handler.focus();
+                                }
+                                Text {
+                                    text: "Cancel";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            GlassButton {
+                                horizontal-stretch: 1;
+                                height: 30px;
+                                active: true;
+                                clicked => {
+                                    root.confirm-delete-local-track(root.delete-track-index);
+                                    root.show-delete-modal = false;
+                                    key-handler.focus();
+                                }
+                                Text {
+                                    text: "Delete";
+                                    color: #FB7185;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
