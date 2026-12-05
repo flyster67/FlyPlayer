@@ -526,6 +526,8 @@ mod tests {
             "saving from settings must not trigger a self-reload"
         );
 
+        // Allow Windows' coarse mtime clock to advance before the external edit.
+        std::thread::sleep(std::time::Duration::from_millis(30));
         fs::write(&path, "opacity = 0.25\n").unwrap();
         let mut reloaded = None;
         for _ in 0..100 {
