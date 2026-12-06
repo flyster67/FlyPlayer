@@ -39,9 +39,11 @@ The active implementation is in `linux_rust/`; `linux/Makefile` builds and copie
 
 Edit [linux/config.config](linux/config.config) for opacity, background mode, wallpaper, theme colors, frosted grain, startup prefetch count, TikTok storage/resolver, and Discord settings. Settings provides live theme previews. Set `discord_rpc = false` to disable presence or `discord_rpc_show_song = false` to hide track details.
 
-1. Create a **FlyPlayer** application in the [Discord Developer Portal](https://discord.com/developers/applications) and copy its **Application ID**.
+Discord Rich Presence works out of the box with FlyPlayer's built-in Application ID (`1578586205388284147`); keep desktop Discord running. Creating a custom Discord Developer Portal application and overriding the ID is optional:
+
+1. Create a custom application in the [Discord Developer Portal](https://discord.com/developers/applications) and copy its **Application ID**.
 2. Under **Rich Presence → Art Assets**, upload `linux_rust/assets/flyplayer_icon.png` with the asset key `flyplayer_icon`.
-3. Set `discord_client_id` to the Application ID, `discord_rpc = true`, and `discord_rpc_icon_key = flyplayer_icon` in the config; keep desktop Discord running.
+3. Override `discord_client_id` in `config.config` or **Settings → Discord App ID** with your Application ID; keep `discord_rpc = true` and `discord_rpc_icon_key = flyplayer_icon` in the config. A blank ID restores the built-in default.
 
 The icon file is currently missing from `linux_rust/assets/`; add it at the path above for the README image and Discord upload.
 

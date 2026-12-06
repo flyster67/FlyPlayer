@@ -2087,7 +2087,6 @@ export component AppWindow inherits Window {
                                     width: 80px;
                                     text: root.cfg-discord-rpc-status == 2 ? "Connected"
                                         : root.cfg-discord-rpc-status == 1 ? "Waiting"
-                                        : root.cfg-discord-rpc-status == 0 && root.cfg-discord-client-id == "" ? "Set Client ID"
                                         : "Off";
                                     color: Theme.border-color.with-alpha(0.75);
                                     font-size: 11px;

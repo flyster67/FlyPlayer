@@ -6,6 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1578586205388284147";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundMode {
     Transparent = 0,
@@ -73,7 +75,7 @@ impl Default for AppConfig {
             tiktok_fallback_api: "https://www.tikwm.com/api/".into(),
             discord_rpc: true,
             discord_rpc_show_song: true,
-            discord_client_id: String::new(),
+            discord_client_id: DEFAULT_DISCORD_CLIENT_ID.into(),
             discord_rpc_icon_key: "flyplayer_icon".into(),
         }
     }
@@ -122,7 +124,7 @@ impl AppConfig {
              # Fallback resolver API used when yt-dlp fails\n\
              tiktok_fallback_api = {}\n\
              \n\
-             # Discord Rich Presence (needs a Discord application client ID)\n\
+             # Discord Rich Presence (FlyPlayer's built-in App ID by default; custom override optional)\n\
              discord_rpc = {}\n\
              discord_rpc_show_song = {}\n\
              discord_client_id = {}\n\
@@ -166,6 +168,12 @@ impl AppConfig {
             AppConfig::default().frosted_grain
         };
         self.startup_prefetch_count = self.startup_prefetch_count.min(10);
+        let client_id = self.discord_client_id.trim();
+        self.discord_client_id = if client_id.is_empty() {
+            DEFAULT_DISCORD_CLIENT_ID.into()
+        } else {
+            client_id.into()
+        };
         if self.discord_rpc_icon_key.trim().is_empty() {
             self.discord_rpc_icon_key = AppConfig::default().discord_rpc_icon_key;
         }
@@ -703,7 +711,7 @@ mod tests {
         let config = AppConfig::default();
         assert!(config.discord_rpc);
         assert!(config.discord_rpc_show_song);
-        assert!(config.discord_client_id.is_empty());
+        assert_eq!(config.discord_client_id, DEFAULT_DISCORD_CLIENT_ID);
         assert_eq!(config.discord_rpc_icon_key, "flyplayer_icon");
     }
 
@@ -730,6 +738,17 @@ mod tests {
         clamped.discord_rpc_icon_key = "   ".into();
         clamped.clamp();
         assert_eq!(clamped.discord_rpc_icon_key, "flyplayer_icon");
+
+        for (client_id, expected) in [
+            ("", DEFAULT_DISCORD_CLIENT_ID),
+            (" \t\r\n ", DEFAULT_DISCORD_CLIENT_ID),
+            ("9876543210", "9876543210"),
+            (" \t9876543210\n ", "9876543210"),
+        ] {
+            clamped.discord_client_id = client_id.into();
+            clamped.clamp();
+            assert_eq!(clamped.discord_client_id, expected);
+        }
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -1,8 +1,7 @@
 //! Zero-crate Discord IPC Rich Presence client.
 //!
-//! A worker is only spawned when Rich Presence is enabled and a client id is
-//! configured. Disabled, unconfigured, paused and stopped states park the
-//! worker on its channel, so they cost no idle CPU.
+//! A worker is only spawned when Rich Presence is enabled. Paused and stopped
+//! states park the worker on its channel, so they cost no idle CPU.
 
 #[cfg(unix)]
 use std::env;
@@ -19,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, DEFAULT_DISCORD_CLIENT_ID};
 use crate::types::Track;
 
 #[cfg(unix)]
@@ -71,10 +70,9 @@ pub struct DiscordRpc {
 }
 
 impl DiscordRpc {
-    /// Starts a worker only when enabled with a non-empty client id.
+    /// Starts a worker when enabled, using the built-in client ID if unset.
     pub fn from_config(config: &AppConfig) -> Self {
-        let client_id = config.discord_client_id.trim().to_string();
-        Self::start(config.discord_rpc && !client_id.is_empty(), client_id)
+        Self::start(config.discord_rpc, resolved_client_id(config))
     }
 
     fn start(enabled: bool, client_id: String) -> Self {
@@ -104,7 +102,7 @@ impl DiscordRpc {
         }
     }
 
-    /// 0 = off/unconfigured, 1 = waiting for Discord, 2 = connected.
+    /// 0 = off, 1 = waiting for Discord, 2 = connected.
     pub fn state(&self) -> u8 {
         self.state.load(Relaxed)
     }
@@ -128,6 +126,15 @@ impl DiscordRpc {
 impl Drop for DiscordRpc {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn resolved_client_id(config: &AppConfig) -> String {
+    let client_id = config.discord_client_id.trim();
+    if client_id.is_empty() {
+        DEFAULT_DISCORD_CLIENT_ID.into()
+    } else {
+        client_id.into()
     }
 }
 
@@ -509,6 +516,46 @@ fn fresh_nonce() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_id_defaults_and_blank_fallback() {
+        let mut config = AppConfig::default();
+        assert_eq!(resolved_client_id(&config), DEFAULT_DISCORD_CLIENT_ID);
+        assert_eq!(DiscordRpc::from_config(&config).state(), STATE_WAITING);
+
+        for client_id in ["", " \t\r\n "] {
+            config.discord_client_id = client_id.into();
+            assert_eq!(resolved_client_id(&config), DEFAULT_DISCORD_CLIENT_ID);
+            assert_eq!(DiscordRpc::from_config(&config).state(), STATE_WAITING);
+        }
+    }
+
+    #[test]
+    fn client_id_custom_override_is_trimmed() {
+        for client_id in ["9876543210", " \t9876543210\n "] {
+            let config = AppConfig {
+                discord_client_id: client_id.into(),
+                ..AppConfig::default()
+            };
+            assert_eq!(resolved_client_id(&config), "9876543210");
+        }
+    }
+
+    #[test]
+    fn disabled_rpc_stays_off() {
+        for client_id in [DEFAULT_DISCORD_CLIENT_ID, "", " \t\r\n ", "9876543210"] {
+            let config = AppConfig {
+                discord_rpc: false,
+                discord_client_id: client_id.into(),
+                ..AppConfig::default()
+            };
+            let rpc = DiscordRpc::from_config(&config);
+            rpc.update(snapshot(None, true));
+            assert_eq!(rpc.state(), STATE_OFF);
+            assert!(rpc.tx.is_none());
+            assert!(rpc.worker.is_none());
+        }
+    }
 
     fn snapshot(track: Option<Track>, show_song: bool) -> PlaybackSnapshot {
         PlaybackSnapshot {
