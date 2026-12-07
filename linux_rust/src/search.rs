@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 20;
-const MAX_CACHED_PAGES: usize = 100;
+const MAX_CACHED_PAGES: usize = 25;
 const STREAM_FIRST_INDIVIDUAL: usize = 3;
 const BATCH_MAX_TRACKS: usize = 5;
 const BATCH_FLUSH_MS: u64 = 50;

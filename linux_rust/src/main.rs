@@ -78,6 +78,16 @@ struct AppState {
     latest_release_url: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+fn trim_allocator() {
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trim_allocator() {}
+
 fn rgba_to_slint_image(rgba: &[u8], w: u32, h: u32) -> Image {
     let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba, w, h);
     Image::from_rgba8(buf)
@@ -189,6 +199,7 @@ fn apply_theme(
         }
     } else if !loaded_wallpaper_path.is_empty() || theme.get_has_wallpaper() {
         theme.set_wallpaper_image(Image::default());
+        trim_allocator();
         theme.set_has_wallpaper(false);
         loaded_wallpaper_path.clear();
     }
@@ -292,6 +303,7 @@ fn cancel_settings(
     apply_theme(ui, cfg, ambient, loaded_wallpaper_path);
     sync_settings_to_ui(ui, cfg);
     ui.set_show_settings_modal(false);
+    trim_allocator();
 }
 
 fn read_settings_from_ui(ui: &AppWindow, config: &AppConfig) -> AppConfig {
@@ -448,6 +460,7 @@ fn finish_playlist_import(state: &mut AppState, ui: &AppWindow, playlist: Playli
             ui.set_share_status("".into());
             ui.set_show_share_modal(false);
             set_status(ui, &format!("Imported playlist '{name}'"), false);
+            trim_allocator();
             true
         }
         Err(err) => {
@@ -859,6 +872,7 @@ fn spawn_local_scan(weak: slint::Weak<AppWindow>, dirs: Vec<PathBuf>) {
                     refresh_view_for_source(&mut state, &ui, &q);
                 }
             });
+            trim_allocator();
         });
     });
 }
@@ -1078,6 +1092,7 @@ fn main() {
         refresh_playlist_names(&mut s, &ui);
         refresh_view_for_source(&mut s, &ui, "");
     }
+    trim_allocator();
     let startup_tiktok_dir = state.borrow().config.resolved_tiktok_dir();
     spawn_startup_prefetch(prefetch_list);
     spawn_local_scan(
@@ -2057,6 +2072,7 @@ fn main() {
                 }
             });
             ui.set_show_tiktok_modal(false);
+            trim_allocator();
         });
     }
 
@@ -2069,6 +2085,7 @@ fn main() {
                 let _ = finalize_tiktok_ready_track(&mut s, &ui, edited_title.as_str());
             });
             ui.set_show_tiktok_modal(false);
+            trim_allocator();
         });
     }
 
@@ -2523,6 +2540,7 @@ fn main() {
                         apply_theme(&ui, &s.config, ambient, &mut s.loaded_wallpaper_path);
                         sync_settings_to_ui(&ui, &s.config);
                         ui.set_show_settings_modal(false);
+                        trim_allocator();
                         set_status(&ui, "Settings saved", false);
                     }
                     Err(err) => {

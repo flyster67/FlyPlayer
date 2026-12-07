@@ -12,8 +12,8 @@ use std::time::Duration;
 
 const THUMB_SIZE: u32 = 46;
 const COVER_SIZE: u32 = 216;
-const MAX_MEMORY_ENTRIES: usize = 64;
-const WORKER_THREADS: usize = 3;
+const MAX_MEMORY_ENTRIES: usize = 48;
+const WORKER_THREADS: usize = 2;
 const REQUEST_TIMEOUT_SECS: u64 = 5;
 const MAX_DOWNLOAD_BYTES: u64 = 15 * 1024 * 1024;
 
@@ -128,39 +128,46 @@ impl ArtManager {
             let cache_dir_ref = cache_dir.clone();
             let agent_ref = agent.clone();
 
-            workers.push(thread::spawn(move || loop {
-                let job = {
-                    let Ok(guard) = rx_ref.lock() else { break };
-                    guard.recv()
-                };
-                let Ok((url, include_cover)) = job else { break };
+            workers.push(
+                std::thread::Builder::new()
+                    .name("art-worker".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || loop {
+                        let job = {
+                            let Ok(guard) = rx_ref.lock() else { break };
+                            guard.recv()
+                        };
+                        let Ok((url, include_cover)) = job else { break };
 
-                let result = load_from_disk(&cache_dir_ref, &url, include_cover).or_else(|| {
-                    let bytes = download_bytes(&agent_ref, &url)?;
-                    let decoded = process_image_bytes(&bytes).ok();
-                    drop(bytes);
-                    let decoded = decoded?;
-                    save_to_disk(&cache_dir_ref, &url, &decoded.thumb, &decoded.cover);
-                    Some(result_from_images(
-                        &url,
-                        decoded.thumb,
-                        include_cover.then_some(decoded.cover),
-                    ))
-                });
+                        let result =
+                            load_from_disk(&cache_dir_ref, &url, include_cover).or_else(|| {
+                                let bytes = download_bytes(&agent_ref, &url)?;
+                                let decoded = process_image_bytes(&bytes).ok();
+                                drop(bytes);
+                                let decoded = decoded?;
+                                save_to_disk(&cache_dir_ref, &url, &decoded.thumb, &decoded.cover);
+                                Some(result_from_images(
+                                    &url,
+                                    decoded.thumb,
+                                    include_cover.then_some(decoded.cover),
+                                ))
+                            });
 
-                if let Some(art) = &result {
-                    if let Ok(mut guard) = cache_ref.lock() {
-                        guard.insert(url.clone(), art);
-                    }
-                }
-                if let Ok(mut guard) = in_flight_ref.lock() {
-                    guard.remove(&(url, include_cover));
-                }
+                        if let Some(art) = &result {
+                            if let Ok(mut guard) = cache_ref.lock() {
+                                guard.insert(url.clone(), art);
+                            }
+                        }
+                        if let Ok(mut guard) = in_flight_ref.lock() {
+                            guard.remove(&(url, include_cover));
+                        }
 
-                if let Some(art) = result {
-                    on_art_ref(art);
-                }
-            }));
+                        if let Some(art) = result {
+                            on_art_ref(art);
+                        }
+                    })
+                    .expect("Failed to spawn art worker"),
+            );
         }
 
         Self {
@@ -270,6 +277,7 @@ fn process_image_bytes(bytes: &[u8]) -> Result<DecodedArt, String> {
     }
     let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
     let rgba = cropped.to_rgba8();
+    drop(img);
     let cover = image::imageops::resize(&rgba, COVER_SIZE, COVER_SIZE, FilterType::Triangle);
     let thumb = image::imageops::resize(&cover, THUMB_SIZE, THUMB_SIZE, FilterType::Triangle);
     Ok(DecodedArt { thumb, cover })
@@ -532,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn lru_cache_caps_at_64_and_returns_thumbnails_only() {
+    fn lru_cache_caps_at_48_and_returns_thumbnails_only() {
         let mut cache = ArtLruCache::new(MAX_MEMORY_ENTRIES);
         let thumb_rgba = vec![7; (THUMB_SIZE * THUMB_SIZE * 4) as usize];
         for i in 0..=MAX_MEMORY_ENTRIES {
@@ -551,7 +559,7 @@ mod tests {
             );
         }
 
-        assert_eq!(cache.entries.len(), 64);
+        assert_eq!(cache.entries.len(), MAX_MEMORY_ENTRIES);
         assert!(cache.get("url-0").is_none());
         let cached = cache.get("url-1").expect("entry remains cached");
         assert_eq!(cached.thumb_rgba, thumb_rgba);

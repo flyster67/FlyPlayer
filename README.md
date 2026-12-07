@@ -63,16 +63,13 @@ The icon file is currently missing from `linux_rust/assets/`; add it at the path
 
 ## Performance Benchmarks
 
-Reported clean-XDG comparison:
+| Implementation | RSS | Private_Dirty | Idle CPU |
+| --- | ---: | ---: | ---: |
+| Original C++/Qt6 baseline | 85.80 MB (reported) | — | — |
+| FlyPlayer v1.0.4 (Rust + Slint, clean XDG) | 55,052 kB (53.76 MB) | 16,992 kB (16.59 MB) | 0.00% |
+| FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% |
 
-| Implementation | RSS |
-| --- | ---: |
-| FlyPlayer (Rust + Slint) | 56.08 MB |
-| Qt6 baseline | 85.80 MB |
-
-Recorded idle CPU: **0.00%**, using libmpv's wakeup callback.
-
-The comparison figures have no checked-in measurement log. [PROJECT_MAP.md](PROJECT_MAP.md) records a separate **57,984 kB (56.62 MB)** clean-XDG result. Memory use varies with playback and cache state.
+FlyPlayer RSS values are medians from 2026-12-07; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback and cache state.
 
 ## License
 

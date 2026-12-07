@@ -124,6 +124,13 @@ impl AudioEngine {
                 ("cache", "yes"),
                 ("demuxer-max-bytes", "2MiB"),
                 ("demuxer-max-back-bytes", "512KiB"),
+                ("osc", "no"),
+                ("osd-level", "0"),
+                ("load-osd-console", "no"),
+                ("load-stats-overlay", "no"),
+                ("load-auto-profiles", "no"),
+                ("sub-auto", "no"),
+                ("cache-secs", "30"),
             ] {
                 let ck = CString::new(k).unwrap();
                 let cv = CString::new(v).unwrap();

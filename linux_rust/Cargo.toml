@@ -1,6 +1,6 @@
 [package]
 name = "flyplayer"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 build = "build.rs"
 
@@ -16,10 +16,11 @@ libc = "0.2"
 slint-build = "1.19"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
+panic = "abort"
 
 [patch.crates-io]
 softbuffer = { path = "vendor/softbuffer" }
