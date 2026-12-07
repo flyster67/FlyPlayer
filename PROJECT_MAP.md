@@ -21,7 +21,7 @@
 
 | Metric | Value |
 |---|---|
-| `cargo test` | 103 passed, 0 failed, 0 warnings (2026-12-07) |
+| `cargo test` | 106 passed, 0 failed, 0 warnings (2026-12-07) |
 | `make -B -C linux` | Clean release build, 0 warnings |
 | Historical median S10 & Peak VmHWM (clean XDG) | **57,984 kB (56.62 MB)** (≤ 58.5 MB target) |
 | Median S10 & Peak VmHWM (clean XDG, 2026-12-07) | **64,148 kB (62.64 MiB)** (≤ 69,028 kB target) |
@@ -33,7 +33,7 @@
 
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
-| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 0.2.0`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level=3`, `lto=thin`, `codegen-units=1`, `strip=true`. | — | — |
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.0.2`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level=3`, `lto=thin`, `codegen-units=1`, `strip=true`. | — | — |
 | `linux_rust/build.rs` | Links `libmpv`, uses `MPV_LIB_DIR` for Windows import-library search, compiles `ui/app.slint`. On Windows only, tracks `assets/flyplayer.rc`/`flyplayer_icon.ico`, runs MSVC `rc.exe` in `assets/` to create `OUT_DIR/flyplayer.res`, and links it directly into the `flyplayer` binary. | — | Build time only; Linux build-script behavior unchanged; no new Cargo crates. |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop. Contains `AppState` struct, `GLOBAL_STATE` thread-local, `generate_frosted_grain_image()`, `apply_theme()`, `play_track_at()`, `spawn_search()`, `spawn_local_scan()`, `spawn_startup_prefetch()`, `flush_dirty_volume()`, settings modal helpers. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread::spawn` for search/local-scan/prefetch. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/types.rs` | Shared domain types. | `SourceMode` (YouTube/SoundCloud/Local/Favorites/Playlists), `RepeatMode` (Off/All/One), `Track` (serde, `identity_eq`, `key`), `Playlist`, `format_duration()` | Pure. No I/O. |
@@ -42,6 +42,7 @@
 | `linux_rust/src/cache.rs` | Persistent recent/played mix cache. Instant startup via cached tracks. Background stream URL pre-warming. | `TrackCache` (`load_default`, `save`, `record_search_results`, `record_play`, `set_stream_url`, `get_fresh_stream_url`, `recent_mix`, `top_prefetch_candidates`), `CachedTrack` | JSONL file I/O. Max 200 entries (`MAX_ENTRIES`). Score = `last_used_ts + play_count × 600`. Stream URL TTL: `STREAM_URL_TTL_SECS` (2h, set in `main.rs`). Atomic rename on save. |
 | `linux_rust/src/config.rs` | INI config loading/saving/polling. Volume persistence. | `AppConfig`, `BackgroundMode` (Transparent/Wallpaper/Color), `ConfigWatcher` (`new`, `mark_synced`, `poll_changed`), `parse_hex_rgb()`, `load_volume()`/`save_volume()`, `volume_to_mpv()`/`mpv_to_volume()`, `clamp_volume_scalar()` | Filesystem: atomic tmp+rename save. `ConfigWatcher` polls mtime every 1200ms (timer in `main.rs`). `mark_synced()` suppresses self-reload after save. Settings modal open → poll skipped (`show-settings-modal` guard). |
 | `linux_rust/src/discord_rpc.rs` | Zero-crate Linux Unix-socket Discord Rich Presence IPC client. | `DiscordRpc` (`from_config`, `update`, `state`, `is_connected`, `shutdown`), `PlaybackSnapshot`, `STATE_OFF`/`STATE_WAITING`/`STATE_CONNECTED` | Optional 128 KB worker thread spawned when `discord_rpc` is enabled. Empty/whitespace `discord_client_id` falls back to built-in `DEFAULT_DISCORD_CLIENT_ID` (`1578586205388284147`); custom override optional. 500ms debounce, 5s→30s→60s backoff while playing, `AtomicU8` state, clean `CLOSE` on drop/exit. |
+| `linux_rust/src/updater.rs` | GitHub latest-release check and numeric version comparison; current version comes from Cargo. | `CURRENT_VERSION`, `UpdateCheckResult`, `parse_semver()`, `is_newer_version()`, `parse_latest_release_json()`, `check_latest()`, `launch_windows_updater()` (Windows), `open_linux_update_hint()` (Linux) | `main.rs` checks on a worker thread and marshals results to Slint. `ureq` timeout 8s, response cap 256 KB. Windows launches bundled `update.ps1` with wait/relaunch options; Linux opens the release page and displays the update-script hint. |
 | `linux_rust/assets/` | Source `flyplayer_icon.png` (2048×2048), runtime `flyplayer_icon_64.png` (64×64), Windows `flyplayer_icon.ico`, and resource script `flyplayer.rc`. | — | Slint uses the 64×64 PNG for the window icon (16 KiB decoded RGBA before backend copies); the large source PNG is not loaded for it. |
 | `linux_rust/src/storage.rs` | Local persistence for favorites and playlists. | `Storage` (`new_default`, `is_favorite`, `toggle_favorite`, `add_favorite`, `remove_favorite`, `favorites`, `playlists`, `create_playlist`, `add_playlist`, `rename_playlist`, `delete_playlist`, `add_track_to_playlist`, `remove_track_from_playlist`) | JSON file I/O via atomic tmp+rename. `HashSet<String>` fast favorite lookup by id+url. Loads both root-array `[…]` and wrapped `{favorites:[…]}` / `{playlists:[…]}` JSON shapes (C++ schema compat). |
 | `linux_rust/src/art.rs` | Async album art downloader, resizer, ambient color extractor, and disk/memory LRU cache. | `ArtManager` (`new`, `get_cached`, `request`), `ArtResult` (thumb 46×46, cover 216×216, ambient_rgb), `extract_ambient_rgb()` | 3 worker threads (`WORKER_THREADS`). `ureq` HTTP (5s timeout, 15 MB max). `mpsc::channel` job queue. Disk cache: `~/.cache/flyplayer/art/{fnv1a_hash}_thumb.png` / `_cover.png`. Memory LRU: 100 entries. Ambient: 24-bin HSV histogram → dominant hue → clamped S/V. |
@@ -54,6 +55,10 @@
 | `linux_rust/vendor/softbuffer/src/backends/wayland/buffer.rs` | Vendored Wayland SHM buffer. Patched to use `Argb8888` format for per-pixel alpha compositing. | `WaylandBuffer` (`new`, `resize`, `attach`, `released`, `mapped_mut`), `create_memfile()` | Wayland `wl_shm_pool`. `memfd_create` + `MmapMut`. `AtomicBool` release tracking. Pool grows to next power-of-2. |
 | `linux/Makefile` | Build orchestration. | Targets: `all`, `install`, `clean`, `test` | Calls `cargo build --release`, copies binary, creates the `flyplayer-linux` symlink. `test` target runs `cargo test` + `measure_runs.py`. |
 | `linux/config.config` | Default config file (plain-text INI). | Keys: `opacity`, `background_mode`, `wallpaper_path`, `bg_hex`, `card_hex`, `border_hex`, `accent_hex`, `frosted_grain`, `startup_prefetch_count`, `tiktok_dir`, `tiktok_fallback_api`, `discord_rpc`, `discord_rpc_show_song`, `discord_client_id`, `discord_rpc_icon_key` | — |
+| `scripts/install.ps1` | Windows quick install from the latest GitHub Release ZIP. | 1-line PowerShell install command in `README.md` | Installs to `%LOCALAPPDATA%/FlyPlayer`, preserves existing `config.config`, creates a Start menu shortcut, and launches the app. |
+| `scripts/update.ps1` | Windows updater for an existing installation. | `-WaitPid`, `-InstallDir`, `-Relaunch` | Downloads and stages the latest release, replaces app files, preserves existing `config.config`, updates `version.txt`, and optionally relaunches. |
+| `scripts/Update-FlyPlayer.bat` | Windows manual update entry point. | Double-click from the installation folder | Runs adjacent `update.ps1` with `-Relaunch`. |
+| `scripts/update.sh` | Linux source-checkout updater. | `./scripts/update.sh` | Runs `git pull --ff-only` and `make -B -C linux` from the repository root. |
 | `measure_runs.py` | RAM benchmark harness. | `run_single()`, `main()` | Spawns binary, samples `/proc/{pid}/status` (VmRSS/VmHWM) every 1s for 10s, 3 runs, reports medians. |
 
 ---
@@ -152,6 +157,7 @@
 - **Now playing**: `current-title`, `current-artist`, `current-has-art`, `current-art`, `current-is-fav`, `is-playing`, `repeat-label`, `position-sec/str`, `duration-sec/str`, `volume`
 - **Playlists**: `playlist-names: [string]`, `playlist-cards: [PlaylistCardItem]`, `active-playlist-index`, `selected-playlist-index`, `selected-playlist-track-index`, `playing-playlist-index`, `show-playlist-picker`, `picker-track-index`, `picker-playlist-index`
 - **Modals**: `show-settings-modal`, `cfg-opacity/bg-mode/wallpaper-path/bg-hex/card-hex/border-hex/accent-hex/frosted-grain/prefetch-count` + `cfg-*-preview` colors + `cfg-discord-rpc`, `cfg-discord-rpc-show-song`, `cfg-discord-client-id`, `cfg-discord-rpc-status`; `show-name-modal`, `modal-is-rename`, `rename-track-mode`, `rename-track-index`, `modal-input`; `show-delete-modal`, `delete-track-index`, `delete-track-title`; `show-share-modal`, `share-is-import`, `share-text`, `share-status`, `spotify-porting`, `spotify-port-progress`; `show-spotify-done-modal`, `spotify-done-summary`, `spotify-done-note`, `spotify-failed-tracks`; `show-tiktok-modal`, `tiktok-modal-state`, `tiktok-url-input`, `tiktok-status`, `tiktok-ready-title`, `tiktok-already-in-library`; `mp4-extracting`
+- **Settings updates**: `updater-current-version`, `updater-status-text`, `updater-checking`, `updater-has-update`
 
 ### Callbacks (all wired in `main.rs`)
 
@@ -165,7 +171,7 @@
 | Transport | `play-pause`, `prev-track`, `next-track`, `cycle-repeat`, `toggle-current-fav`, `seek-to(float)`, `volume-changed(float)` |
 | Playlist CRUD | `new-playlist(string)`, `rename-playlist(int,string)`, `delete-playlist(int)`, `assign-to-playlist(int,int,int)`, `share-playlist(int)`, `copy-share-code(string)`, `import-playlist(string)`, `cancel-spotify-port()` |
 | Keyboard | `key-shortcut(string)` — `"seek_back"` (−5s), `"seek_fwd"` (+5s); Space=play-pause, Return=activate selected, Escape=close modals |
-| Settings | `open-settings`, `preview-settings`, `save-settings`, `cancel-settings`, `browse-wallpaper` |
+| Settings | `open-settings`, `preview-settings`, `save-settings`, `cancel-settings`, `browse-wallpaper`, `check-updates`, `apply-update` |
 
 ### Slint Components (internal)
 
@@ -253,7 +259,7 @@ linux/flyplayer
 
 The existing `ilammy/msvc-dev-cmd@v1` step (`arch: x64`) exports the `vcvarsall.bat` environment, including Windows SDK `rc.exe` on PATH. No workflow change is needed for `build.rs` to embed the ICO into `flyplayer.exe`; Slint supplies the runtime window icon from the 64×64 PNG.
 
-It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.config`, and `WINDOWS_README.txt` into `FlyPlayer-windows-x86_64.zip`. Every run uploads an artifact; `v*` tags also create/update a GitHub Release with the ZIP. Optional `ffmpeg` on PATH enables MP4→MP3 export and TikTok MP3 transcoding. `README.md` links to releases for Windows 10/11 and source-build instructions for Linux.
+It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.config`, `update.ps1`, `Update-FlyPlayer.bat`, `version.txt` (tag name or commit SHA), and `WINDOWS_README.txt` into `FlyPlayer-windows-x86_64.zip`. Every run uploads an artifact; `v*` tags also create/update a GitHub Release with the ZIP. Optional `ffmpeg` on PATH enables MP4→MP3 export and TikTok MP3 transcoding. `README.md` documents the Windows quick install, manual release download, source build, and in-app/manual update paths.
 
 ### Maintenance Rule
 

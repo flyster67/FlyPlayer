@@ -19,8 +19,22 @@
 
 See [GitHub Releases](https://github.com/flyster67/FlyPlayer/releases).
 
-- **Windows 10/11 (64-bit):** Download `FlyPlayer-windows-x86_64.zip`, extract it, and double-click `flyplayer.exe`.
+- **Windows 10/11 (64-bit), manual download:** Download [FlyPlayer-windows-x86_64.zip](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-windows-x86_64.zip), extract it, and double-click `flyplayer.exe`.
 - **Linux:** Build from source using the instructions below.
+
+### Windows Quick Install (1-Line PowerShell)
+
+Run in PowerShell to install the latest release in `%LOCALAPPDATA%\FlyPlayer`, create a Start menu shortcut, and launch FlyPlayer:
+
+```powershell
+irm https://raw.githubusercontent.com/flyster67/FlyPlayer/main/scripts/install.ps1 | iex
+```
+
+## Updating FlyPlayer
+
+- **In-app:** Open **Settings → Check for Updates → Update & Restart**. Windows updates and restarts automatically; Linux opens the release page and prompts you to run the script below.
+- **Windows manual (1-click):** Double-click `Update-FlyPlayer.bat` in the FlyPlayer installation folder, or re-run the 1-line PowerShell install command above. Existing `config.config` settings are preserved.
+- **Linux:** Run `./scripts/update.sh` from the repository root to pull the latest changes and rebuild.
 
 ## Dependencies & Build
 

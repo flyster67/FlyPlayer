@@ -17,6 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test update scripts
+        run: ./.github/tests/test_updaters.ps1
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -105,10 +108,15 @@ jobs:
           Copy-Item "$env:MPV_LIB_DIR/libmpv-2.dll" $packageDir
           Copy-Item "$env:RUNNER_TEMP/yt-dlp.exe" $packageDir
           Copy-Item 'linux/config.config' $packageDir
+          Copy-Item 'scripts/update.ps1' $packageDir
+          Copy-Item 'scripts/Update-FlyPlayer.bat' $packageDir
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:GITHUB_SHA }
+          $version | Set-Content -LiteralPath "$packageDir/version.txt" -Encoding utf8
           @'
           FlyPlayer for Windows 10/11 (x86_64)
 
           Extract this ZIP, then double-click flyplayer.exe.
+          To update, double-click Update-FlyPlayer.bat. Your config.config is preserved.
           Install ffmpeg on PATH for .mp4 -> .mp3 export or TikTok MP3 transcoding.
           '@ | Set-Content -Path "$packageDir/WINDOWS_README.txt" -Encoding utf8
           Compress-Archive -Path "$packageDir/*" -DestinationPath 'FlyPlayer-windows-x86_64.zip'

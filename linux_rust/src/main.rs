@@ -13,6 +13,7 @@ mod spotify_port;
 mod storage;
 mod tiktok;
 mod types;
+mod updater;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -74,6 +75,7 @@ struct AppState {
     loaded_wallpaper_path: String,
     art_cache: HashMap<String, (Image, (u8, u8, u8))>,
     volume_dirty: bool,
+    latest_release_url: Option<String>,
 }
 
 fn rgba_to_slint_image(rgba: &[u8], w: u32, h: u32) -> Image {
@@ -239,6 +241,7 @@ fn sync_settings_previews(ui: &AppWindow, cfg: &AppConfig) {
 }
 
 fn sync_settings_to_ui(ui: &AppWindow, cfg: &AppConfig) {
+    ui.set_updater_current_version(format!("v{}", updater::CURRENT_VERSION).into());
     ui.set_cfg_opacity(cfg.opacity);
     ui.set_cfg_bg_mode(cfg.background_mode as i32);
     ui.set_cfg_wallpaper_path(cfg.wallpaper_path.as_str().into());
@@ -1033,6 +1036,7 @@ fn main() {
         loaded_wallpaper_path,
         art_cache: HashMap::new(),
         volume_dirty: false,
+        latest_release_url: None,
     }));
 
     GLOBAL_STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
@@ -2331,6 +2335,71 @@ fn main() {
     }
 
     // Settings modal actions
+    {
+        let weak = ui.as_weak();
+        ui.on_check_updates(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_updater_checking() {
+                return;
+            }
+            ui.set_updater_checking(true);
+            ui.set_updater_has_update(false);
+            ui.set_updater_status_text("Checking...".into());
+            with_global_state(|rc| rc.borrow_mut().latest_release_url = None);
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let result = updater::check_latest();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    ui.set_updater_checking(false);
+                    with_global_state(|rc| {
+                        let mut s = rc.borrow_mut();
+                        match result {
+                            updater::UpdateCheckResult::UpToDate { current } => {
+                                ui.set_updater_status_text(format!("v{current} is up to date.").into());
+                            }
+                            updater::UpdateCheckResult::Available {
+                                current,
+                                latest,
+                                release_url,
+                            } => {
+                                s.latest_release_url = Some(release_url);
+                                ui.set_updater_has_update(true);
+                                ui.set_updater_status_text(
+                                    format!("v{current} → {latest} available.").into(),
+                                );
+                            }
+                            updater::UpdateCheckResult::Error(err) => {
+                                ui.set_updater_status_text(err.into());
+                            }
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_apply_update(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_updater_checking() || !ui.get_updater_has_update() {
+                return;
+            }
+            #[cfg(windows)]
+            match updater::launch_windows_updater() {
+                Ok(()) => ui.invoke_close_window(),
+                Err(err) => ui.set_updater_status_text(err.into()),
+            }
+            #[cfg(not(windows))]
+            with_global_state(|rc| {
+                if let Some(url) = rc.borrow().latest_release_url.as_deref() {
+                    ui.set_updater_status_text(updater::open_linux_update_hint(url).into());
+                }
+            });
+        });
+    }
+
     {
         let weak = ui.as_weak();
         ui.on_open_settings(move || {
