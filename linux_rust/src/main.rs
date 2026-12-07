@@ -2219,7 +2219,7 @@ fn main() {
                         rc.borrow_mut().spotify_cancel = Some(cancel.clone());
                     });
                     ui.set_spotify_porting(true);
-                    ui.set_spotify_port_progress("Fetching Spotify playlist...".into());
+                    ui.set_spotify_port_progress("Fetching from Spotify...".into());
                     ui.set_share_status("".into());
 
                     let weak_progress = weak.clone();
@@ -2284,7 +2284,7 @@ fn main() {
                                         let matched_count = res.tracks.len();
                                         let total = res.total;
                                         let note = if res.truncated_at_100 {
-                                            "Note: Spotify's public embed caps playlists at 100 tracks."
+                                            "Note: Spotify's public embed caps playlists and albums at 100 tracks."
                                         } else {
                                             ""
                                         };

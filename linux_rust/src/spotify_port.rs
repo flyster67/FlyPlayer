@@ -1,4 +1,4 @@
-//! Spotify playlist porting: URL parsing, embed fetching, track matching and
+//! Spotify playlist and album porting: URL parsing, embed fetching, track matching and
 //! a small bounded worker pool that maps Spotify tracks to playable tracks.
 
 use std::io::Read;
@@ -14,12 +14,13 @@ use crate::types::{hide_window, Track};
 
 const SPOTIFY_ID_LEN: usize = 22;
 pub const UNSUPPORTED_SPOTIFY_MSG: &str =
-    "Unsupported Spotify link — paste a public Spotify playlist URL or URI";
+    "Unsupported Spotify link — paste a public Spotify playlist or album URL or URI";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 #[allow(dead_code)]
 const MAX_EMBED_BYTES: u64 = 4 * 1024 * 1024;
-const PRIVATE_PLAYLIST_MSG: &str = "Playlist is private or unavailable — make it public to port";
+const UNAVAILABLE_SPOTIFY_MSG: &str =
+    "Playlist or album is private or unavailable — use a public link to port";
 const MISMATCH_KEYWORDS: &[&str] = &[
     "sped up",
     "slowed",
@@ -31,6 +32,27 @@ const MISMATCH_KEYWORDS: &[&str] = &[
     "karaoke",
     "reaction",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotifyResourceKind {
+    Playlist,
+    Album,
+}
+
+impl SpotifyResourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Playlist => "playlist",
+            Self::Album => "album",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifyResource {
+    pub kind: SpotifyResourceKind,
+    pub id: String,
+}
 
 /// Keeps all Spotify inputs out of the generic yt-dlp URL route.
 pub fn contains_spotify_link(raw: &str) -> bool {
@@ -78,13 +100,26 @@ pub fn extract_spotify_short_url(raw: &str) -> Option<String> {
 }
 
 /// Extracts a 22-character Spotify playlist ID from a URL, URI or noisy text.
+#[allow(dead_code)]
 pub fn extract_spotify_playlist_id(raw: &str) -> Option<String> {
+    extract_spotify_resource(raw)
+        .filter(|resource| resource.kind == SpotifyResourceKind::Playlist)
+        .map(|resource| resource.id)
+}
+
+/// Extracts a Spotify playlist or album from a URL, URI or noisy text.
+pub fn extract_spotify_resource(raw: &str) -> Option<SpotifyResource> {
     let lower = raw.to_ascii_lowercase();
 
-    for prefix in ["spotify:playlist:", "spotify%3aplaylist%3a"] {
+    for (prefix, kind) in [
+        ("spotify:playlist:", SpotifyResourceKind::Playlist),
+        ("spotify%3aplaylist%3a", SpotifyResourceKind::Playlist),
+        ("spotify:album:", SpotifyResourceKind::Album),
+        ("spotify%3aalbum%3a", SpotifyResourceKind::Album),
+    ] {
         for (pos, _) in lower.match_indices(prefix) {
             if let Some(id) = take_id(&raw[pos + prefix.len()..]) {
-                return Some(id);
+                return Some(SpotifyResource { kind, id });
             }
         }
     }
@@ -96,13 +131,16 @@ pub fn extract_spotify_playlist_id(raw: &str) -> Option<String> {
         } else {
             &segments[..]
         };
-        let id = match path {
-            ["playlist", id] | ["user", _, "playlist", id] | ["embed", "playlist", id] => *id,
+        let (kind, id) = match path {
+            ["playlist", id] | ["user", _, "playlist", id] | ["embed", "playlist", id] => {
+                (SpotifyResourceKind::Playlist, *id)
+            }
+            ["album", id] | ["embed", "album", id] => (SpotifyResourceKind::Album, *id),
             _ => continue,
         };
         if id.len() == SPOTIFY_ID_LEN {
             if let Some(id) = take_id(id) {
-                return Some(id);
+                return Some(SpotifyResource { kind, id });
             }
         }
     }
@@ -110,23 +148,26 @@ pub fn extract_spotify_playlist_id(raw: &str) -> Option<String> {
     None
 }
 
-fn resolve_spotify_playlist_id(agent: &ureq::Agent, input: &str) -> Result<String, String> {
+fn resolve_spotify_resource(agent: &ureq::Agent, input: &str) -> Result<SpotifyResource, String> {
     let input = input.trim();
     if input.len() == SPOTIFY_ID_LEN {
         if let Some(id) = take_id(input) {
-            return Ok(id);
+            return Ok(SpotifyResource {
+                kind: SpotifyResourceKind::Playlist,
+                id,
+            });
         }
     }
-    if let Some(id) = extract_spotify_playlist_id(input) {
-        return Ok(id);
+    if let Some(resource) = extract_spotify_resource(input) {
+        return Ok(resource);
     }
     let url = extract_spotify_short_url(input).ok_or(UNSUPPORTED_SPOTIFY_MSG)?;
-    // ureq follows HTTP redirects; only the final Spotify playlist URL is accepted.
+    // ureq follows HTTP redirects; only final Spotify playlist or album URLs are accepted.
     let response = match agent.get(&url).set("User-Agent", USER_AGENT).call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
         Err(err) => return Err(format!("Failed to resolve Spotify short link: {err}")),
     };
-    extract_spotify_playlist_id(response.get_url()).ok_or_else(|| UNSUPPORTED_SPOTIFY_MSG.into())
+    extract_spotify_resource(response.get_url()).ok_or_else(|| UNSUPPORTED_SPOTIFY_MSG.into())
 }
 
 fn take_id(text: &str) -> Option<String> {
@@ -161,9 +202,18 @@ pub struct SpotifyPlaylistData {
     pub truncated_at_100: bool,
 }
 
-/// Parses the `__NEXT_DATA__` JSON embedded in a Spotify embed page.
+/// Parses a playlist's `__NEXT_DATA__` JSON embedded in a Spotify page.
+#[allow(dead_code)]
 pub fn parse_spotify_embed_html(html: &str) -> Result<SpotifyPlaylistData, String> {
-    let private = || PRIVATE_PLAYLIST_MSG.to_string();
+    parse_spotify_embed_html_for_kind(html, SpotifyResourceKind::Playlist)
+}
+
+/// Parses a playlist or album's `__NEXT_DATA__` JSON embedded in a Spotify page.
+pub fn parse_spotify_embed_html_for_kind(
+    html: &str,
+    kind: SpotifyResourceKind,
+) -> Result<SpotifyPlaylistData, String> {
+    let private = || UNAVAILABLE_SPOTIFY_MSG.to_string();
 
     let marker = html.find("__NEXT_DATA__").ok_or_else(private)?;
     let tag_end = html[marker..]
@@ -179,9 +229,36 @@ pub fn parse_spotify_embed_html(html: &str) -> Result<SpotifyPlaylistData, Strin
     let value: Value = serde_json::from_str(json_text).map_err(|_| private())?;
     let entity = find_entity(&value).ok_or_else(private)?;
 
-    let name = first_str(entity, &["name", "title"])
-        .unwrap_or("Spotify Playlist")
+    let mut name = first_str(entity, &["name", "title"])
+        .unwrap_or(match kind {
+            SpotifyResourceKind::Playlist => "Spotify Playlist",
+            SpotifyResourceKind::Album => "Spotify Album",
+        })
         .to_string();
+    let album_artist = if kind == SpotifyResourceKind::Album {
+        artist_text(entity).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if !album_artist.is_empty() {
+        name = format!("{name} — {album_artist}");
+    }
+    let fallback_artist = if kind == SpotifyResourceKind::Album {
+        artist_names(entity)
+            .next()
+            .map(str::to_owned)
+            .or_else(|| {
+                album_artist
+                    .split(',')
+                    .next()
+                    .map(str::trim)
+                    .filter(|artist| !artist.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let raw_tracks = entity
         .get("trackList")
         .and_then(Value::as_array)
@@ -193,10 +270,7 @@ pub fn parse_spotify_embed_html(html: &str) -> Result<SpotifyPlaylistData, Strin
         if title.is_empty() {
             continue;
         }
-        let artist = first_str(item, &["subtitle", "artist"])
-            .map(str::to_string)
-            .or_else(|| joined_artists(item))
-            .unwrap_or_default();
+        let artist = artist_text(item).unwrap_or_else(|| fallback_artist.clone());
         tracks.push(SpotifyTrack {
             title: title.to_string(),
             artist,
@@ -245,10 +319,17 @@ fn first_u64(value: &Value, keys: &[&str]) -> Option<u64> {
         .find_map(|key| value.get(*key).and_then(Value::as_u64))
 }
 
-fn joined_artists(item: &Value) -> Option<String> {
-    let artists = item.get("artists").and_then(Value::as_array)?;
-    let names: Vec<&str> = artists
-        .iter()
+fn artist_text(item: &Value) -> Option<String> {
+    first_str(item, &["subtitle", "artist"])
+        .map(str::to_string)
+        .or_else(|| joined_artists(item))
+}
+
+fn artist_names(item: &Value) -> impl Iterator<Item = &str> {
+    item.get("artists")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter_map(|artist| {
             artist
                 .as_str()
@@ -256,7 +337,10 @@ fn joined_artists(item: &Value) -> Option<String> {
         })
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .collect();
+}
+
+fn joined_artists(item: &Value) -> Option<String> {
+    let names: Vec<_> = artist_names(item).collect();
     (!names.is_empty()).then(|| names.join(", "))
 }
 
@@ -290,7 +374,7 @@ fn parse_clock(text: &str) -> Option<u64> {
     Some((minutes * 60 + seconds) * 1000)
 }
 
-/// Resolves a playlist ID, URL or short link and fetches its public embed page.
+/// Resolves a playlist ID, playlist/album URL or short link and fetches its embed page.
 /// All HTTP requests must run on the import's background thread.
 #[allow(dead_code)]
 pub fn fetch_spotify_playlist(input: &str) -> Result<SpotifyPlaylistData, String> {
@@ -300,8 +384,12 @@ pub fn fetch_spotify_playlist(input: &str) -> Result<SpotifyPlaylistData, String
         .timeout_read(Duration::from_secs(10))
         .timeout_write(Duration::from_secs(10))
         .build();
-    let playlist_id = resolve_spotify_playlist_id(&agent, input)?;
-    let url = format!("https://open.spotify.com/embed/playlist/{playlist_id}");
+    let resource = resolve_spotify_resource(&agent, input)?;
+    let url = format!(
+        "https://open.spotify.com/embed/{}/{}",
+        resource.kind.as_str(),
+        resource.id
+    );
 
     let response = agent
         .get(&url)
@@ -312,7 +400,7 @@ pub fn fetch_spotify_playlist(input: &str) -> Result<SpotifyPlaylistData, String
     let response = match response {
         Ok(response) => response,
         Err(ureq::Error::Status(code, _)) if matches!(code, 401 | 403 | 404) => {
-            return Err(PRIVATE_PLAYLIST_MSG.into());
+            return Err(UNAVAILABLE_SPOTIFY_MSG.into());
         }
         Err(ureq::Error::Status(code, _)) => {
             return Err(format!("Spotify returned HTTP {code}"));
@@ -329,7 +417,7 @@ pub fn fetch_spotify_playlist(input: &str) -> Result<SpotifyPlaylistData, String
         .read_to_end(&mut bytes)
         .map_err(|err| format!("Failed to read Spotify response: {err}"))?;
     let html = String::from_utf8_lossy(&bytes);
-    parse_spotify_embed_html(&html)
+    parse_spotify_embed_html_for_kind(&html, resource.kind)
 }
 
 #[derive(Debug, Clone)]
@@ -344,10 +432,7 @@ pub const CONCURRENCY: usize = 3;
 
 /// Scores a search result against a Spotify track. Higher is better.
 pub fn score_candidate(target: &SpotifyTrack, cand: &Candidate) -> i32 {
-    if cand.track.duration > 0
-        && cand.track.duration < 35
-        && target.duration_ms >= 45_000
-    {
+    if cand.track.duration > 0 && cand.track.duration < 35 && target.duration_ms >= 45_000 {
         return -1000;
     }
 
@@ -447,7 +532,13 @@ fn tokens(text: &str) -> Vec<&str> {
 fn has_keyword(text: &str, keyword: &str) -> bool {
     let normalized = text
         .chars()
-        .map(|ch| if ch.is_alphanumeric() { ch.to_ascii_lowercase() } else { ' ' })
+        .map(|ch| {
+            if ch.is_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
         .collect::<String>();
     let padded = format!(
         " {} ",
@@ -457,10 +548,7 @@ fn has_keyword(text: &str, keyword: &str) -> bool {
 }
 
 /// Matches one Spotify track using YouTube first, then SoundCloud when needed.
-pub fn match_spotify_track_with<F>(
-    target: &SpotifyTrack,
-    mut runner: F,
-) -> Option<Track>
+pub fn match_spotify_track_with<F>(target: &SpotifyTrack, mut runner: F) -> Option<Track>
 where
     F: FnMut(&str, &str) -> Vec<Candidate>,
 {
@@ -492,7 +580,9 @@ fn best_match(target: &SpotifyTrack, candidates: Vec<Candidate>) -> Option<Track
     for candidate in candidates {
         let score = score_candidate(target, &candidate);
         if score >= MIN_CONFIDENCE_SCORE
-            && best.as_ref().is_none_or(|(best_score, _)| score > *best_score)
+            && best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
         {
             best = Some((score, candidate.track));
         }
@@ -563,8 +653,8 @@ pub struct PortResult {
     pub cancelled: bool,
 }
 
-/// Ports a Spotify playlist with three staggered workers while keeping the
-/// original playlist order.
+/// Ports a Spotify playlist or album with three staggered workers while keeping
+/// the original track order.
 #[allow(dead_code)]
 pub fn port_spotify_playlist<P>(
     input: &str,
@@ -694,6 +784,7 @@ mod tests {
     use super::*;
 
     const ID: &str = "37i9dQZF1DXcBWIGoYBM5M";
+    const ALBUM_ID: &str = "6s84u2TUpR3wdUv4NgKA2j";
 
     fn spotify_track(title: &str, artist: &str, duration_ms: u64) -> SpotifyTrack {
         SpotifyTrack {
@@ -719,14 +810,18 @@ mod tests {
     }
 
     fn embed_html(name: &str, tracks_json: &str, total_count: u64) -> String {
-        let tracks: Value =
-            serde_json::from_str(&format!("[{tracks_json}]")).expect("test tracks must be valid JSON");
+        let tracks: Value = serde_json::from_str(&format!("[{tracks_json}]"))
+            .expect("test tracks must be valid JSON");
+        embed_entity_html(serde_json::json!({
+            "name": name,
+            "trackList": tracks,
+            "totalCount": total_count,
+        }))
+    }
+
+    fn embed_entity_html(entity: Value) -> String {
         let json = serde_json::json!({
-            "props": {"pageProps": {"state": {"data": {"entity": {
-                "name": name,
-                "trackList": tracks,
-                "totalCount": total_count,
-            }}}}}
+            "props": {"pageProps": {"state": {"data": {"entity": entity}}}}
         });
         format!(
             r#"<html><body><script id="__NEXT_DATA__" type="application/json">{json}</script></body></html>"#
@@ -747,6 +842,8 @@ mod tests {
             format!("https://open.spotify.com/intl-de/playlist/{ID}/?si=abc"),
             format!("https://open.spotify.com/user/alice/playlist/{ID}?si=abc"),
             format!("https://open.spotify.com/user/playlist/playlist/{ID}/"),
+            format!("https://open.spotify.com/embed/playlist/{ID}"),
+            format!("https://open.spotify.com/intl-en/embed/playlist/{ID}/?si=abc"),
             format!("open.spotify.com/playlist/{ID}"),
             format!("HTTPS://OPEN.SPOTIFY.COM/playlist/{ID}"),
             format!("spotify:playlist:{ID}"),
@@ -757,10 +854,72 @@ mod tests {
 
         for text in cases {
             assert_eq!(extract_spotify_playlist_id(&text).as_deref(), Some(ID));
+            assert_eq!(
+                extract_spotify_resource(&text),
+                Some(SpotifyResource {
+                    kind: SpotifyResourceKind::Playlist,
+                    id: ID.into(),
+                }),
+                "{text}"
+            );
         }
 
-        assert_eq!(extract_spotify_playlist_id("https://open.spotify.com/track/abc"), None);
+        assert_eq!(
+            extract_spotify_playlist_id("https://open.spotify.com/track/abc"),
+            None
+        );
         assert_eq!(extract_spotify_playlist_id("no spotify here"), None);
+    }
+
+    #[test]
+    fn extracts_spotify_albums_from_urls_uris_and_noise() {
+        for text in [
+            format!("https://open.spotify.com/album/{ALBUM_ID}"),
+            format!("https://open.spotify.com/album/{ALBUM_ID}?si=abc123"),
+            format!("https://open.spotify.com/album/{ALBUM_ID}/"),
+            format!("https://open.spotify.com/intl-en/album/{ALBUM_ID}/?si=abc#frag"),
+            format!("https://open.spotify.com/intl-de/album/{ALBUM_ID}"),
+            format!("https://open.spotify.com/embed/album/{ALBUM_ID}?si=abc"),
+            format!("https://open.spotify.com/intl-en/embed/album/{ALBUM_ID}/"),
+            format!("open.spotify.com/album/{ALBUM_ID}"),
+            format!("HTTPS://OPEN.SPOTIFY.COM/album/{ALBUM_ID}"),
+            format!("spotify:album:{ALBUM_ID}"),
+            format!("spotify%3Aalbum%3A{ALBUM_ID}"),
+            format!("spotify%3aalbum%3a{ALBUM_ID}"),
+            format!("listen to [this](https://open.spotify.com/album/{ALBUM_ID}?si=x)."),
+            format!("blah spotify:album:{ALBUM_ID} blah"),
+        ] {
+            assert_eq!(
+                extract_spotify_resource(&text),
+                Some(SpotifyResource {
+                    kind: SpotifyResourceKind::Album,
+                    id: ALBUM_ID.into(),
+                }),
+                "{text}"
+            );
+            assert_eq!(extract_spotify_playlist_id(&text), None);
+            assert!(contains_spotify_link(&text));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_spotify_resources() {
+        for text in [
+            format!("https://notspotify.com/album/{ALBUM_ID}"),
+            format!("https://open.spotify.com.example.com/album/{ALBUM_ID}"),
+            format!("https://example.com/album/{ALBUM_ID}"),
+            format!("https://open.spotify.com/track/{ALBUM_ID}"),
+            format!("https://open.spotify.com/album/{ALBUM_ID}extra"),
+            format!("https://open.spotify.com/album/{ALBUM_ID}-extra"),
+            format!("https://open.spotify.com/album/{ALBUM_ID}/track"),
+            format!("https://open.spotify.com/user/alice/album/{ALBUM_ID}"),
+            format!("spotify:album:{ALBUM_ID}extra"),
+            "spotify%3aalbum%3ainvalid".into(),
+            "https://open.spotify.com/album/invalid".into(),
+            "no spotify here".into(),
+        ] {
+            assert_eq!(extract_spotify_resource(&text), None, "{text}");
+        }
     }
 
     #[test]
@@ -795,13 +954,21 @@ mod tests {
     }
 
     #[test]
-    fn resolves_spotify_short_redirects_and_rejects_non_playlists() {
+    fn resolves_spotify_short_redirects_and_rejects_other_resources() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::sync::mpsc;
 
         for host in ["spotify.link", "spoti.fi"] {
-            for path in ["intl-en/playlist", "user/alice/playlist", "track", "album"] {
+            for (path, kind) in [
+                ("intl-en/playlist", Some(SpotifyResourceKind::Playlist)),
+                ("user/alice/playlist", Some(SpotifyResourceKind::Playlist)),
+                ("album", Some(SpotifyResourceKind::Album)),
+                ("intl-en/album", Some(SpotifyResourceKind::Album)),
+                ("embed/album", Some(SpotifyResourceKind::Album)),
+                ("track", None),
+                ("artist", None),
+            ] {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let addr = listener.local_addr().unwrap();
                 let destination = format!(
@@ -830,14 +997,18 @@ mod tests {
                     .timeout(Duration::from_secs(2))
                     .resolver(move |_: &str| Ok(vec![addr]))
                     .build();
-                let result = resolve_spotify_playlist_id(&agent, &format!("http://{host}/abc"));
+                let result = resolve_spotify_resource(&agent, &format!("http://{host}/abc"));
                 finished_rx.recv_timeout(Duration::from_secs(3)).unwrap();
                 server.join().unwrap();
-                if path.ends_with("playlist") {
-                    assert_eq!(result.unwrap(), ID);
-                } else {
-                    assert_eq!(result.unwrap_err(), UNSUPPORTED_SPOTIFY_MSG);
-                }
+                assert_eq!(
+                    result,
+                    kind.map(|kind| SpotifyResource {
+                        kind,
+                        id: ID.into()
+                    })
+                    .ok_or_else(|| UNSUPPORTED_SPOTIFY_MSG.to_string()),
+                    "{host}/{path}"
+                );
             }
         }
     }
@@ -854,18 +1025,90 @@ mod tests {
         let parsed = parse_spotify_embed_html(&html).unwrap();
         assert_eq!(parsed.name, "Hurry Up, We're Dreaming");
         assert_eq!(parsed.tracks.len(), 2);
-        assert_eq!(parsed.tracks[0], spotify_track("Midnight City", "M83", 243000));
+        assert_eq!(
+            parsed.tracks[0],
+            spotify_track("Midnight City", "M83", 243000)
+        );
         assert_eq!(parsed.tracks[1], spotify_track("Outro", "M83", 180500));
         assert!(!parsed.truncated_at_100);
     }
 
     #[test]
+    fn parses_album_name_order_durations_and_artist_fallback() {
+        for (metadata, suffix) in [
+            (serde_json::json!({"subtitle": " M83 "}), "M83"),
+            (serde_json::json!({"artist": "M83"}), "M83"),
+            (
+                serde_json::json!({"subtitle": "", "artists": [{"name": "M83"}]}),
+                "M83",
+            ),
+            (
+                serde_json::json!({"artists": ["", " M83 ", {"name": "Guest"}]}),
+                "M83, Guest",
+            ),
+        ] {
+            let mut entity = serde_json::json!({
+                "name": "Hurry Up, We're Dreaming",
+                "trackList": [
+                    {"title": "Midnight City", "subtitle": "", "artist": " ", "artists": [], "duration": 243000},
+                    {"title": "Outro", "subtitle": "Guest", "duration": "3:00"},
+                    {"title": "Intro", "artists": [{"name": "Guest One"}, "Guest Two"], "duration": 90000},
+                ],
+            });
+            entity
+                .as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+            let html = embed_entity_html(entity);
+            let parsed =
+                parse_spotify_embed_html_for_kind(&html, SpotifyResourceKind::Album).unwrap();
+
+            assert_eq!(parsed.name, format!("Hurry Up, We're Dreaming — {suffix}"));
+            assert_eq!(
+                parsed.tracks,
+                vec![
+                    spotify_track("Midnight City", "M83", 243000),
+                    spotify_track("Outro", "Guest", 180000),
+                    spotify_track("Intro", "Guest One, Guest Two", 90000),
+                ]
+            );
+            assert!(!parsed.truncated_at_100);
+            assert_eq!(
+                build_query("ytsearch4:", &parsed.tracks[0], true),
+                "ytsearch4:M83 Midnight City audio"
+            );
+            assert_eq!(
+                unique_playlist_name(&parsed.name, &[parsed.name.clone()]),
+                format!("{} (2)", parsed.name)
+            );
+
+            let playlist = parse_spotify_embed_html(&html).unwrap();
+            assert_eq!(playlist.name, "Hurry Up, We're Dreaming");
+            assert!(playlist.tracks[0].artist.is_empty());
+        }
+    }
+
+    #[test]
+    fn album_name_omits_separator_when_artist_is_empty() {
+        let html = embed_entity_html(serde_json::json!({
+            "name": "Unknown Album",
+            "subtitle": " ",
+            "artist": "",
+            "artists": [{"name": " "}],
+            "trackList": [{"title": "Song", "subtitle": "", "duration": 120000}],
+        }));
+        let parsed = parse_spotify_embed_html_for_kind(&html, SpotifyResourceKind::Album).unwrap();
+        assert_eq!(parsed.name, "Unknown Album");
+        assert_eq!(parsed.tracks, vec![spotify_track("Song", "", 120000)]);
+    }
+
+    #[test]
     fn embed_parser_marks_private_empty_and_truncated_playlists() {
         let private = parse_spotify_embed_html("<html><body>nope</body></html>").unwrap_err();
-        assert_eq!(private, PRIVATE_PLAYLIST_MSG);
+        assert_eq!(private, UNAVAILABLE_SPOTIFY_MSG);
 
         let empty = parse_spotify_embed_html(&embed_html("Empty", "", 0)).unwrap_err();
-        assert_eq!(empty, PRIVATE_PLAYLIST_MSG);
+        assert_eq!(empty, UNAVAILABLE_SPOTIFY_MSG);
 
         let many = (0..100)
             .map(|i| track_json(&format!("Song {i}"), "Artist", 200000))
@@ -874,8 +1117,9 @@ mod tests {
         let capped = parse_spotify_embed_html(&embed_html("Long", &many, 100)).unwrap();
         assert!(capped.truncated_at_100);
 
-        let partial = parse_spotify_embed_html(&embed_html("Partial", &track_json("A", "B", 1), 150))
-            .unwrap();
+        let partial =
+            parse_spotify_embed_html(&embed_html("Partial", &track_json("A", "B", 1), 150))
+                .unwrap();
         assert!(partial.truncated_at_100);
     }
 
@@ -957,10 +1201,7 @@ mod tests {
     #[test]
     fn unique_playlist_names_append_numeric_suffixes() {
         assert_eq!(unique_playlist_name("Mix", &[]), "Mix");
-        assert_eq!(
-            unique_playlist_name("Mix", &["Mix".to_string()]),
-            "Mix (2)"
-        );
+        assert_eq!(unique_playlist_name("Mix", &["Mix".to_string()]), "Mix (2)");
         assert_eq!(
             unique_playlist_name("Mix", &["Mix".to_string(), "Mix (2)".to_string()]),
             "Mix (3)"

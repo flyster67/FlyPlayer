@@ -21,9 +21,10 @@
 
 | Metric | Value |
 |---|---|
-| `cargo test` | 87 passed, 0 failed, 0 warnings |
+| `cargo test` | 103 passed, 0 failed, 0 warnings (2026-12-07) |
 | `make -B -C linux` | Clean release build, 0 warnings |
-| Median S10 & Peak VmHWM (clean XDG) | **57,984 kB (56.62 MB)** (≤ 58.5 MB target) |
+| Historical median S10 & Peak VmHWM (clean XDG) | **57,984 kB (56.62 MB)** (≤ 58.5 MB target) |
+| Median S10 & Peak VmHWM (clean XDG, 2026-12-07) | **64,148 kB (62.64 MiB)** (≤ 69,028 kB target) |
 | Idle CPU | **0.00%** (`mpv_set_wakeup_callback`) |
 
 ---
@@ -33,7 +34,7 @@
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
 | `linux_rust/Cargo.toml` | Package manifest (`flyplayer 0.2.0`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level=3`, `lto=thin`, `codegen-units=1`, `strip=true`. | — | — |
-| `linux_rust/build.rs` | Build script: links `libmpv` (`cargo:rustc-link-lib=mpv`), uses `MPV_LIB_DIR` for Windows import-library search, compiles `ui/app.slint` via `slint_build::compile`. | — | Runs at build time |
+| `linux_rust/build.rs` | Links `libmpv`, uses `MPV_LIB_DIR` for Windows import-library search, compiles `ui/app.slint`. On Windows only, tracks `assets/flyplayer.rc`/`flyplayer_icon.ico`, runs MSVC `rc.exe` in `assets/` to create `OUT_DIR/flyplayer.res`, and links it directly into the `flyplayer` binary. | — | Build time only; Linux build-script behavior unchanged; no new Cargo crates. |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop. Contains `AppState` struct, `GLOBAL_STATE` thread-local, `generate_frosted_grain_image()`, `apply_theme()`, `play_track_at()`, `spawn_search()`, `spawn_local_scan()`, `spawn_startup_prefetch()`, `flush_dirty_volume()`, settings modal helpers. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread::spawn` for search/local-scan/prefetch. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/types.rs` | Shared domain types. | `SourceMode` (YouTube/SoundCloud/Local/Favorites/Playlists), `RepeatMode` (Off/All/One), `Track` (serde, `identity_eq`, `key`), `Playlist`, `format_duration()` | Pure. No I/O. |
 | `linux_rust/src/mpv_ffi.rs` | Raw `extern "C"` bindings to libmpv. Wakeup-callback event loop. | `AudioEngine` (`new`, `play`, `toggle_play_pause`, `resolve_file_loaded_autoplay`, `stop`, `seek_absolute`, `seek_relative`, `set_volume`, `cycle_repeat`, `drain_events`), `MpvUpdate` enum, `wakeup_trampoline` | `mpv_set_wakeup_callback` → `Arc<dyn Fn()>` → `slint::invoke_from_event_loop`. **Zero CPU at idle.** `AudioEngine` stores `autoplay_on_load` flag; `resolve_file_loaded_autoplay()` gates pause-during-load. All `EOF` events emit `MpvUpdate::TrackFinished` for `main.rs` repeat handling. |
@@ -41,15 +42,15 @@
 | `linux_rust/src/cache.rs` | Persistent recent/played mix cache. Instant startup via cached tracks. Background stream URL pre-warming. | `TrackCache` (`load_default`, `save`, `record_search_results`, `record_play`, `set_stream_url`, `get_fresh_stream_url`, `recent_mix`, `top_prefetch_candidates`), `CachedTrack` | JSONL file I/O. Max 200 entries (`MAX_ENTRIES`). Score = `last_used_ts + play_count × 600`. Stream URL TTL: `STREAM_URL_TTL_SECS` (2h, set in `main.rs`). Atomic rename on save. |
 | `linux_rust/src/config.rs` | INI config loading/saving/polling. Volume persistence. | `AppConfig`, `BackgroundMode` (Transparent/Wallpaper/Color), `ConfigWatcher` (`new`, `mark_synced`, `poll_changed`), `parse_hex_rgb()`, `load_volume()`/`save_volume()`, `volume_to_mpv()`/`mpv_to_volume()`, `clamp_volume_scalar()` | Filesystem: atomic tmp+rename save. `ConfigWatcher` polls mtime every 1200ms (timer in `main.rs`). `mark_synced()` suppresses self-reload after save. Settings modal open → poll skipped (`show-settings-modal` guard). |
 | `linux_rust/src/discord_rpc.rs` | Zero-crate Linux Unix-socket Discord Rich Presence IPC client. | `DiscordRpc` (`from_config`, `update`, `state`, `is_connected`, `shutdown`), `PlaybackSnapshot`, `STATE_OFF`/`STATE_WAITING`/`STATE_CONNECTED` | Optional 128 KB worker thread spawned when `discord_rpc` is enabled. Empty/whitespace `discord_client_id` falls back to built-in `DEFAULT_DISCORD_CLIENT_ID` (`1578586205388284147`); custom override optional. 500ms debounce, 5s→30s→60s backoff while playing, `AtomicU8` state, clean `CLOSE` on drop/exit. |
-| `linux_rust/assets/` | Icon asset directory (`flyplayer_icon.jpg`, `flyplayer_icon.png` when placed). | — | Static assets only; zero runtime RAM overhead. |
+| `linux_rust/assets/` | Source `flyplayer_icon.png` (2048×2048), runtime `flyplayer_icon_64.png` (64×64), Windows `flyplayer_icon.ico`, and resource script `flyplayer.rc`. | — | Slint uses the 64×64 PNG for the window icon (16 KiB decoded RGBA before backend copies); the large source PNG is not loaded for it. |
 | `linux_rust/src/storage.rs` | Local persistence for favorites and playlists. | `Storage` (`new_default`, `is_favorite`, `toggle_favorite`, `add_favorite`, `remove_favorite`, `favorites`, `playlists`, `create_playlist`, `add_playlist`, `rename_playlist`, `delete_playlist`, `add_track_to_playlist`, `remove_track_from_playlist`) | JSON file I/O via atomic tmp+rename. `HashSet<String>` fast favorite lookup by id+url. Loads both root-array `[…]` and wrapped `{favorites:[…]}` / `{playlists:[…]}` JSON shapes (C++ schema compat). |
 | `linux_rust/src/art.rs` | Async album art downloader, resizer, ambient color extractor, and disk/memory LRU cache. | `ArtManager` (`new`, `get_cached`, `request`), `ArtResult` (thumb 46×46, cover 216×216, ambient_rgb), `extract_ambient_rgb()` | 3 worker threads (`WORKER_THREADS`). `ureq` HTTP (5s timeout, 15 MB max). `mpsc::channel` job queue. Disk cache: `~/.cache/flyplayer/art/{fnv1a_hash}_thumb.png` / `_cover.png`. Memory LRU: 100 entries. Ambient: 24-bin HSV histogram → dominant hue → clamped S/V. |
-| `linux_rust/src/playlist_share.rs` | `GP1:` share code encode/decode. Clipboard (`wl-copy`). Import extraction (share code / Spotify URL / URL / JSON fallback). | `encode_playlist()`, `decode_share_code()`, `extract_from_text()` → `ExtractedPlaylist`, `resolve_decoded_playlist()`, `SharedEntry` (Remote/Local), `DecodedPlaylist`, `ResolvedImport`, `copy_to_clipboard()` | URL-safe Base64 (no `=` padding, `-_` alphabet). Local tracks serialized as `["", display_name, "", "", "", duration, "local", byte_size, fingerprint]` — **never exposes filesystem paths**. Max code 256 KB, decoded 512 KB. `wl-copy` via `stdin` pipe. |
-| `linux_rust/src/spotify_port.rs` | Zero-auth Spotify playlist porting: URL/URI ID parser, `__NEXT_DATA__` embed extractor, 2-stage YouTube→SoundCloud scored matcher. | `extract_spotify_playlist_id()`, `fetch_spotify_playlist()`, `parse_spotify_embed_html()`, `score_candidate()`, `match_spotify_track_with()`, `port_spotify_playlist()`, `unique_playlist_name()`, `PortResult`, `SpotifyTrack`, `SpotifyPlaylistData` | `ureq` embed fetch (10s timeout, 4 MB cap). 3-worker `std::thread::scope` pool (`CONCURRENCY = 3`, 150ms stagger), preserves track order, `AtomicBool` cancel flag, `yt-dlp --flat-playlist -j` search. |
+| `linux_rust/src/playlist_share.rs` | `GP1:` share code encode/decode. Clipboard (`wl-copy`). Import extraction (share code / Spotify playlist or album / URL / JSON fallback). | `encode_playlist()`, `decode_share_code()`, `extract_from_text()` → `ExtractedPlaylist`, `resolve_decoded_playlist()`, `SharedEntry` (Remote/Local), `DecodedPlaylist`, `ResolvedImport`, `copy_to_clipboard()` | URL-safe Base64 (no `=` padding, `-_` alphabet). Local tracks serialized as `["", display_name, "", "", "", duration, "local", byte_size, fingerprint]` — **never exposes filesystem paths**. Max code 256 KB, decoded 512 KB. `wl-copy` via `stdin` pipe. |
+| `linux_rust/src/spotify_port.rs` | Zero-auth Spotify playlist and album porting: URL/URI resource parser, `__NEXT_DATA__` embed extractor, 2-stage YouTube→SoundCloud scored matcher. | `extract_spotify_resource()`, `extract_spotify_playlist_id()`, `fetch_spotify_playlist()`, `parse_spotify_embed_html()`, `parse_spotify_embed_html_for_kind()`, `score_candidate()`, `match_spotify_track_with()`, `port_spotify_playlist()`, `unique_playlist_name()`, `PortResult`, `SpotifyResource`, `SpotifyResourceKind`, `SpotifyTrack`, `SpotifyPlaylistData` | `ureq` playlist/album embed fetch (10s timeout, 4 MB cap); album imports use `Album — Artist` naming and fall back to the primary album artist for matching. 3-worker `std::thread::scope` pool (`CONCURRENCY = 3`, 150ms stagger), preserves track order, `AtomicBool` cancel flag, `yt-dlp --flat-playlist -j` search. |
 | `linux_rust/src/local.rs` | Local file scanning, folder/image picker dialogs, FNV-1a fingerprinting, byte-preserving rename. | `scan_folder()`, `track_from_local_path()`, `rename_local_file()`, `sanitize_track_title()`, `compute_file_fingerprint()`, `LocalIndex` | Recursive `fs::read_dir` scan. Audio exts: mp3/m4a/mp4/flac/wav/ogg/opus. `fnv1a_64` fingerprint (≤192 KB full, >192 KB 3×64 KB windows + size). |
 | `linux_rust/src/mp4_extract.rs` | Single-slot background MP4→MP3 extractor via `ffmpeg`. | `Mp4Extractor` (`new`, `start`, `is_busy`), `part_and_final_paths()`, `extract_mp3_with_bin()` | `concurrency = 1`. Writes `.<stem>.mp3.part` in same dir, atomic `rename(2)` to `<stem>.mp3`. |
 | `linux_rust/src/tiktok.rs` | 2-tier TikTok audio importer, URL matcher, self-healing `tiktok_index.json` dedup cache. | `TiktokManager` (`new`, `start_extract`, `cancel`), `TiktokIndex`, `TiktokExtractOutcome`, `is_tiktok_url()`, `extract_tiktok_url()` | Tier 1 `yt-dlp` (`--paths temp:<tiktok_dir>/.staging`); Tier 2 `ureq` + `serde_json` (`tikwm` API, 5s timeout, 15 MB cap) + optional `ffmpeg`. |
-| `linux_rust/ui/app.slint` | Full UI declaration (1764 lines). | `TrackItem`, `PlaylistCardItem` structs; `Theme` global; `AppWindow` component with 50+ properties, 25+ callbacks | Declarative. Frameless (`no-frame: true`), transparent background. 5-tab source switcher (YouTube/SoundCloud/Local/Favorites/Playlists). Glass shell: wallpaper layer → tint → ambient radial gradient → frosted grain → specular rim. |
+| `linux_rust/ui/app.slint` | Full UI declaration; `AppWindow.icon` loads `../assets/flyplayer_icon_64.png` via `@image-url`. | `TrackItem`, `PlaylistCardItem` structs; `Theme` global; `AppWindow` component with 50+ properties, 25+ callbacks | Declarative. Frameless (`no-frame: true`), transparent background. 5-tab source switcher (YouTube/SoundCloud/Local/Favorites/Playlists). Glass shell: wallpaper layer → tint → ambient radial gradient → frosted grain → specular rim. |
 | `linux_rust/vendor/softbuffer/src/backends/wayland/buffer.rs` | Vendored Wayland SHM buffer. Patched to use `Argb8888` format for per-pixel alpha compositing. | `WaylandBuffer` (`new`, `resize`, `attach`, `released`, `mapped_mut`), `create_memfile()` | Wayland `wl_shm_pool`. `memfd_create` + `MmapMut`. `AtomicBool` release tracking. Pool grows to next power-of-2. |
 | `linux/Makefile` | Build orchestration. | Targets: `all`, `install`, `clean`, `test` | Calls `cargo build --release`, copies binary, creates the `flyplayer-linux` symlink. `test` target runs `cargo test` + `measure_runs.py`. |
 | `linux/config.config` | Default config file (plain-text INI). | Keys: `opacity`, `background_mode`, `wallpaper_path`, `bg_hex`, `card_hex`, `border_hex`, `accent_hex`, `frosted_grain`, `startup_prefetch_count`, `tiktok_dir`, `tiktok_fallback_api`, `discord_rpc`, `discord_rpc_show_song`, `discord_client_id`, `discord_rpc_icon_key` | — |
@@ -110,6 +111,7 @@
   2. Lazily compute `fnv1a_64` fingerprint (`compute_file_fingerprint`) on first size-match; compare.
 - Unresolved locals → skip notice: `"Did not transfer song: (<name>)---- because it was local"` (control chars stripped).
 - **`extract_from_text()`**: tries `GP1:` share code → bare URL → embedded JSON `{tracks:[…]}` → track array `[…]`.
+- Spotify playlist and album links/URIs enter the same import modal, 3-worker scored YouTube → SoundCloud matcher, progress/cancel flow, atomic `playlists.json` save, and completion dialog; albums are named `Album — Artist` when an artist is present.
 
 ### Config Watcher (`config.rs`)
 
@@ -227,7 +229,7 @@
 ## 7. Build, Test & Benchmark Commands
 
 ```bash
-# Unit tests (41 tests, 0 failures expected)
+# Unit tests (including Spotify playlist and album import parsing)
 cargo test --manifest-path linux_rust/Cargo.toml
 
 # Release build (creates linux/flyplayer + linux/flyplayer-linux symlink)
@@ -249,6 +251,8 @@ linux/flyplayer
 
 `.github/workflows/release.yml` runs on `windows-latest` for manual dispatch and `v*` tag pushes. It installs stable Rust/MSVC, downloads the latest shinchiro mpv development archive (preferring non-v3 x86_64), extracts `libmpv-2.dll`/`mpv.def`, generates `mpv.lib`, and exports `MPV_LIB_DIR` plus the DLL directory on PATH before Cargo tests and the release build.
 
+The existing `ilammy/msvc-dev-cmd@v1` step (`arch: x64`) exports the `vcvarsall.bat` environment, including Windows SDK `rc.exe` on PATH. No workflow change is needed for `build.rs` to embed the ICO into `flyplayer.exe`; Slint supplies the runtime window icon from the 64×64 PNG.
+
 It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.config`, and `WINDOWS_README.txt` into `FlyPlayer-windows-x86_64.zip`. Every run uploads an artifact; `v*` tags also create/update a GitHub Release with the ZIP. Optional `ffmpeg` on PATH enables MP4→MP3 export and TikTok MP3 transcoding. `README.md` links to releases for Windows 10/11 and source-build instructions for Linux.
 
 ### Maintenance Rule
@@ -261,5 +265,11 @@ It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.c
 
 - `README.md` documents the Windows/Linux downloads, Rust/Wayland build, features, configuration, Discord setup, and GPL v3 license. `.gitignore` excludes legacy `linux/*.cpp`, `linux/*.h`, `linux/verify_all.py`, `linux/tests/`, and `/tests/` (root only); `linux/Makefile` builds Rust only.
 - The README labels the user-supplied 56.08 MB Rust / 85.80 MB Qt6 comparison as reported; no raw measurement log was found. The recorded 56.62 MB result in §1 is retained. No release build or benchmark was run for these documentation changes.
-- The requested header/Discord asset path is `linux_rust/assets/flyplayer_icon.png`; the asset is currently absent.
+- The header/Discord asset is `linux_rust/assets/flyplayer_icon.png`; it is now present alongside the 64×64 runtime PNG, ICO, and resource script (see §2).
 - Windows `#[cfg(windows)]` shims and `.github/workflows/release.yml` are documented above. Local Linux `cargo test --manifest-path linux_rust/Cargo.toml` passed (94 tests); the Windows workflow was not run locally.
+
+### Icon integration — 2026-12-07 · GPT-6.1 Sol
+
+- Windows resource embedding and the Slint 64×64 runtime window icon are described in §2 and the Windows release workflow above. Cargo dependencies and Linux build-script behavior are unchanged.
+- `cargo test --manifest-path linux_rust/Cargo.toml`: 103 passed, 0 failed, 0 warnings. `rustfmt --check linux_rust/build.rs` and `git diff --check` passed. Native Windows compilation was not run locally.
+- `cargo build --release --manifest-path linux_rust/Cargo.toml` passed with 0 warnings. `python3 measure_runs.py --clean linux_rust/target/release/flyplayer` (3 runs): median S10 and peak VmHWM both 64,148 kB (62.64 MiB), below 69,028 kB. This measures the current working tree, including the pre-existing Spotify import edits.

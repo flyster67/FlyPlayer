@@ -398,6 +398,7 @@ component ColorHexRow inherits HorizontalLayout {
 
 export component AppWindow inherits Window {
     title: "FlyPlayer";
+    icon: @image-url("../assets/flyplayer_icon_64.png");
     no-frame: true;
     background: transparent;
     preferred-width: 1020px;
@@ -973,7 +974,7 @@ export component AppWindow inherits Window {
                                     clicked => {
                                         root.share-is-import = true;
                                         root.share-text = "";
-                                        root.share-status = "Paste a GP1: share code, playlist URL, or JSON";
+                                        root.share-status = "Paste a GP1: share code, Spotify playlist/album, URL, or JSON";
                                         root.show-share-modal = true;
                                     }
                                     Text { text: "Import"; color: #FFFFFF; font-size: 11.5px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; }

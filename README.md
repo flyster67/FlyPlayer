@@ -12,7 +12,7 @@
 - YouTube Music & SoundCloud progressive streaming via `yt-dlp --lazy-playlist`, an instant startup track cache, and background stream pre-warming.
 - Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, and file deletion.
 - Automatic TikTok sound import to persistent MP3 storage, inline rename, and a fallback resolver for download-disabled links.
-- Stackable, collapsible playlists; `GP1:` sharing that matches local files by size and fingerprint without exposing paths; zero-auth Spotify playlist porting with scored YouTube → SoundCloud matching.
+- Stackable, collapsible playlists; `GP1:` sharing that matches local files by size and fingerprint without exposing paths; zero-auth Spotify playlist and album porting with scored YouTube → SoundCloud matching.
 - Linux Discord Rich Presence without an additional RPC crate, with live progress timestamps, privacy toggles, and clickable YouTube/SoundCloud links.
 
 ## Downloads (Windows & Linux)

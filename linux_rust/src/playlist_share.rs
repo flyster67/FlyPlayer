@@ -52,7 +52,7 @@ pub struct ResolvedImport {
 pub enum ExtractedPlaylist {
     ShareCode(DecodedPlaylist),
     Url(String),
-    /// A playlist ID or a short URL to resolve on the Spotify worker thread.
+    /// A playlist/album URI or short URL to resolve on the Spotify worker thread.
     SpotifyUrl(String),
     Tracks(Vec<Track>),
 }
@@ -141,8 +141,15 @@ pub fn extract_from_text(raw: &str) -> Result<ExtractedPlaylist, String> {
     if let Some(playlist) = find_share_code(raw) {
         return Ok(ExtractedPlaylist::ShareCode(playlist));
     }
-    if let Some(id) = crate::spotify_port::extract_spotify_playlist_id(raw) {
-        return Ok(ExtractedPlaylist::SpotifyUrl(id));
+    if let Some(resource) = crate::spotify_port::extract_spotify_resource(raw) {
+        return Ok(ExtractedPlaylist::SpotifyUrl(match resource.kind {
+            crate::spotify_port::SpotifyResourceKind::Playlist => {
+                format!("spotify:playlist:{}", resource.id)
+            }
+            crate::spotify_port::SpotifyResourceKind::Album => {
+                format!("spotify:album:{}", resource.id)
+            }
+        }));
     }
     if let Some(url) = crate::spotify_port::extract_spotify_short_url(raw) {
         return Ok(ExtractedPlaylist::SpotifyUrl(url));
@@ -665,8 +672,39 @@ mod tests {
 
         for text in cases {
             match extract_from_text(&text).unwrap() {
-                ExtractedPlaylist::SpotifyUrl(found) => assert_eq!(found, id),
+                ExtractedPlaylist::SpotifyUrl(found) => {
+                    assert_eq!(found, format!("spotify:playlist:{id}"))
+                }
                 other => panic!("expected Spotify playlist, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn extracts_spotify_albums_before_generic_urls() {
+        let id = "6s84u2TUpR3wdUv4NgKA2j";
+        for text in [
+            format!("https://open.spotify.com/album/{id}"),
+            format!("https://open.spotify.com/album/{id}?si=abc123"),
+            format!("https://open.spotify.com/album/{id}/"),
+            format!("https://open.spotify.com/intl-en/album/{id}/?si=abc#frag"),
+            format!("https://open.spotify.com/embed/album/{id}"),
+            format!("https://open.spotify.com/intl-en/embed/album/{id}/?si=abc"),
+            format!("open.spotify.com/album/{id}"),
+            format!("HTTPS://OPEN.SPOTIFY.COM/album/{id}"),
+            format!("spotify:album:{id}"),
+            format!("spotify%3Aalbum%3A{id}"),
+            format!("spotify%3aalbum%3a{id}"),
+            format!("listen to https://open.spotify.com/album/{id}/ thanks"),
+            format!("https://example.com/first then [album](https://open.spotify.com/album/{id})."),
+        ] {
+            let extracted = extract_from_text(&text).unwrap();
+            assert!(!matches!(extracted, ExtractedPlaylist::Url(_)), "{text}");
+            match extracted {
+                ExtractedPlaylist::SpotifyUrl(found) => {
+                    assert_eq!(found, format!("spotify:album:{id}"));
+                }
+                other => panic!("expected Spotify album for {text:?}, got {other:?}"),
             }
         }
     }
@@ -853,8 +891,7 @@ mod tests {
             source: "Local".into(),
         };
         let (byte_size, fingerprint) = compute_file_fingerprint(&matched_path).unwrap();
-        let (_missing_size, missing_fingerprint) =
-            compute_file_fingerprint(&missing_path).unwrap();
+        let (_missing_size, missing_fingerprint) = compute_file_fingerprint(&missing_path).unwrap();
 
         let mut index = LocalIndex::from_tracks(&[matched_track.clone()]);
         let decoded = DecodedPlaylist {
@@ -956,8 +993,7 @@ mod tests {
             duration: 3,
             source: "Local".into(),
         };
-        let (_missing_size, missing_fingerprint) =
-            compute_file_fingerprint(&missing_path).unwrap();
+        let (_missing_size, missing_fingerprint) = compute_file_fingerprint(&missing_path).unwrap();
 
         let playlist = Playlist {
             id: "partial".into(),
@@ -1019,9 +1055,33 @@ mod tests {
             "Allowed",
             [
                 ["", "Local Song", "", "", "", 12, "local", 0, ""],
-                ["id", "YT Song", "Artist", "https://youtube.com/watch?v=1", "", 30, "ytmusic"],
-                ["id2", "SC Song", "Artist", "https://soundcloud.com/a/b", "", 31, "soundcloud"],
-                ["id3", "YT Alias", "Artist", "http://example.com/song", "", 32, "youtube"],
+                [
+                    "id",
+                    "YT Song",
+                    "Artist",
+                    "https://youtube.com/watch?v=1",
+                    "",
+                    30,
+                    "ytmusic"
+                ],
+                [
+                    "id2",
+                    "SC Song",
+                    "Artist",
+                    "https://soundcloud.com/a/b",
+                    "",
+                    31,
+                    "soundcloud"
+                ],
+                [
+                    "id3",
+                    "YT Alias",
+                    "Artist",
+                    "http://example.com/song",
+                    "",
+                    32,
+                    "youtube"
+                ],
             ]
         ]));
         let decoded = decode_share_code(&allowed).unwrap();
@@ -1045,13 +1105,29 @@ mod tests {
 
         let unknown = compact_code(json!([
             "Bad",
-            [["id", "Song", "Artist", "https://example.com", "", 0, "spotify"]]
+            [[
+                "id",
+                "Song",
+                "Artist",
+                "https://example.com",
+                "",
+                0,
+                "spotify"
+            ]]
         ]));
         assert!(decode_share_code(&unknown).is_err());
 
         let non_http = compact_code(json!([
             "Bad URL",
-            [["id", "Song", "Artist", "file:///etc/passwd", "", 0, "youtube"]]
+            [[
+                "id",
+                "Song",
+                "Artist",
+                "file:///etc/passwd",
+                "",
+                0,
+                "youtube"
+            ]]
         ]));
         assert!(decode_share_code(&non_http).is_err());
     }
