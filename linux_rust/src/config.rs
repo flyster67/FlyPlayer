@@ -772,4 +772,28 @@ mod tests {
 
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn glass_scalar_clamping_preserves_limits_and_finite_values() {
+        for (value, opacity, grain) in [
+            (-1.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.17, 0.17, 0.17),
+            (0.25, 0.25, 0.25),
+            (1.0, 1.0, 0.25),
+            (2.0, 1.0, 0.25),
+            (f32::NAN, 0.72, 0.04),
+            (f32::INFINITY, 0.72, 0.04),
+            (f32::NEG_INFINITY, 0.72, 0.04),
+        ] {
+            let mut config = AppConfig {
+                opacity: value,
+                frosted_grain: value,
+                ..AppConfig::default()
+            };
+            config.clamp();
+            assert_eq!(config.opacity, opacity);
+            assert_eq!(config.frosted_grain, grain);
+        }
+    }
 }

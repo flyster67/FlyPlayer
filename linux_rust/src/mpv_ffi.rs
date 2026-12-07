@@ -278,9 +278,8 @@ impl AudioEngine {
             return;
         }
         let mut v = self.volume as f64;
-        let name = CString::new("volume").unwrap();
         unsafe {
-            mpv_set_property(self.ctx, name.as_ptr(), MPV_FORMAT_DOUBLE, &mut v as *mut f64 as *mut c_void);
+            mpv_set_property(self.ctx, c"volume".as_ptr(), MPV_FORMAT_DOUBLE, &mut v as *mut f64 as *mut c_void);
         }
     }
 

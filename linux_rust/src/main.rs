@@ -85,20 +85,46 @@ fn rgba_to_slint_image(rgba: &[u8], w: u32, h: u32) -> Image {
 
 fn generate_frosted_grain_image() -> Image {
     const SIZE: u32 = 128;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    // One shared base texture, at full alpha range. Intensity is an Image opacity.
+    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
     let mut seed: u32 = 0x9E37_79B9;
-    for chunk in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.make_mut_slice() {
         seed ^= seed << 13;
         seed ^= seed >> 17;
         seed ^= seed << 5;
         let lum = if (seed & 1) == 0 { 255 } else { 180 };
         let alpha = ((seed >> 8) & 0xFF) as u8;
-        chunk[0] = lum;
-        chunk[1] = lum;
-        chunk[2] = lum;
-        chunk[3] = alpha;
+        *pixel = Rgba8Pixel {
+            r: lum,
+            g: lum,
+            b: lum,
+            a: alpha,
+        };
     }
-    rgba_to_slint_image(&pixels, SIZE, SIZE)
+    Image::from_rgba8(pixels)
+}
+
+fn preview_seek(ui: &AppWindow, seconds: f32) {
+    let seconds = seconds.clamp(0.0, ui.get_duration_sec().max(0.0));
+    // Format only when the displayed second changes, not on every pointer move.
+    let text = ui.get_position_str();
+    let displayed_second = text.split_once(':').and_then(|(minutes, seconds)| {
+        Some(minutes.parse::<i32>().ok()? * 60 + seconds.parse::<i32>().ok()?)
+    });
+    if displayed_second != Some(seconds as i32) {
+        ui.set_position_str(slint::format!(
+            "{}:{:02}",
+            seconds as i32 / 60,
+            seconds as i32 % 60
+        ));
+    }
+    ui.set_position_sec(seconds);
+}
+
+fn update_playback_position(ui: &AppWindow, seconds: f64) {
+    if !ui.get_seek_dragging() {
+        preview_seek(ui, seconds as f32);
+    }
 }
 
 fn color_from_rgb((r, g, b): (u8, u8, u8)) -> Color {
@@ -255,6 +281,17 @@ fn sync_settings_to_ui(ui: &AppWindow, cfg: &AppConfig) {
     ui.set_cfg_discord_rpc(cfg.discord_rpc);
     ui.set_cfg_discord_rpc_show_song(cfg.discord_rpc_show_song);
     ui.set_cfg_discord_client_id(cfg.discord_client_id.as_str().into());
+}
+
+fn cancel_settings(
+    ui: &AppWindow,
+    cfg: &AppConfig,
+    ambient: Option<(u8, u8, u8)>,
+    loaded_wallpaper_path: &mut String,
+) {
+    apply_theme(ui, cfg, ambient, loaded_wallpaper_path);
+    sync_settings_to_ui(ui, cfg);
+    ui.set_show_settings_modal(false);
 }
 
 fn read_settings_from_ui(ui: &AppWindow, config: &AppConfig) -> AppConfig {
@@ -516,8 +553,12 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
 
     ui.set_current_art(Image::default());
     ui.set_current_has_art(false);
-    let ambient = current_ambient_rgb(state);
-    apply_theme(ui, &state.config, ambient, &mut state.loaded_wallpaper_path);
+    let theme = ui.global::<Theme>();
+    theme.set_ambient_color(
+        current_ambient_rgb(state)
+            .map(color_from_rgb)
+            .unwrap_or_else(|| theme.get_accent_color()),
+    );
     if !track.art_url.is_empty() {
         state.art.request_cover(&track.art_url);
     }
@@ -868,10 +909,7 @@ fn main() {
                 let updates = state.audio.drain_events();
                 for upd in updates {
                     match upd {
-                        MpvUpdate::Position(pos) => {
-                            ui.set_position_sec(pos as f32);
-                            ui.set_position_str(format_duration(pos as i32).into());
-                        }
+                        MpvUpdate::Position(pos) => update_playback_position(&ui, pos),
                         MpvUpdate::Duration(dur) => {
                             ui.set_duration_sec(dur.max(1.0) as f32);
                             ui.set_duration_str(format_duration(dur as i32).into());
@@ -980,13 +1018,7 @@ fn main() {
                         let cover = rgba_to_slint_image(&res.cover_rgba, res.cover_w, res.cover_h);
                         ui.set_current_art(cover);
                         ui.set_current_has_art(true);
-                        let s = &mut *state;
-                        apply_theme(
-                            &ui,
-                            &s.config,
-                            Some(res.ambient_rgb),
-                            &mut s.loaded_wallpaper_path,
-                        );
+                        ui.global::<Theme>().set_ambient_color(color_from_rgb(res.ambient_rgb));
                     }
                 }
             });
@@ -1056,7 +1088,11 @@ fn main() {
     // Debounce timers for live search typing & volume persistence
     let debounce_timer = Rc::new(Timer::default());
     let volume_timer = Rc::new(Timer::default());
-    let weak_ui = ui.as_weak();
+    // Install the callback once; drags only restart this existing single-shot timer.
+    volume_timer.start(TimerMode::SingleShot, Duration::from_millis(350), || {
+        with_global_state(|rc| flush_dirty_volume(&mut rc.borrow_mut()));
+    });
+    volume_timer.stop();
 
     // Window controls
     {
@@ -1620,17 +1656,41 @@ fn main() {
         });
     }
 
-    ui.on_seek_to(move |sec| {
-        with_global_state(|rc| {
-            let mut s = rc.borrow_mut();
-            let previous = s.audio.position;
-            s.audio.seek_absolute(sec as f64);
-            s.audio.position = (sec as f64).max(0.0);
-            if (s.audio.position - previous).abs() > 2.0 {
-                push_discord_rpc(&s);
+    {
+        let weak = ui.as_weak();
+        ui.on_seek_preview(move |sec| {
+            if let Some(ui) = weak.upgrade() {
+                preview_seek(&ui, sec);
             }
         });
-    });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_seek_to(move |sec| {
+            let Some(ui) = weak.upgrade() else { return };
+            preview_seek(&ui, sec);
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let previous = s.audio.position;
+                s.audio.seek_absolute(ui.get_position_sec() as f64);
+                s.audio.position = ui.get_position_sec() as f64;
+                if (s.audio.position - previous).abs() > 2.0 {
+                    push_discord_rpc(&s);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_cancel_seek(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                update_playback_position(&ui, rc.borrow().audio.position);
+            });
+        });
+    }
 
     {
         let vtimer = volume_timer.clone();
@@ -1641,12 +1701,7 @@ fn main() {
                 s.audio.set_volume(vol_i);
                 s.volume_dirty = true;
             });
-            vtimer.start(TimerMode::SingleShot, Duration::from_millis(350), move || {
-                with_global_state(|rc| {
-                    let mut s = rc.borrow_mut();
-                    flush_dirty_volume(&mut s);
-                });
-            });
+            vtimer.restart();
         });
     }
 
@@ -1819,15 +1874,8 @@ fn main() {
                     ui.set_duration_sec(0.0);
                     ui.set_position_str("0:00".into());
                     ui.set_duration_str("0:00".into());
-                    {
-                        let state = &mut *state;
-                        apply_theme(
-                            &ui,
-                            &state.config,
-                            None,
-                            &mut state.loaded_wallpaper_path,
-                        );
-                    }
+                    let theme = ui.global::<Theme>();
+                    theme.set_ambient_color(theme.get_accent_color());
                 }
                 if let Err(err) = std::fs::remove_file(&track.url) {
                     if err.kind() != std::io::ErrorKind::NotFound {
@@ -2492,20 +2540,24 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let ambient = current_ambient_rgb(&s);
-                let cfg = s.config.clone();
-                apply_theme(&ui, &cfg, ambient, &mut s.loaded_wallpaper_path);
-                sync_settings_to_ui(&ui, &cfg);
-                ui.set_show_settings_modal(false);
+                let s = &mut *s;
+                cancel_settings(&ui, &s.config, ambient, &mut s.loaded_wallpaper_path);
             });
         });
     }
 
-    // Live config.config watcher (updates opacity & theme colors on disk edit)
-    let config_timer = Timer::default();
-    config_timer.start(TimerMode::Repeated, Duration::from_millis(1200), move || {
-        let Some(ui) = weak_ui.upgrade() else { return };
+    // Reload external edits on focus, with no background polling or idle wakeups.
+    let weak_ui = ui.as_weak();
+    ui.window().on_winit_window_event(move |_, event| {
+        use slint::winit_030::{winit::event::WindowEvent, EventResult};
+        if !matches!(event, WindowEvent::Focused(true)) {
+            return EventResult::Propagate;
+        }
+        let Some(ui) = weak_ui.upgrade() else {
+            return EventResult::Propagate;
+        };
         if ui.get_show_settings_modal() {
-            return;
+            return EventResult::Propagate;
         }
         with_global_state(|rc| {
             let mut s = rc.borrow_mut();
@@ -2522,6 +2574,7 @@ fn main() {
                 sync_settings_to_ui(&ui, &new_cfg);
             }
         });
+        EventResult::Propagate
     });
 
     let run_result = ui.run();
@@ -2537,20 +2590,240 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
-    #[test]
-    fn playlist_import_reset_clears_worker_and_modal_state() {
+    fn init_test_platform() -> Rc<Cell<Duration>> {
         use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 
-        struct TestPlatform;
+        struct TestPlatform(Rc<Cell<Duration>>);
         impl slint::platform::Platform for TestPlatform {
             fn create_window_adapter(
                 &self,
             ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
                 Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
             }
+
+            fn duration_since_start(&self) -> Duration {
+                self.0.get()
+            }
         }
-        slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(TestPlatform(clock.clone()))).unwrap();
+        clock
+    }
+
+    #[test]
+    fn frosted_grain_is_a_nonempty_normalized_base_texture() {
+        let image = generate_frosted_grain_image();
+        assert_eq!((image.size().width, image.size().height), (128, 128));
+        let pixels = image.to_rgba8().expect("grain must be an RGBA image");
+        assert_eq!((pixels.width(), pixels.height()), (128, 128));
+        assert_eq!(pixels.as_slice().len(), 128 * 128);
+        assert_eq!(pixels.as_slice().iter().map(|p| p.a).min(), Some(0));
+        assert_eq!(pixels.as_slice().iter().map(|p| p.a).max(), Some(255));
+        assert!(pixels
+            .as_slice()
+            .iter()
+            .all(|p| p.r == p.g && p.g == p.b && matches!(p.r, 180 | 255)));
+        assert!(pixels.as_slice().iter().any(|p| p.a > 0));
+    }
+
+    #[test]
+    fn glass_preview_and_cancel_reuse_the_grain_texture() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        let grain = generate_frosted_grain_image();
+        let pixels = grain.to_rgba8().unwrap();
+        ui.global::<Theme>().set_grain_image(grain);
+        let saved = AppConfig::default();
+        let mut wallpaper = String::new();
+        apply_theme(&ui, &saved, None, &mut wallpaper);
+        sync_settings_to_ui(&ui, &saved);
+
+        for (opacity, alpha) in [(0.0, 0.0), (1.0, 0.25), (0.35, 0.001), (0.6, 0.12)] {
+            ui.set_show_settings_modal(true);
+            ui.set_cfg_opacity(opacity);
+            ui.set_cfg_frosted_grain(alpha);
+            let theme = ui.global::<Theme>();
+            theme.set_opacity(opacity);
+            theme.set_grain_alpha(alpha);
+            assert_eq!(
+                theme.get_grain_image().to_rgba8().unwrap().as_slice().as_ptr(),
+                pixels.as_slice().as_ptr()
+            );
+
+            cancel_settings(&ui, &saved, None, &mut wallpaper);
+
+            assert!(!ui.get_show_settings_modal());
+            assert_eq!(theme.get_opacity(), saved.opacity);
+            assert_eq!(theme.get_grain_alpha(), saved.frosted_grain);
+            assert_eq!(ui.get_cfg_opacity(), saved.opacity);
+            assert_eq!(ui.get_cfg_frosted_grain(), saved.frosted_grain);
+            assert_eq!(
+                theme.get_grain_image().to_rgba8().unwrap().as_slice().as_ptr(),
+                pixels.as_slice().as_ptr()
+            );
+        }
+    }
+
+    #[test]
+    fn volume_debounce_restarts_after_firing_and_stays_idle_when_stopped() {
+        let clock = init_test_platform();
+        let timer = Timer::default();
+        let writes = Rc::new(Cell::new(0));
+        let count = writes.clone();
+        timer.start(TimerMode::SingleShot, Duration::from_millis(350), move || {
+            count.set(count.get() + 1);
+        });
+        timer.stop();
+        clock.set(Duration::from_secs(1));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(writes.get(), 0);
+
+        timer.restart();
+        clock.set(Duration::from_millis(1200));
+        slint::platform::update_timers_and_animations();
+        timer.restart();
+        clock.set(Duration::from_millis(1549));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(writes.get(), 0);
+        clock.set(Duration::from_millis(1550));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(writes.get(), 1);
+        assert!(!timer.running());
+
+        timer.restart();
+        clock.set(Duration::from_millis(1900));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(writes.get(), 2);
+        assert!(!timer.running());
+        clock.set(Duration::from_secs(60));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(writes.get(), 2);
+    }
+
+    #[test]
+    fn playback_ticks_cannot_overwrite_a_seek_preview() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        ui.set_duration_sec(240.0);
+        update_playback_position(&ui, 12.5);
+        assert_eq!(ui.get_position_str(), "0:12");
+
+        ui.set_seek_dragging(true);
+        // The slider's two-way value binding is updated before the preview callback.
+        ui.set_position_sec(125.75);
+        preview_seek(&ui, 125.75);
+        assert_eq!(ui.get_position_sec(), 125.75);
+        assert_eq!(ui.get_position_str(), "2:05");
+        update_playback_position(&ui, 13.0);
+        assert_eq!(ui.get_position_sec(), 125.75);
+        assert_eq!(ui.get_position_str(), "2:05");
+
+        preview_seek(&ui, -1.0);
+        assert_eq!(ui.get_position_sec(), 0.0);
+        assert_eq!(ui.get_position_str(), "0:00");
+        preview_seek(&ui, 300.0);
+        assert_eq!(ui.get_position_sec(), 240.0);
+        assert_eq!(ui.get_position_str(), "4:00");
+
+        ui.set_seek_dragging(false);
+        update_playback_position(&ui, 14.0);
+        assert_eq!(ui.get_position_sec(), 14.0);
+        assert_eq!(ui.get_position_str(), "0:14");
+    }
+
+    mod slider_harness {
+        slint::slint! {
+            #[edition = "1.19"]
+            import { FluidSlider } from "ui/fluid-slider.slint";
+            export component SliderHarness inherits Window {
+                width: 200px;
+                height: 40px;
+                in-out property <float> value: 0;
+                in-out property <float> maximum: 100;
+                out property <bool> dragging: slider.dragging;
+                callback moved(float);
+                callback released(float);
+                callback cancelled();
+                slider := FluidSlider {
+                    x: 0px;
+                    y: 9px;
+                    width: 200px;
+                    value <=> root.value;
+                    maximum: root.maximum;
+                    moved(v) => { root.moved(v); }
+                    released(v) => { root.released(v); }
+                    cancelled => { root.cancelled(); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fluid_slider_tracks_moves_clamps_and_releases_once() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+
+        init_test_platform();
+        let ui = slider_harness::SliderHarness::new().unwrap();
+        ui.show().unwrap();
+        let releases = Rc::new(Cell::new(0));
+        let moves = Rc::new(Cell::new(0));
+        let cancellations = Rc::new(Cell::new(0));
+        let count = releases.clone();
+        ui.on_released(move |_| count.set(count.get() + 1));
+        let count = moves.clone();
+        ui.on_moved(move |_| count.set(count.get() + 1));
+        let count = cancellations.clone();
+        ui.on_cancelled(move || count.set(count.get() + 1));
+
+        let press = |x| ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(x, 20.0),
+            button: PointerEventButton::Left,
+        });
+        let move_to = |x| ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, 20.0),
+        });
+        let release = |x| ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(x, 20.0),
+            button: PointerEventButton::Left,
+        });
+
+        press(6.0);
+        assert!(ui.get_dragging());
+        assert_eq!(ui.get_value(), 0.0);
+        move_to(100.0); // A move event has no left-button field.
+        assert_eq!(ui.get_value(), 50.0);
+        move_to(250.0);
+        assert_eq!(ui.get_value(), 100.0);
+        assert_eq!(releases.get(), 0);
+        release(-20.0);
+        assert_eq!(ui.get_value(), 0.0);
+        assert!(!ui.get_dragging());
+        assert_eq!(releases.get(), 1);
+        assert_eq!(moves.get(), 4);
+        move_to(100.0);
+        assert_eq!(moves.get(), 4);
+
+        press(100.0);
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        assert!(!ui.get_dragging());
+        assert_eq!(cancellations.get(), 1);
+        assert_eq!(releases.get(), 1);
+        release(100.0);
+        assert_eq!(releases.get(), 1);
+
+        ui.set_maximum(0.0);
+        press(100.0);
+        release(100.0);
+        assert_eq!(ui.get_value(), 0.0);
+        assert_eq!(releases.get(), 2);
+        assert!(!ui.window().has_active_animations());
+    }
+
+    #[test]
+    fn playlist_import_reset_clears_worker_and_modal_state() {
+        init_test_platform();
         let ui = AppWindow::new().unwrap();
         let worker_cancel = Arc::new(AtomicBool::new(false));
         let mut active_cancel = Some(worker_cancel.clone());

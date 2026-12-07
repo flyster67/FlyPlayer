@@ -1,4 +1,5 @@
 import { CheckBox, ListView, ScrollView } from "std-widgets.slint";
+import { FluidSlider as FluidSliderBase } from "fluid-slider.slint";
 
 export struct TrackItem {
     id: string,
@@ -60,65 +61,9 @@ component GlassButton inherits Rectangle {
     }
 }
 
-component HairlineSlider inherits Rectangle {
-    in-out property <float> value: 0.0;
-    in property <float> maximum: 100.0;
-    in property <color> fill-color: Theme.accent-color;
-    callback moved(float);
-    callback released(float);
-
-    height: 18px;
-    background: transparent;
-
-    // Track groove
-    Rectangle {
-        y: (parent.height - 4px) / 2;
-        height: 4px;
-        width: 100%;
-        border-radius: 2px;
-        background: Theme.border-color.with-alpha(0.14);
-
-        // Filled progress
-        Rectangle {
-            x: 0;
-            y: 0;
-            height: 100%;
-            width: root.maximum > 0 ? parent.width * clamp(root.value / root.maximum, 0.0, 1.0) : 0px;
-            border-radius: 2px;
-            background: root.fill-color;
-        }
-    }
-
-    // Thumb
-    Rectangle {
-        property <float> ratio: root.maximum > 0 ? clamp(root.value / root.maximum, 0.0, 1.0) : 0.0;
-        x: (parent.width - self.width) * ratio;
-        y: (parent.height - self.height) / 2;
-        width: touch.has-hover || touch.pressed ? 13px : 9px;
-        height: self.width;
-        border-radius: self.width / 2;
-        background: #FFFFFF;
-        border-width: 1px;
-        border-color: root.fill-color;
-        animate width { duration: 90ms; }
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        pointer-event(ev) => {
-            if (ev.button == PointerEventButton.left) {
-                if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
-                    let ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
-                    root.value = ratio * root.maximum;
-                    root.moved(root.value);
-                } else if (ev.kind == PointerEventKind.up) {
-                    let ratio = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
-                    root.value = ratio * root.maximum;
-                    root.released(root.value);
-                }
-            }
-        }
-    }
+component FluidSlider inherits FluidSliderBase {
+    fill-color: Theme.accent-color;
+    glass-color: Theme.border-color;
 }
 
 component TrackRow inherits Rectangle {
@@ -433,6 +378,7 @@ export component AppWindow inherits Window {
     in-out property <string> position-str: "0:00";
     in-out property <string> duration-str: "0:00";
     in-out property <float> volume: 100.0;
+    in-out property <bool> seek-dragging: false;
 
     // Playlists state
     in-out property <[string]> playlist-names: [];
@@ -473,7 +419,7 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-discord-rpc-show-song: true;
     in-out property <string> cfg-discord-client-id: "";
     in-out property <int> cfg-discord-rpc-status: 0;
-    in-out property <string> updater-current-version: "v1.0.2";
+    in-out property <string> updater-current-version: "v1.0.3";
     in-out property <string> updater-status-text: "";
     in-out property <bool> updater-checking: false;
     in-out property <bool> updater-has-update: false;
@@ -505,7 +451,9 @@ export component AppWindow inherits Window {
     callback next-track();
     callback cycle-repeat();
     callback toggle-current-fav();
+    callback seek-preview(float);
     callback seek-to(float);
+    callback cancel-seek();
     callback volume-changed(float);
 
     callback new-playlist(string);
@@ -561,6 +509,13 @@ export component AppWindow inherits Window {
     forward-focus: key-handler;
 
     key-handler := FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape && root.show-settings-modal) {
+                root.cancel-settings();
+                return accept;
+            }
+            reject
+        }
         key-pressed(event) => {
             if (event.text == " ") {
                 root.play-pause();
@@ -646,9 +601,10 @@ export component AppWindow inherits Window {
             }
 
             // Frosted micro-grain optical texture
-            if Theme.grain-alpha > 0.001 : Image {
+            Image {
                 width: 100%;
                 height: 100%;
+                visible: Theme.grain-alpha > 0.001;
                 source: Theme.grain-image;
                 horizontal-tiling: repeat;
                 vertical-tiling: repeat;
@@ -1309,10 +1265,21 @@ export component AppWindow inherits Window {
                             // Seek Bar + Timestamps
                             VerticalLayout {
                                 spacing: 2px;
-                                HairlineSlider {
+                                seek-slider := FluidSlider {
                                     value <=> root.position-sec;
-                                    maximum: max(root.duration-sec, 1.0);
-                                    released(v) => { root.seek-to(v); }
+                                    maximum: max(root.duration-sec, 0.0);
+                                    moved(v) => {
+                                        root.seek-dragging = true;
+                                        root.seek-preview(v);
+                                    }
+                                    released(v) => {
+                                        root.seek-to(v);
+                                        root.seek-dragging = false;
+                                    }
+                                    cancelled => {
+                                        root.seek-dragging = false;
+                                        root.cancel-seek();
+                                    }
                                 }
                                 HorizontalLayout {
                                     Text { text: root.position-str; color: Theme.border-color.with-alpha(0.55); font-size: 11px; }
@@ -1441,7 +1408,7 @@ export component AppWindow inherits Window {
                                     commands: "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z";
                                 }
 
-                                HairlineSlider {
+                                FluidSlider {
                                     width: 128px;
                                     y: (parent.height - self.height) / 2;
                                     value <=> root.volume;
@@ -1896,13 +1863,13 @@ export component AppWindow inherits Window {
                                 font-size: 12px;
                                 vertical-alignment: center;
                             }
-                            HairlineSlider {
+                            FluidSlider {
                                 horizontal-stretch: 1;
                                 y: (parent.height - self.height) / 2;
                                 value <=> root.cfg-opacity;
                                 maximum: 1.0;
-                                moved => { root.preview-settings(); }
-                                released => { root.preview-settings(); }
+                                moved(v) => { Theme.opacity = v; }
+                                released(v) => { Theme.opacity = v; }
                             }
                             Text {
                                 width: 38px;
@@ -2007,13 +1974,13 @@ export component AppWindow inherits Window {
                                 font-size: 12px;
                                 vertical-alignment: center;
                             }
-                            HairlineSlider {
+                            FluidSlider {
                                 horizontal-stretch: 1;
                                 y: (parent.height - self.height) / 2;
                                 value <=> root.cfg-frosted-grain;
                                 maximum: 0.25;
-                                moved => { root.preview-settings(); }
-                                released => { root.preview-settings(); }
+                                moved(v) => { Theme.grain-alpha = v; }
+                                released(v) => { Theme.grain-alpha = v; }
                             }
                             Text {
                                 width: 38px;

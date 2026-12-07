@@ -21,10 +21,10 @@
 
 | Metric | Value |
 |---|---|
-| `cargo test` | 106 passed, 0 failed, 0 warnings (2026-12-07) |
+| `cargo test` | 112 passed, 0 failed, 0 warnings (2026-12-07) |
 | `make -B -C linux` | Clean release build, 0 warnings |
 | Historical median S10 & Peak VmHWM (clean XDG) | **57,984 kB (56.62 MB)** (≤ 58.5 MB target) |
-| Median S10 & Peak VmHWM (clean XDG, 2026-12-07) | **64,148 kB (62.64 MiB)** (≤ 69,028 kB target) |
+| Median S10 & Peak VmHWM (clean XDG, 2026-12-07) | **64,268 kB (62.76 MB)** (below 69,028 kB target) |
 | Idle CPU | **0.00%** (`mpv_set_wakeup_callback`) |
 
 ---
@@ -33,7 +33,7 @@
 
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
-| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.0.2`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level=3`, `lto=thin`, `codegen-units=1`, `strip=true`. | — | — |
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.0.3`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level=3`, `lto=thin`, `codegen-units=1`, `strip=true`. | — | — |
 | `linux_rust/build.rs` | Links `libmpv`, uses `MPV_LIB_DIR` for Windows import-library search, compiles `ui/app.slint`. On Windows only, tracks `assets/flyplayer.rc`/`flyplayer_icon.ico`, runs MSVC `rc.exe` in `assets/` to create `OUT_DIR/flyplayer.res`, and links it directly into the `flyplayer` binary. | — | Build time only; Linux build-script behavior unchanged; no new Cargo crates. |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop. Contains `AppState` struct, `GLOBAL_STATE` thread-local, `generate_frosted_grain_image()`, `apply_theme()`, `play_track_at()`, `spawn_search()`, `spawn_local_scan()`, `spawn_startup_prefetch()`, `flush_dirty_volume()`, settings modal helpers. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread::spawn` for search/local-scan/prefetch. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/types.rs` | Shared domain types. | `SourceMode` (YouTube/SoundCloud/Local/Favorites/Playlists), `RepeatMode` (Off/All/One), `Track` (serde, `identity_eq`, `key`), `Playlist`, `format_duration()` | Pure. No I/O. |
@@ -154,7 +154,7 @@
 
 - **Source/search**: `active-source` (0–4), `search-query`, `status-text`, `status-is-error`, `show-retry`, `show-load-more`, `is-loading`
 - **Track list**: `tracks: [TrackItem]`, `selected-index`, `playing-index`
-- **Now playing**: `current-title`, `current-artist`, `current-has-art`, `current-art`, `current-is-fav`, `is-playing`, `repeat-label`, `position-sec/str`, `duration-sec/str`, `volume`
+- **Now playing**: `current-title`, `current-artist`, `current-has-art`, `current-art`, `current-is-fav`, `is-playing`, `repeat-label`, `position-sec/str`, `duration-sec/str`, `volume`, `seek-dragging` (guards seek previews from playback ticks)
 - **Playlists**: `playlist-names: [string]`, `playlist-cards: [PlaylistCardItem]`, `active-playlist-index`, `selected-playlist-index`, `selected-playlist-track-index`, `playing-playlist-index`, `show-playlist-picker`, `picker-track-index`, `picker-playlist-index`
 - **Modals**: `show-settings-modal`, `cfg-opacity/bg-mode/wallpaper-path/bg-hex/card-hex/border-hex/accent-hex/frosted-grain/prefetch-count` + `cfg-*-preview` colors + `cfg-discord-rpc`, `cfg-discord-rpc-show-song`, `cfg-discord-client-id`, `cfg-discord-rpc-status`; `show-name-modal`, `modal-is-rename`, `rename-track-mode`, `rename-track-index`, `modal-input`; `show-delete-modal`, `delete-track-index`, `delete-track-title`; `show-share-modal`, `share-is-import`, `share-text`, `share-status`, `spotify-porting`, `spotify-port-progress`; `show-spotify-done-modal`, `spotify-done-summary`, `spotify-done-note`, `spotify-failed-tracks`; `show-tiktok-modal`, `tiktok-modal-state`, `tiktok-url-input`, `tiktok-status`, `tiktok-ready-title`, `tiktok-already-in-library`; `mp4-extracting`
 - **Settings updates**: `updater-current-version`, `updater-status-text`, `updater-checking`, `updater-has-update`
@@ -168,7 +168,7 @@
 | Tracks | `track-activated(int)`, `track-fav-toggled(int)`, `extract-mp3(int)`, `open-rename-track(int)`, `rename-local-track(int,string)`, `open-delete-track(int)`, `confirm-delete-local-track(int)` |
 | TikTok | `tiktok-paste-clipboard`, `tiktok-start-extract(string)`, `tiktok-cancel-extract`, `tiktok-play-now(string)`, `tiktok-finish-ready(string)` |
 | Playlists | `playlist-toggle-expanded(int)`, `playlist-track-activated(int,int)`, `playlist-track-fav-toggled(int,int)`, `playlist-track-remove(int,int)` |
-| Transport | `play-pause`, `prev-track`, `next-track`, `cycle-repeat`, `toggle-current-fav`, `seek-to(float)`, `volume-changed(float)` |
+| Transport | `play-pause`, `prev-track`, `next-track`, `cycle-repeat`, `toggle-current-fav`, `seek-preview(float)`, `seek-to(float)`, `cancel-seek()`, `volume-changed(float)` |
 | Playlist CRUD | `new-playlist(string)`, `rename-playlist(int,string)`, `delete-playlist(int)`, `assign-to-playlist(int,int,int)`, `share-playlist(int)`, `copy-share-code(string)`, `import-playlist(string)`, `cancel-spotify-port()` |
 | Keyboard | `key-shortcut(string)` — `"seek_back"` (−5s), `"seek_fwd"` (+5s); Space=play-pause, Return=activate selected, Escape=close modals |
 | Settings | `open-settings`, `preview-settings`, `save-settings`, `cancel-settings`, `browse-wallpaper`, `check-updates`, `apply-update` |
@@ -178,7 +178,7 @@
 | Component | Purpose |
 |---|---|
 | `GlassButton` | Reusable glass-effect button with `active`, `enabled`, `clicked` |
-| `HairlineSlider` | Seek bar / volume slider with `value`, `maximum`, `moved`, `released` |
+| `FluidSlider` | Seek / volume / settings slider from `ui/fluid-slider.slint`: live-drag with `value`, `maximum`, `dragging`, `moved(float)`, `released(float)`, `cancelled()`. Requested 70ms click-jump easing is pending; current click jumps snap immediately. |
 | `TrackRow` | Single track row with art, title, artist, duration, fav/remove buttons |
 | `ColorHexRow` | Settings modal hex color editor with live preview |
 
@@ -279,3 +279,6 @@ It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.c
 - Windows resource embedding and the Slint 64×64 runtime window icon are described in §2 and the Windows release workflow above. Cargo dependencies and Linux build-script behavior are unchanged.
 - `cargo test --manifest-path linux_rust/Cargo.toml`: 103 passed, 0 failed, 0 warnings. `rustfmt --check linux_rust/build.rs` and `git diff --check` passed. Native Windows compilation was not run locally.
 - `cargo build --release --manifest-path linux_rust/Cargo.toml` passed with 0 warnings. `python3 measure_runs.py --clean linux_rust/target/release/flyplayer` (3 runs): median S10 and peak VmHWM both 64,148 kB (62.64 MiB), below 69,028 kB. This measures the current working tree, including the pre-existing Spotify import edits.
+
+> **FluidSlider & zero-alloc grain (v1.0.3):** live seek previews commit on release; cancellation restores the playback position.
+> Grain reuses one 128×128 texture; opacity and grain previews adjust Slint properties without allocating a new grain texture.

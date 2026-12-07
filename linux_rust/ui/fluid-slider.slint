@@ -1,0 +1,85 @@
+export component FluidSlider inherits Rectangle {
+    in-out property <float> value: 0.0;
+    in property <float> maximum: 100.0;
+    in property <color> fill-color;
+    in property <color> glass-color;
+    out property <bool> dragging: false;
+    private property <float> ratio: maximum > 0 ? clamp(value / maximum, 0.0, 1.0) : 0.0;
+    callback moved(float);
+    callback released(float);
+    callback cancelled();
+
+    function update-value() {
+        // Use the same inset for pointer, fill, and thumb geometry.
+        root.value = clamp((touch.mouse-x - 6px) / max(1px, root.width - 12px), 0.0, 1.0) * max(root.maximum, 0.0);
+        root.moved(root.value);
+    }
+
+    height: 22px;
+    background: transparent;
+
+    // Fixed geometry and no position animations: the thumb follows the pointer 1:1.
+    Rectangle {
+        x: 6px;
+        y: (parent.height - self.height) / 2;
+        height: 3px;
+        width: max(0px, parent.width - 12px);
+        border-radius: 1.5px;
+        background: root.glass-color.with-alpha(0.14);
+
+        Rectangle {
+            height: 100%;
+            width: parent.width * root.ratio;
+            border-radius: 1.5px;
+            background: root.fill-color;
+        }
+    }
+
+    // A translucent halo avoids allocating a blurred offscreen surface.
+    Rectangle {
+        x: thumb.x - 4px;
+        y: thumb.y - 4px;
+        width: thumb.width + 8px;
+        height: thumb.height + 8px;
+        border-radius: self.height / 2;
+        background: root.fill-color.with-alpha(touch.pressed ? 0.22 : touch.has-hover ? 0.12 : 0.0);
+    }
+
+    thumb := Rectangle {
+        x: max(0px, parent.width - self.width) * root.ratio;
+        y: (parent.height - self.height) / 2;
+        width: 12px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.glass-color.with-alpha(touch.has-hover || touch.pressed ? 1.0 : 0.82);
+        border-width: 1px;
+        border-color: root.fill-color.with-alpha(touch.has-hover || touch.pressed ? 0.9 : 0.45);
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        moved => {
+            // Move events carry button=other; pressed records the left-button grab.
+            if (self.pressed && root.dragging) {
+                root.update-value();
+            }
+        }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.cancel) {
+                if (root.dragging) {
+                    root.dragging = false;
+                    root.cancelled();
+                }
+            } else if (ev.button == PointerEventButton.left) {
+                if (ev.kind == PointerEventKind.down) {
+                    root.dragging = true;
+                    root.update-value();
+                } else if (ev.kind == PointerEventKind.up && root.dragging) {
+                    root.update-value();
+                    root.dragging = false;
+                    root.released(root.value);
+                }
+            }
+        }
+    }
+}
