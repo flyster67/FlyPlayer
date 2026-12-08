@@ -288,7 +288,74 @@ fn run_yt_dlp_stage(
     child_ref: &Arc<Mutex<Option<Child>>>,
     on_event: &Arc<dyn Fn(SearchEvent) + Send + Sync>,
 ) -> Result<Vec<Track>, Option<String>> {
-    let target = build_search_target(query, source, end);
+    let primary_target = build_search_target(query, source, end);
+    let tracks = run_yt_dlp_target(
+        gen,
+        &primary_target,
+        source_str,
+        start,
+        end,
+        replace_first,
+        gen_ref,
+        child_ref,
+        on_event,
+    )?;
+
+    if !tracks.is_empty() || source != SourceMode::YouTube || is_http_url(query) {
+        return Ok(tracks);
+    }
+
+    let normalized = normalize_youtube_fallback_query(query);
+    if !normalized.is_empty() && normalized != query.trim() {
+        if gen_ref.load(Ordering::SeqCst) != gen {
+            return Err(None);
+        }
+        let fallback_target = format!("ytsearch{end}:{normalized}");
+        let tracks = run_yt_dlp_target(
+            gen,
+            &fallback_target,
+            source_str,
+            start,
+            end,
+            replace_first,
+            gen_ref,
+            child_ref,
+            on_event,
+        )?;
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+    }
+
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        return Err(None);
+    }
+    let music_target = build_youtube_music_search_url(query);
+    run_yt_dlp_target(
+        gen,
+        &music_target,
+        source_str,
+        start,
+        end,
+        replace_first,
+        gen_ref,
+        child_ref,
+        on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_yt_dlp_target(
+    gen: u64,
+    target: &str,
+    source_str: &str,
+    start: usize,
+    end: usize,
+    replace_first: bool,
+    gen_ref: &Arc<AtomicU64>,
+    child_ref: &Arc<Mutex<Option<Child>>>,
+    on_event: &Arc<dyn Fn(SearchEvent) + Send + Sync>,
+) -> Result<Vec<Track>, Option<String>> {
     let start_s = start.to_string();
     let end_s = end.to_string();
 
@@ -463,14 +530,57 @@ fn kill_child(slot: &Arc<Mutex<Option<Child>>>) {
     }
 }
 
+fn is_http_url(query: &str) -> bool {
+    let trimmed = query.trim();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
 fn build_search_target(query: &str, source: SourceMode, end: usize) -> String {
-    if query.starts_with("http://") || query.starts_with("https://") {
-        query.to_string()
+    if is_http_url(query) {
+        query.trim().to_string()
     } else if source == SourceMode::SoundCloud {
         format!("scsearch{end}:{query}")
     } else {
         format!("ytsearch{end}:{query}")
     }
+}
+
+fn normalize_youtube_fallback_query(query: &str) -> String {
+    let mut cleaned = String::with_capacity(query.len());
+    for ch in query.chars() {
+        match ch {
+            '\'' | '\u{2019}' | '\u{2018}' | '`' => {}
+            '/' | '\\' | '(' | ')' | '[' | ']' | '{' | '}' | '#' | '"' | ',' | ';' | ':'
+            | '|' => cleaned.push(' '),
+            _ => cleaned.push(ch),
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn percent_encode_query(query: &str) -> String {
+    let trimmed = query.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for byte in trimmed.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b' ' => out.push_str("%20"),
+            b => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn build_youtube_music_search_url(query: &str) -> String {
+    format!(
+        "https://music.youtube.com/search?q={}",
+        percent_encode_query(query)
+    )
 }
 
 pub fn format_yt_dlp_error(code: Option<i32>, stderr: &str) -> String {
@@ -511,12 +621,23 @@ pub fn parse_track_json(line: &str, source_str: &str) -> Option<Track> {
     if !val.is_object() {
         return None;
     }
+    if is_non_playable_entry(&val, source_str) {
+        return None;
+    }
 
     let id = json_id(&val);
     let title = first_non_empty_str(&val, &["title", "track"])?;
     let artist = extract_artist(&val);
     let url = extract_url(&val, &id, source_str)?;
-    let art_url = extract_thumbnail(&val);
+    if is_youtube_entry(&val, source_str) && is_non_watch_youtube_url(&url) {
+        return None;
+    }
+
+    let mut art_url = extract_thumbnail(&val);
+    if art_url.is_empty() && is_youtube_entry(&val, source_str) && is_youtube_video_id(&id) {
+        art_url = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+    }
+
     let duration = val
         .get("duration")
         .and_then(|d| d.as_f64().or_else(|| d.as_i64().map(|n| n as f64)))
@@ -532,6 +653,58 @@ pub fn parse_track_json(line: &str, source_str: &str) -> Option<Track> {
         duration,
         source: source_str.to_string(),
     })
+}
+
+fn is_non_playable_entry(val: &Value, source_str: &str) -> bool {
+    if let Some(ie_key) = val.get("ie_key").and_then(Value::as_str) {
+        if ie_key.eq_ignore_ascii_case("YoutubeTab")
+            || ie_key.eq_ignore_ascii_case("YoutubePlaylist")
+            || ie_key.eq_ignore_ascii_case("YoutubeChannel")
+        {
+            return true;
+        }
+    }
+
+    if let Some(entry_type) = val.get("_type").and_then(Value::as_str) {
+        if entry_type.eq_ignore_ascii_case("playlist") {
+            return true;
+        }
+        if entry_type.eq_ignore_ascii_case("multi_video") {
+            let is_yt = is_youtube_entry(val, source_str);
+            let has_explicit_playable_url =
+                first_non_empty_str(val, &["webpage_url", "url", "original_url"]).is_some_and(
+                    |u| {
+                        is_http_url(&u)
+                            && (!is_yt || !is_non_watch_youtube_url(&u))
+                    },
+                );
+            if !has_explicit_playable_url {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_non_watch_youtube_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("watch?v=") || lower.contains("youtu.be/") {
+        return false;
+    }
+    lower.contains("/browse/")
+        || lower.contains("/channel/")
+        || lower.contains("/playlist?")
+        || lower.contains("/c/")
+        || lower.contains("/user/")
+        || lower.contains("/@")
+}
+
+fn is_youtube_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn json_id(val: &Value) -> String {
@@ -804,5 +977,135 @@ mod tests {
             "yt-dlp exited with code 2"
         );
         assert_eq!(format_yt_dlp_error(None, ""), "yt-dlp failed");
+    }
+
+    #[test]
+    fn parses_long_mixtape_with_punctuation_title() {
+        let line = r#"{
+            "_type": "url",
+            "ie_key": "Youtube",
+            "id": "FvTaY10w2dQ",
+            "url": "https://www.youtube.com/watch?v=FvTaY10w2dQ",
+            "webpage_url": "https://www.youtube.com/watch?v=FvTaY10w2dQ",
+            "title": "Late 90's/00's Doujin to Breeze in the Sun (Mixtape #5)",
+            "duration": 4103,
+            "channel": "Yuri 2356",
+            "thumbnails": [
+                {"url": "https://i.ytimg.com/vi/FvTaY10w2dQ/hq720.jpg?sqp=1", "width": 360, "height": 202},
+                {"url": "https://i.ytimg.com/vi/FvTaY10w2dQ/hq720.jpg?sqp=2", "width": 720, "height": 404}
+            ]
+        }"#;
+
+        let track = parse_track_json(line, "YouTube").expect("should parse mixtape track");
+        assert_eq!(track.id, "FvTaY10w2dQ");
+        assert_eq!(
+            track.title,
+            "Late 90's/00's Doujin to Breeze in the Sun (Mixtape #5)"
+        );
+        assert_eq!(track.artist, "Yuri 2356");
+        assert_eq!(track.duration, 4103);
+        assert_eq!(track.url, "https://www.youtube.com/watch?v=FvTaY10w2dQ");
+        assert_eq!(
+            track.art_url,
+            "https://i.ytimg.com/vi/FvTaY10w2dQ/hq720.jpg?sqp=2"
+        );
+    }
+
+    #[test]
+    fn builds_search_targets_and_youtube_fallbacks() {
+        assert_eq!(
+            build_search_target("Late 90's/00's Doujin", SourceMode::YouTube, 20),
+            "ytsearch20:Late 90's/00's Doujin"
+        );
+        assert_eq!(
+            build_search_target("ambient", SourceMode::SoundCloud, 20),
+            "scsearch20:ambient"
+        );
+        assert_eq!(
+            build_search_target("https://www.youtube.com/watch?v=FvTaY10w2dQ", SourceMode::YouTube, 20),
+            "https://www.youtube.com/watch?v=FvTaY10w2dQ"
+        );
+
+        assert_eq!(
+            normalize_youtube_fallback_query(
+                "Late 90's/00's Doujin to Breeze in the Sun (Mixtape #5)"
+            ),
+            "Late 90s 00s Doujin to Breeze in the Sun Mixtape 5"
+        );
+        assert_eq!(
+            normalize_youtube_fallback_query("A\u{2019}s [test] {x} | y: z; \"q\", `a`\\b"),
+            "As test x y z q a b"
+        );
+
+        assert_eq!(
+            build_youtube_music_search_url(
+                "Late 90's/00's Doujin to Breeze in the Sun (Mixtape #5)"
+            ),
+            "https://music.youtube.com/search?q=Late%2090%27s%2F00%27s%20Doujin%20to%20Breeze%20in%20the%20Sun%20%28Mixtape%20%235%29"
+        );
+    }
+
+    #[test]
+    fn parses_youtube_music_flat_entry_and_rejects_non_playable_entries() {
+        let ytm_track = r#"{
+            "_type": "url",
+            "ie_key": "Youtube",
+            "id": "27YN8upuSJU",
+            "title": "Doujin Pop Compilation .feat Sol Snow",
+            "url": "https://music.youtube.com/watch?v=27YN8upuSJU",
+            "webpage_url": "https://music.youtube.com/watch?v=27YN8upuSJU",
+            "duration": null
+        }"#;
+        let parsed = parse_track_json(ytm_track, "YouTube").expect("should parse YTM track");
+        assert_eq!(parsed.id, "27YN8upuSJU");
+        assert_eq!(parsed.duration, 0);
+        assert_eq!(parsed.url, "https://music.youtube.com/watch?v=27YN8upuSJU");
+        assert_eq!(
+            parsed.art_url,
+            "https://i.ytimg.com/vi/27YN8upuSJU/hqdefault.jpg"
+        );
+
+        let ytm_browse_tab = r#"{
+            "_type": "url",
+            "ie_key": "YoutubeTab",
+            "id": "MPREb_2ptK6E4g82d",
+            "title": "Some Album",
+            "url": "https://music.youtube.com/browse/MPREb_2ptK6E4g82d"
+        }"#;
+        assert!(parse_track_json(ytm_browse_tab, "YouTube").is_none());
+
+        let browse_url_only = r#"{
+            "_type": "url",
+            "ie_key": "Youtube",
+            "id": "MPREb_2ptK6E4g82d",
+            "title": "Some Browse Item",
+            "url": "https://music.youtube.com/browse/MPREb_2ptK6E4g82d"
+        }"#;
+        assert!(parse_track_json(browse_url_only, "YouTube").is_none());
+
+        let channel_url = r#"{
+            "_type": "url",
+            "ie_key": "Youtube",
+            "id": "UCZkz7jVqUYVH70JpKcj896Q",
+            "title": "Yuri 2356",
+            "url": "https://www.youtube.com/@Yuri_2356"
+        }"#;
+        assert!(parse_track_json(channel_url, "YouTube").is_none());
+
+        let playlist_entry = r#"{
+            "_type": "playlist",
+            "id": "PL1234567890",
+            "title": "Mixtape Playlist",
+            "url": "https://www.youtube.com/playlist?list=PL1234567890"
+        }"#;
+        assert!(parse_track_json(playlist_entry, "YouTube").is_none());
+
+        let multi_video_no_watch = r#"{
+            "_type": "multi_video",
+            "id": "UC1234567890",
+            "title": "Channel Multi Video",
+            "url": "https://www.youtube.com/channel/UC1234567890"
+        }"#;
+        assert!(parse_track_json(multi_video_no_watch, "YouTube").is_none());
     }
 }

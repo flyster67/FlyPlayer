@@ -38,8 +38,7 @@ use crate::playlist_share::ExtractedPlaylist;
 use crate::search::{SearchEvent, SearchManager};
 use crate::storage::Storage;
 use crate::types::{
-    format_duration, hide_window, manual_next_index, manual_prev_index, Playlist, RepeatMode,
-    SourceMode, Track,
+    format_duration, hide_window, Playlist, RepeatMode, ShuffleState, SourceMode, Track,
 };
 
 slint::include_modules!();
@@ -64,6 +63,7 @@ struct AppState {
     playlist_cards_model: Rc<VecModel<PlaylistCardItem>>,
     expanded_playlists: HashSet<String>,
     queue: Vec<Track>,
+    shuffle: ShuffleState,
     local_tracks: Vec<Track>,
     active_source: SourceMode,
     playing_index: Option<usize>,
@@ -375,6 +375,11 @@ fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, a
         state.queue.iter().position(|t| t.identity_eq(cur))
     });
     state.playing_index = playing_idx;
+    if append {
+        state.shuffle.sync_appended(state.queue.len(), playing_idx);
+    } else {
+        state.shuffle.sync_replaced(state.queue.len(), playing_idx);
+    }
     ui.set_playing_index(playing_idx.map(|i| i as i32).unwrap_or(-1));
 }
 
@@ -938,20 +943,15 @@ fn main() {
                         }
                         MpvUpdate::Paused => push_discord_rpc(&state),
                         MpvUpdate::TrackFinished => {
-                            if state.audio.repeat_mode == RepeatMode::One {
-                                if let Some(cur) =
-                                    state.playing_index.filter(|&i| i < state.queue.len())
-                                {
-                                    play_track_at(&mut state, &ui, cur);
-                                } else if let Some(track) = state.current_track.clone() {
+                            let mode = state.audio.repeat_mode;
+                            let queue_len = state.queue.len();
+                            let current = state.playing_index.filter(|&i| i < queue_len);
+                            if mode == RepeatMode::One && current.is_none() {
+                                if let Some(track) = state.current_track.clone() {
                                     play_track(&mut state, &ui, track, None);
                                 }
                             } else {
-                                match state
-                                    .audio
-                                    .repeat_mode
-                                    .next_index_on_finish(state.playing_index, state.queue.len())
-                                {
+                                match state.shuffle.on_track_finished(mode, current, queue_len) {
                                     Some(next) => play_track_at(&mut state, &ui, next),
                                     None => {
                                         if !state.queue.is_empty() {
@@ -1071,6 +1071,7 @@ fn main() {
         playlist_cards_model,
         expanded_playlists: HashSet::new(),
         queue: Vec::new(),
+        shuffle: ShuffleState::default(),
         local_tracks: Vec::new(),
         active_source: SourceMode::YouTube,
         playing_index: None,
@@ -1321,10 +1322,13 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                if idx >= 0 {
+                let Ok(idx) = usize::try_from(idx) else { return };
+                let queue_len = s.queue.len();
+                if idx < queue_len {
                     s.playing_playlist_id = None;
                     ui.set_playing_playlist_index(-1);
-                    play_track_at(&mut s, &ui, idx as usize);
+                    s.shuffle.on_user_select(idx, queue_len);
+                    play_track_at(&mut s, &ui, idx);
                 }
             });
         });
@@ -1459,6 +1463,8 @@ fn main() {
                 }
                 s.playing_playlist_id = Some(pl_id);
                 s.queue = tracks;
+                let queue_len = s.queue.len();
+                s.shuffle.sync_replaced(queue_len, Some(ti));
                 ui.set_playing_playlist_index(pidx);
                 play_track_at(&mut s, &ui, ti);
             });
@@ -1504,12 +1510,29 @@ fn main() {
                     return;
                 };
                 let q = ui.get_search_query().to_string();
-                let pos = s.storage.playlists().get(pi).and_then(|pl| {
+                let removal = s.storage.playlists().get(pi).and_then(|pl| {
                     let target = filtered_playlist_tracks(pl, &q).into_iter().nth(ti)?;
-                    pl.tracks.iter().position(|t| t.identity_eq(&target))
+                    let pos = pl.tracks.iter().position(|t| t.identity_eq(&target))?;
+                    Some((pl.id.clone(), pos, target))
                 });
-                if let Some(pos) = pos {
+                if let Some((pl_id, pos, target)) = removal {
                     if s.storage.remove_track_from_playlist(pi, pos).unwrap_or(false) {
+                        if s.playing_playlist_id.as_ref() == Some(&pl_id) {
+                            if let Some(idx) = s.queue.iter().position(|t| t.identity_eq(&target)) {
+                                s.queue.remove(idx);
+                                s.playing_index = s.playing_index.and_then(|current| {
+                                    (current != idx).then_some(if current > idx {
+                                        current - 1
+                                    } else {
+                                        current
+                                    })
+                                });
+                                let current = s.playing_index;
+                                let queue_len = s.queue.len();
+                                s.shuffle.sync_removed(idx, queue_len, current);
+                                ui.set_playing_index(current.map(|i| i as i32).unwrap_or(-1));
+                            }
+                        }
                         refresh_playlist_names(&mut s, &ui);
                         refresh_view_for_source(&mut s, &ui, &q);
                     }
@@ -1521,12 +1544,84 @@ fn main() {
     // Playback transport
     {
         let weak = ui.as_weak();
+        ui.on_toggle_shuffle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let queue_len = s.queue.len();
+                let current = s.playing_index;
+                let enabled = s.shuffle.toggle(queue_len, current);
+                ui.set_shuffle_enabled(enabled);
+                set_status(
+                    &ui,
+                    if enabled { "Shuffle: On" } else { "Shuffle: Off" },
+                    false,
+                );
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_shuffle_favorites(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if s.active_source != SourceMode::Favorites || s.queue.is_empty() {
+                    return;
+                }
+                s.playing_playlist_id = None;
+                ui.set_playing_playlist_index(-1);
+                let queue_len = s.queue.len();
+                if let Some(idx) = s.shuffle.start_shuffled(queue_len) {
+                    ui.set_shuffle_enabled(true);
+                    play_track_at(&mut s, &ui, idx);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_shuffle_playlist(move |pidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(pi) = usize::try_from(pidx) else { return };
+                let q = ui.get_search_query().to_string();
+                let Some((pl_id, tracks)) = s
+                    .storage
+                    .playlists()
+                    .get(pi)
+                    .map(|pl| (pl.id.clone(), filtered_playlist_tracks(pl, &q)))
+                else {
+                    return;
+                };
+                if tracks.is_empty() {
+                    return;
+                }
+                s.playing_playlist_id = Some(pl_id);
+                s.queue = tracks;
+                ui.set_playing_playlist_index(pidx);
+                let queue_len = s.queue.len();
+                if let Some(idx) = s.shuffle.start_shuffled(queue_len) {
+                    ui.set_shuffle_enabled(true);
+                    play_track_at(&mut s, &ui, idx);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
         ui.on_play_pause(move || {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 if s.current_track.is_none() && !s.queue.is_empty() {
-                    play_track_at(&mut s, &ui, 0);
+                    let queue_len = s.queue.len();
+                    let idx = s.shuffle.current_or_first(queue_len).unwrap_or(0);
+                    play_track_at(&mut s, &ui, idx);
                 } else {
                     let paused = s.audio.paused;
                     s.audio.toggle_play_pause();
@@ -1545,7 +1640,9 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                if let Some(idx) = manual_prev_index(s.playing_index, s.queue.len()) {
+                let current = s.playing_index;
+                let queue_len = s.queue.len();
+                if let Some(idx) = s.shuffle.manual_prev(current, queue_len) {
                     play_track_at(&mut s, &ui, idx);
                 }
             });
@@ -1558,7 +1655,9 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                if let Some(idx) = manual_next_index(s.playing_index, s.queue.len()) {
+                let current = s.playing_index;
+                let queue_len = s.queue.len();
+                if let Some(idx) = s.shuffle.manual_next(current, queue_len) {
                     play_track_at(&mut s, &ui, idx);
                 }
             });
@@ -1869,7 +1968,6 @@ fn main() {
                     state.current_track.as_ref().is_some_and(|current| {
                         current.url == track.url || current.identity_eq(&track)
                     }) || state.audio.current_url == track.url;
-                let playing_index = state.playing_index;
                 let selected_index = ui.get_selected_index();
                 if was_playing {
                     state.audio.stop();
@@ -1905,13 +2003,15 @@ fn main() {
                 state
                     .queue
                     .retain(|queued| queued.url != track.url && queued.id != track.url);
-                state.playing_index = if was_playing {
-                    None
-                } else {
-                    playing_index.and_then(|playing| {
-                        (playing != i).then_some(if playing > i { playing - 1 } else { playing })
-                    })
-                };
+                state.playing_index = state.current_track.as_ref().and_then(|current| {
+                    state
+                        .queue
+                        .iter()
+                        .position(|queued| queued.identity_eq(current))
+                });
+                let current = state.playing_index;
+                let queue_len = state.queue.len();
+                state.shuffle.sync_removed(i, queue_len, current);
                 ui.set_playing_index(
                     state
                         .playing_index
@@ -2066,8 +2166,11 @@ fn main() {
                         s.track_model
                             .push(track_to_item(&track, is_fav, &s.art_cache));
                         s.queue.push(track.clone());
+                        s.shuffle.sync_appended(s.queue.len(), s.playing_index);
                         s.queue.len() - 1
                     };
+                    let queue_len = s.queue.len();
+                    s.shuffle.on_user_select(idx, queue_len);
                     play_track(&mut s, &ui, track, Some(idx));
                 }
             });
@@ -2135,6 +2238,16 @@ fn main() {
                 };
                 if let Some(t) = track {
                     if s.storage.add_track_to_playlist(pidx, &t).unwrap_or(false) {
+                        if s.storage
+                            .playlists()
+                            .get(pidx)
+                            .is_some_and(|pl| s.playing_playlist_id.as_ref() == Some(&pl.id))
+                        {
+                            s.queue.push(t);
+                            let queue_len = s.queue.len();
+                            let current = s.playing_index;
+                            s.shuffle.sync_appended(queue_len, current);
+                        }
                         refresh_playlist_names(&mut s, &ui);
                         if s.active_source == SourceMode::Playlists {
                             refresh_playlist_cards(&mut s, &ui, &q);

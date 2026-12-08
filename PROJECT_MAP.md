@@ -21,10 +21,10 @@
 
 | Metric | Value |
 |---|---|
-| `cargo test` | 112 passed, 0 failed, 0 warnings (2026-12-07) |
+| `cargo test` | 130 passed, 0 failed, 0 warnings (2026-12-08) |
 | `make -B -C linux` | Clean release build, 0 warnings |
 | Historical median S10 & Peak VmHWM (clean XDG) | **57,984 kB (56.62 MB)** (≤ 58.5 MB target) |
-| Median S10 & Peak VmHWM (clean XDG, 2026-12-07) | **55,052 kB (53.76 MB)**; Private_Dirty **16,992 kB (16.59 MB)** |
+| Median S10 & Peak VmHWM (clean XDG, 2026-12-08) | **55,144 kB (53.85 MB)** |
 | Populated-cache Median S10 & Peak VmHWM (2026-12-07) | **68,104 kB (66.51 MB)**; Private_Dirty **19,608 kB (19.15 MB)** |
 | Idle CPU | **0.00%** (`mpv_set_wakeup_callback`) |
 
@@ -34,10 +34,10 @@
 
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
-| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.0.4`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.0.5`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
 | `linux_rust/build.rs` | Links `libmpv`, uses `MPV_LIB_DIR` for Windows import-library search, compiles `ui/app.slint`. On Windows only, tracks `assets/flyplayer.rc`/`flyplayer_icon.ico`, runs MSVC `rc.exe` in `assets/` to create `OUT_DIR/flyplayer.res`, and links it directly into the `flyplayer` binary. | — | Build time only; Linux build-script behavior unchanged; no new Cargo crates. |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop. Contains `AppState` struct, `GLOBAL_STATE` thread-local, `generate_frosted_grain_image()`, `apply_theme()`, `play_track_at()`, `spawn_search()`, `spawn_local_scan()`, `spawn_startup_prefetch()`, `flush_dirty_volume()`, settings modal helpers. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread::spawn` for search/local-scan/prefetch. `slint::invoke_from_event_loop` marshals results back. |
-| `linux_rust/src/types.rs` | Shared domain types. | `SourceMode` (YouTube/SoundCloud/Local/Favorites/Playlists), `RepeatMode` (Off/All/One), `Track` (serde, `identity_eq`, `key`), `Playlist`, `format_duration()` | Pure. No I/O. |
+| `linux_rust/src/types.rs` | Shared domain types & zero-crate shuffle engine. | `SourceMode` (YouTube/SoundCloud/Local/Favorites/Playlists), `RepeatMode` (Off/All/One), `ShuffleState` (SplitMix64 + Fisher-Yates), `Track` (serde, `identity_eq`, `key`), `Playlist`, `format_duration()` | Pure. No I/O. |
 | `linux_rust/src/mpv_ffi.rs` | Raw `extern "C"` bindings to libmpv. Wakeup-callback event loop. | `AudioEngine` (`new`, `play`, `toggle_play_pause`, `resolve_file_loaded_autoplay`, `stop`, `seek_absolute`, `seek_relative`, `set_volume`, `cycle_repeat`, `drain_events`), `MpvUpdate` enum, `wakeup_trampoline` | `mpv_set_wakeup_callback` → `Arc<dyn Fn()>` → `slint::invoke_from_event_loop`. **Zero CPU at idle.** `AudioEngine` stores `autoplay_on_load` flag; `resolve_file_loaded_autoplay()` gates pause-during-load. All `EOF` events emit `MpvUpdate::TrackFinished` for `main.rs` repeat handling. |
 | `linux_rust/src/search.rs` | Streaming yt-dlp search and stream URL resolver. | `SearchManager` (`search`, `load_more`, `cancel`), `SearchEvent` enum, `resolve_stream_url()`, `resolve_playlist_url()`, `parse_track_json()`, `format_yt_dlp_error()` | Spawns **single** `yt-dlp --lazy-playlist --flat-playlist -j` child per search. `AtomicU64` generation for cancellation. `PageLruCache` (25 entries). First 3 tracks streamed individually (`STREAM_FIRST_INDIVIDUAL`), then batched (5 tracks / 50ms window). `mpsc::channel` reader thread → main collector. |
 | `linux_rust/src/cache.rs` | Persistent recent/played mix cache. Instant startup via cached tracks. Background stream URL pre-warming. | `TrackCache` (`load_default`, `save`, `record_search_results`, `record_play`, `set_stream_url`, `get_fresh_stream_url`, `recent_mix`, `top_prefetch_candidates`), `CachedTrack` | JSONL file I/O. Max 200 entries (`MAX_ENTRIES`). Score = `last_used_ts + play_count × 600`. Stream URL TTL: `STREAM_URL_TTL_SECS` (2h, set in `main.rs`). Atomic rename on save. |
@@ -155,7 +155,7 @@
 
 - **Source/search**: `active-source` (0–4), `search-query`, `status-text`, `status-is-error`, `show-retry`, `show-load-more`, `is-loading`
 - **Track list**: `tracks: [TrackItem]`, `selected-index`, `playing-index`
-- **Now playing**: `current-title`, `current-artist`, `current-has-art`, `current-art`, `current-is-fav`, `is-playing`, `repeat-label`, `position-sec/str`, `duration-sec/str`, `volume`, `seek-dragging` (guards seek previews from playback ticks)
+- **Now playing**: `current-title`, `current-artist`, `current-has-art`, `current-art`, `current-is-fav`, `is-playing`, `repeat-label`, `shuffle-enabled`, `position-sec/str`, `duration-sec/str`, `volume`, `seek-dragging` (guards seek previews from playback ticks)
 - **Playlists**: `playlist-names: [string]`, `playlist-cards: [PlaylistCardItem]`, `active-playlist-index`, `selected-playlist-index`, `selected-playlist-track-index`, `playing-playlist-index`, `show-playlist-picker`, `picker-track-index`, `picker-playlist-index`
 - **Modals**: `show-settings-modal`, `cfg-opacity/bg-mode/wallpaper-path/bg-hex/card-hex/border-hex/accent-hex/frosted-grain/prefetch-count` + `cfg-*-preview` colors + `cfg-discord-rpc`, `cfg-discord-rpc-show-song`, `cfg-discord-client-id`, `cfg-discord-rpc-status`; `show-name-modal`, `modal-is-rename`, `rename-track-mode`, `rename-track-index`, `modal-input`; `show-delete-modal`, `delete-track-index`, `delete-track-title`; `show-share-modal`, `share-is-import`, `share-text`, `share-status`, `spotify-porting`, `spotify-port-progress`; `show-spotify-done-modal`, `spotify-done-summary`, `spotify-done-note`, `spotify-failed-tracks`; `show-tiktok-modal`, `tiktok-modal-state`, `tiktok-url-input`, `tiktok-status`, `tiktok-ready-title`, `tiktok-already-in-library`; `mp4-extracting`
 - **Settings updates**: `updater-current-version`, `updater-status-text`, `updater-checking`, `updater-has-update`
@@ -169,9 +169,9 @@
 | Tracks | `track-activated(int)`, `track-fav-toggled(int)`, `extract-mp3(int)`, `open-rename-track(int)`, `rename-local-track(int,string)`, `open-delete-track(int)`, `confirm-delete-local-track(int)` |
 | TikTok | `tiktok-paste-clipboard`, `tiktok-start-extract(string)`, `tiktok-cancel-extract`, `tiktok-play-now(string)`, `tiktok-finish-ready(string)` |
 | Playlists | `playlist-toggle-expanded(int)`, `playlist-track-activated(int,int)`, `playlist-track-fav-toggled(int,int)`, `playlist-track-remove(int,int)` |
-| Transport | `play-pause`, `prev-track`, `next-track`, `cycle-repeat`, `toggle-current-fav`, `seek-preview(float)`, `seek-to(float)`, `cancel-seek()`, `volume-changed(float)` |
+| Transport | `play-pause`, `prev-track`, `next-track`, `cycle-repeat`, `toggle-shuffle`, `shuffle-favorites`, `shuffle-playlist(int)`, `toggle-current-fav`, `seek-preview(float)`, `seek-to(float)`, `cancel-seek()`, `volume-changed(float)` |
 | Playlist CRUD | `new-playlist(string)`, `rename-playlist(int,string)`, `delete-playlist(int)`, `assign-to-playlist(int,int,int)`, `share-playlist(int)`, `copy-share-code(string)`, `import-playlist(string)`, `cancel-spotify-port()` |
-| Keyboard | `key-shortcut(string)` — `"seek_back"` (−5s), `"seek_fwd"` (+5s); Space=play-pause, Return=activate selected, Escape=close modals |
+| Keyboard | `key-shortcut(string)` — `"seek_back"` (−5s), `"seek_fwd"` (+5s); Space=play-pause, R=cycle-repeat, S=toggle-shuffle, Return=activate selected, Escape=close modals |
 | Settings | `open-settings`, `preview-settings`, `save-settings`, `cancel-settings`, `browse-wallpaper`, `check-updates`, `apply-update` |
 
 ### Slint Components (internal)
@@ -283,3 +283,8 @@ It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.c
 
 > **FluidSlider & zero-alloc grain (v1.0.3):** live seek previews commit on release; cancellation restores the playback position.
 > Grain reuses one 128×128 texture; opacity and grain previews adjust Slint properties without allocating a new grain texture.
+
+### YouTube search fallback & zero-crate Shuffle — 2026-12-08
+
+- **YouTube search fallback (`search.rs`):** When primary `ytsearch{end}:{query}` returns 0 tracks, retries normalized punctuation (`normalize_youtube_fallback_query`) and then YouTube Music search (`build_youtube_music_search_url`), while filtering non-playable `YoutubeTab`/`/browse/`/playlist entries and synthesizing `hqdefault.jpg` thumbnails when missing.
+- **Shuffle (`types.rs`, `ui/app.slint`, `main.rs`):** Added zero-crate `ShuffleState` (SplitMix64 + Fisher-Yates over `order: Vec<usize>`), transport Shuffle toggle (`toggle-shuffle`, `shuffle-enabled`, `S` shortcut), Favorites header Shuffle button (`shuffle-favorites`), and per-playlist card Shuffle icon (`shuffle-playlist(int)`). `RepeatMode::One` replays current track, `RepeatMode::All` reshuffles without back-to-back repeat when `len > 1`, and `RepeatMode::Off` stops after one full cycle.

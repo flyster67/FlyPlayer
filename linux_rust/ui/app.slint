@@ -373,6 +373,7 @@ export component AppWindow inherits Window {
     in-out property <bool> current-is-fav: false;
     in-out property <bool> is-playing: false;
     in-out property <string> repeat-label: "Off";
+    in-out property <bool> shuffle-enabled: false;
     in-out property <float> position-sec: 0.0;
     in-out property <float> duration-sec: 0.0;
     in-out property <string> position-str: "0:00";
@@ -450,6 +451,9 @@ export component AppWindow inherits Window {
     callback prev-track();
     callback next-track();
     callback cycle-repeat();
+    callback toggle-shuffle();
+    callback shuffle-favorites();
+    callback shuffle-playlist(int);
     callback toggle-current-fav();
     callback seek-preview(float);
     callback seek-to(float);
@@ -532,6 +536,11 @@ export component AppWindow inherits Window {
             if ((event.text == "r" || event.text == "R")
                 && !root.show-playlist-picker && !root.show-name-modal && !root.show-share-modal && !root.show-settings-modal && !root.show-tiktok-modal && !root.show-delete-modal && !root.show-spotify-done-modal) {
                 root.cycle-repeat();
+                return accept;
+            }
+            if ((event.text == "s" || event.text == "S")
+                && !root.show-playlist-picker && !root.show-name-modal && !root.show-share-modal && !root.show-settings-modal && !root.show-tiktok-modal && !root.show-delete-modal && !root.show-spotify-done-modal) {
+                root.toggle-shuffle();
                 return accept;
             }
             if (event.text == Key.Return) {
@@ -907,6 +916,44 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            if root.active-source == 3 : HorizontalLayout {
+                                height: 32px;
+                                spacing: 6px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.tracks.length == 0 ? "Favorites" : "Favorites (" + root.tracks.length + ")";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                if root.tracks.length > 0 : GlassButton {
+                                    width: 82px;
+                                    active: root.shuffle-enabled && root.playing-playlist-index < 0;
+                                    clicked => { root.shuffle-favorites(); }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: center;
+                                        Path {
+                                            width: 13px; height: 13px;
+                                            y: (parent.height - self.height) / 2;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                            fill: root.shuffle-enabled && root.playing-playlist-index < 0 ? Theme.accent-color : Theme.border-color.with-alpha(0.85);
+                                            commands: "M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z";
+                                        }
+                                        Text {
+                                            text: "Shuffle";
+                                            color: root.shuffle-enabled && root.playing-playlist-index < 0 ? Theme.accent-color : #FFFFFF;
+                                            font-size: 11.5px;
+                                            font-weight: 500;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
                             // Playlist Management Bar (only in Playlists mode)
                             if root.active-source == 4 : HorizontalLayout {
                                 height: 32px;
@@ -1069,6 +1116,21 @@ export component AppWindow inherits Window {
                                                         }
                                                     }
 
+                                                    GlassButton {
+                                                        width: 28px; height: 26px; border-radius: 7px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        enabled: pl.count > 0;
+                                                        active: root.shuffle-enabled && pidx == root.playing-playlist-index;
+                                                        clicked => { root.shuffle-playlist(pidx); }
+                                                        Path {
+                                                            width: 13px; height: 13px;
+                                                            x: (parent.width - self.width) / 2;
+                                                            y: (parent.height - self.height) / 2;
+                                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                            fill: pl.count == 0 ? Theme.border-color.with-alpha(0.30) : (root.shuffle-enabled && pidx == root.playing-playlist-index) ? Theme.accent-color : Theme.border-color.with-alpha(0.85);
+                                                            commands: "M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z";
+                                                        }
+                                                    }
                                                     GlassButton {
                                                         width: 44px; height: 26px; border-radius: 7px;
                                                         y: (parent.height - self.height) / 2;
@@ -1291,17 +1353,35 @@ export component AppWindow inherits Window {
                             // Transport Row
                             HorizontalLayout {
                                 height: 54px;
-                                spacing: 14px;
+                                spacing: 8px;
                                 alignment: center;
+
+                                // Shuffle
+                                GlassButton {
+                                    width: 36px; height: 36px; border-radius: 18px;
+                                    y: (parent.height - self.height) / 2;
+                                    active: root.shuffle-enabled;
+                                    clicked => { root.toggle-shuffle(); }
+                                    Path {
+                                        width: 16px; height: 16px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: root.shuffle-enabled ? Theme.accent-color : Theme.border-color.with-alpha(0.75);
+                                        commands: "M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z";
+                                    }
+                                }
 
                                 // Repeat
                                 GlassButton {
-                                    width: 38px; height: 38px; border-radius: 19px;
+                                    width: 36px; height: 36px; border-radius: 18px;
                                     y: (parent.height - self.height) / 2;
                                     active: root.repeat-label != "Off";
                                     clicked => { root.cycle-repeat(); }
                                     Path {
                                         width: 16px; height: 16px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
                                         viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
                                         fill: root.repeat-label != "Off" ? Theme.accent-color : Theme.border-color.with-alpha(0.75);
                                         commands: "M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z";
@@ -1326,11 +1406,13 @@ export component AppWindow inherits Window {
 
                                 // Prev
                                 GlassButton {
-                                    width: 42px; height: 42px; border-radius: 21px;
+                                    width: 40px; height: 40px; border-radius: 20px;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { root.prev-track(); }
                                     Path {
                                         width: 18px; height: 18px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
                                         viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
                                         fill: #FFFFFF;
                                         commands: "M6 6h2v12H6zm3.5 6l8.5 6V6z";
@@ -1339,7 +1421,8 @@ export component AppWindow inherits Window {
 
                                 // Play / Pause (Frosted luminous accent button)
                                 Rectangle {
-                                    width: 54px; height: 54px; border-radius: 27px;
+                                    width: 52px; height: 52px; border-radius: 26px;
+                                    y: (parent.height - self.height) / 2;
                                     background: play-touch.pressed ? Theme.accent-color.with-alpha(0.95)
                                               : play-touch.has-hover ? #FFFFFF
                                               : Theme.border-color.with-alpha(0.92);
@@ -1349,8 +1432,8 @@ export component AppWindow inherits Window {
 
                                     Path {
                                         width: 22px; height: 22px;
-                                        x: root.is-playing ? 16px : 18px;
-                                        y: 16px;
+                                        x: root.is-playing ? 15px : 17px;
+                                        y: 15px;
                                         viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
                                         fill: #0B0E17;
                                         commands: root.is-playing
@@ -1366,11 +1449,13 @@ export component AppWindow inherits Window {
 
                                 // Next
                                 GlassButton {
-                                    width: 42px; height: 42px; border-radius: 21px;
+                                    width: 40px; height: 40px; border-radius: 20px;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { root.next-track(); }
                                     Path {
                                         width: 18px; height: 18px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
                                         viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
                                         fill: #FFFFFF;
                                         commands: "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z";
@@ -1379,12 +1464,14 @@ export component AppWindow inherits Window {
 
                                 // Favorite
                                 GlassButton {
-                                    width: 38px; height: 38px; border-radius: 19px;
+                                    width: 36px; height: 36px; border-radius: 18px;
                                     y: (parent.height - self.height) / 2;
                                     active: root.current-is-fav;
                                     clicked => { root.toggle-current-fav(); }
                                     Path {
                                         width: 16px; height: 16px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
                                         viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
                                         fill: root.current-is-fav ? #FB3768 : Theme.border-color.with-alpha(0.75);
                                         commands: root.current-is-fav

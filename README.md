@@ -3,13 +3,14 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (~56 MB RSS, 0% idle CPU) open-source Linux/Wayland frosted-glass music player built with Rust, Slint, and libmpv.
+  A minimalist, ultra-low-RAM (53.85 MB clean-XDG RSS, 0.00% idle CPU) open-source Linux/Wayland frosted-glass music player built with Rust, Slint, and libmpv.
 </p>
 
 ## Key Features
 
 - True Wayland `Argb8888` transparency with Transparent / Wallpaper / Color modes and a live in-app Settings modal.
-- YouTube Music & SoundCloud progressive streaming via `yt-dlp --lazy-playlist`, an instant startup track cache, and background stream pre-warming.
+- YouTube, YouTube Music & SoundCloud progressive streaming via `yt-dlp --lazy-playlist`, resilient YouTube / YouTube Music search fallback (handling long mixtapes and punctuated titles automatically), an instant startup track cache, and background stream pre-warming.
+- **Shuffle** for Favorites & Playlists: transport bar toggle, `S` keyboard shortcut, and one-click Shuffle buttons on Favorites and every Playlist card, using a zero-crate Fisher-Yates index order that preserves visible list order and works with Repeat One / Repeat All.
 - Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, and file deletion.
 - Automatic TikTok sound import to persistent MP3 storage, inline rename, and a fallback resolver for download-disabled links.
 - Stackable, collapsible playlists; `GP1:` sharing that matches local files by size and fingerprint without exposing paths; zero-auth Spotify playlist and album porting with scored YouTube → SoundCloud matching.
@@ -59,17 +60,15 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 2. Under **Rich Presence → Art Assets**, upload `linux_rust/assets/flyplayer_icon.png` with the asset key `flyplayer_icon`.
 3. Override `discord_client_id` in `config.config` or **Settings → Discord App ID** with your Application ID; keep `discord_rpc = true` and `discord_rpc_icon_key = flyplayer_icon` in the config. A blank ID restores the built-in default.
 
-The icon file is currently missing from `linux_rust/assets/`; add it at the path above for the README image and Discord upload.
-
 ## Performance Benchmarks
 
 | Implementation | RSS | Private_Dirty | Idle CPU |
 | --- | ---: | ---: | ---: |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — |
-| FlyPlayer v1.0.4 (Rust + Slint, clean XDG) | 55,052 kB (53.76 MB) | 16,992 kB (16.59 MB) | 0.00% |
+| FlyPlayer v1.0.5 (Rust + Slint, clean XDG) | 55,144 kB (53.85 MB) | — | 0.00% |
 | FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% |
 
-FlyPlayer RSS values are medians from 2026-12-07; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback and cache state.
+FlyPlayer v1.0.5 clean-XDG RSS (53.85 MB, 0.00% idle CPU) and 130 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-08; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback and cache state.
 
 ## License
 
