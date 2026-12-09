@@ -19,3 +19,15 @@ screenshots/
 v3_phase3_preview.png
 *.log
 *.part
+
+# Android build outputs and signing keys
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/*.apk
+*.keystore
+*.jks
+
+# Keep Android documentation screenshots available for tracking
+!android/screenshots/

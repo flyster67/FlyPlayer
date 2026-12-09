@@ -3,25 +3,28 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (53.85 MB clean-XDG RSS, 0.00% idle CPU) open-source Linux/Wayland frosted-glass music player built with Rust, Slint, and libmpv.
+  A minimalist, ultra-low-RAM (53.75 MB clean-XDG RSS, 0.00% idle CPU) open-source Linux/Wayland frosted-glass music player built with Rust, Slint, and libmpv.
 </p>
 
 ## Key Features
 
 - True Wayland `Argb8888` transparency with Transparent / Wallpaper / Color modes and a live in-app Settings modal.
-- YouTube, YouTube Music & SoundCloud progressive streaming via `yt-dlp --lazy-playlist`, resilient YouTube / YouTube Music search fallback (handling long mixtapes and punctuated titles automatically), an instant startup track cache, and background stream pre-warming.
+- YouTube, YouTube Music & SoundCloud progressive streaming via `yt-dlp --lazy-playlist`, an instant startup track cache, and background stream pre-warming.
+- Fast direct YouTube InnerTube search (~400–650 ms) with automatic `ytInitialData` HTML and `yt-dlp` fallbacks, normalized query caching, and optimized `yt-dlp` flags.
+- Automatic Hebrew/RTL detection and right-to-left alignment in the search bar and track rows.
 - **Shuffle** for Favorites & Playlists: transport bar toggle, `S` keyboard shortcut, and one-click Shuffle buttons on Favorites and every Playlist card, using a zero-crate Fisher-Yates index order that preserves visible list order and works with Repeat One / Repeat All.
 - Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, and file deletion.
 - Automatic TikTok sound import to persistent MP3 storage, inline rename, and a fallback resolver for download-disabled links.
 - Stackable, collapsible playlists; `GP1:` sharing that matches local files by size and fingerprint without exposing paths; zero-auth Spotify playlist and album porting with scored YouTube → SoundCloud matching.
 - Linux Discord Rich Presence without an additional RPC crate, with live progress timestamps, privacy toggles, and clickable YouTube/SoundCloud links.
 
-## Downloads (Windows & Linux)
+## Downloads (Windows, Linux & Android)
 
 See [GitHub Releases](https://github.com/flyster67/FlyPlayer/releases).
 
 - **Windows 10/11 (64-bit), manual download:** Download [FlyPlayer-windows-x86_64.zip](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-windows-x86_64.zip), extract it, and double-click `flyplayer.exe`.
 - **Linux:** Build from source using the instructions below.
+- **Android APK:** Download [FlyPlayer.apk](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer.apk); see the [Android guide](android/README.md) for installation, the fallback APK, and screenshots.
 
 ### Windows Quick Install (1-Line PowerShell)
 
@@ -62,13 +65,17 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 
 ## Performance Benchmarks
 
-| Implementation | RSS | Private_Dirty | Idle CPU |
-| --- | ---: | ---: | ---: |
-| Original C++/Qt6 baseline | 85.80 MB (reported) | — | — |
-| FlyPlayer v1.0.5 (Rust + Slint, clean XDG) | 55,144 kB (53.85 MB) | — | 0.00% |
-| FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% |
+| Implementation | RSS | Private_Dirty | Idle CPU | Unit tests | Verified |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
+| FlyPlayer v1.0.6 (Rust + Slint, clean XDG) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
+| FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% | — | — |
 
-FlyPlayer v1.0.5 clean-XDG RSS (53.85 MB, 0.00% idle CPU) and 130 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-08; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback and cache state.
+FlyPlayer v1.0.6 clean-XDG RSS (55,036 kB / 53.75 MB, 0.00% idle CPU) and 139 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-09; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback and cache state.
+
+## Contributors
+
+- [@idanknafo](https://github.com/idanknafo) contributed the Android APK port.
 
 ## License
 

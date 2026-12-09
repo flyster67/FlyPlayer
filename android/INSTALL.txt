@@ -1,0 +1,33 @@
+FlyPlayer for Android - install steps (Samsung Galaxy)
+
+1. Turn off Auto Blocker if it is on:
+   Settings > Security and privacy > Auto Blocker > Off
+2. If an older FlyPlayer is installed, you can install over it.
+   Favorites and playlists are kept.
+3. Open My Files and tap FlyPlayer.apk.
+4. If asked, allow "Install unknown apps" for My Files, then tap Install.
+5. Turn Auto Blocker back on. FlyPlayer keeps working.
+6. Open FlyPlayer. Allow "Music and audio" and "Notifications".
+
+FlyPlayer-backup.apk is the same app, built without size optimizations.
+Install it over FlyPlayer.apk only if search or playback fails or the app
+closes on its own. It is larger and a little slower.
+
+The screenshots folder shows how the app should look.
+
+Test checklist:
+- YouTube tab: search a song, tap it, it plays.
+- SoundCloud tab: same. Tracks marked Go+ on SoundCloud are subscriber-only:
+  FlyPlayer shows an error and skips to the next track.
+- Paste a YouTube or SoundCloud link in the search box: it plays.
+- Playlists > Import: paste a Spotify playlist link, a YouTube/SoundCloud
+  playlist link, a GP1 share code from the desktop app, or playlist JSON.
+- Local tab: your phone's songs. "Choose Folder" adds another folder.
+- Heart a song: it shows in Favorites.
+- Lock the screen: controls and album art show on the lock screen.
+- Pull down the Quick Panel: media controls work.
+- Unplug headphones or disconnect earbuds: playback pauses.
+- Swipe the mini player left/right to skip, up to open the full player.
+- In the full player, press Back: it returns to the list.
+- Rotate the phone: music keeps playing.
+- Your home-screen wallpaper shows through the glass, like on the desktop.
