@@ -115,9 +115,7 @@ impl ArtManager {
         let (tx, rx) = mpsc::channel::<(String, bool)>();
         let rx = Arc::new(Mutex::new(rx));
 
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .build();
+        let agent: Arc<std::sync::OnceLock<ureq::Agent>> = Arc::new(std::sync::OnceLock::new());
 
         let mut workers = Vec::with_capacity(WORKER_THREADS);
         for _ in 0..WORKER_THREADS {
@@ -126,7 +124,7 @@ impl ArtManager {
             let in_flight_ref = Arc::clone(&in_flight);
             let on_art_ref = Arc::clone(&on_art);
             let cache_dir_ref = cache_dir.clone();
-            let agent_ref = agent.clone();
+            let agent_ref = Arc::clone(&agent);
 
             workers.push(
                 std::thread::Builder::new()
@@ -141,9 +139,15 @@ impl ArtManager {
 
                         let result =
                             load_from_disk(&cache_dir_ref, &url, include_cover).or_else(|| {
-                                let bytes = download_bytes(&agent_ref, &url)?;
+                                let agent = agent_ref.get_or_init(|| {
+                                    ureq::AgentBuilder::new()
+                                        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+                                        .build()
+                                });
+                                let bytes = download_bytes(agent, &url)?;
                                 let decoded = process_image_bytes(&bytes).ok();
                                 drop(bytes);
+                                crate::types::trim_allocator();
                                 let decoded = decoded?;
                                 save_to_disk(&cache_dir_ref, &url, &decoded.thumb, &decoded.cover);
                                 Some(result_from_images(

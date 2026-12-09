@@ -2,6 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) fn trim_allocator() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {}
+}
+
 pub(crate) fn hide_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(cmd, 0x08000000); // CREATE_NO_WINDOW

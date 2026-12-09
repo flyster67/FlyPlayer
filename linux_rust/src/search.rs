@@ -2,6 +2,7 @@
 
 use crate::types::{hide_window, SourceMode, Track};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +15,11 @@ const MAX_CACHED_PAGES: usize = 25;
 const STREAM_FIRST_INDIVIDUAL: usize = 3;
 const BATCH_MAX_TRACKS: usize = 5;
 const BATCH_FLUSH_MS: u64 = 50;
+const MAX_INNERTUBE_BYTES: u64 = 2 * 1024 * 1024;
+const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
+const YOUTUBE_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const INNERTUBE_CLIENT_VERSION: &str = "2.20250101.00.00";
+const YOUTUBE_SEARCH_PARAMS: &str = "EgIQAQ==";
 
 #[derive(Debug, Clone)]
 pub enum SearchEvent {
@@ -35,6 +41,54 @@ pub enum SearchEvent {
 }
 
 type PageKey = (SourceMode, String, usize, usize);
+type ContinuationEntry = (String, usize, String);
+type ContinuationStore = Arc<Mutex<Vec<ContinuationEntry>>>;
+
+/// Canonical form used for in-memory search page cache keys.
+pub fn normalize_cache_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_strong_rtl(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0590}'..='\u{05FF}'
+            | '\u{FB1D}'..='\u{FB4F}'
+            | '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    )
+}
+
+fn first_strong_rtl(s: &str) -> Option<bool> {
+    for ch in s.chars() {
+        if is_strong_rtl(ch) {
+            return Some(true);
+        }
+        if ch.is_alphabetic() {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// Returns true when the first strong directional character is RTL.
+pub fn is_rtl_text(s: &str) -> bool {
+    first_strong_rtl(s).unwrap_or(false)
+}
+
+/// Returns true when the title, or the artist when the title is neutral, is RTL.
+pub fn is_rtl_track(title: &str, artist: &str) -> bool {
+    first_strong_rtl(title)
+        .or_else(|| first_strong_rtl(artist))
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone)]
 struct CachedPage {
@@ -79,6 +133,8 @@ pub struct SearchManager {
     has_more: Arc<AtomicBool>,
     active_child: Arc<Mutex<Option<Child>>>,
     cache: Arc<Mutex<PageLruCache>>,
+    continuations: ContinuationStore,
+    http_agent: Arc<std::sync::OnceLock<ureq::Agent>>,
     last_query: String,
     last_source: SourceMode,
     last_end: usize,
@@ -104,6 +160,8 @@ impl SearchManager {
             has_more: Arc::new(AtomicBool::new(false)),
             active_child: Arc::new(Mutex::new(None)),
             cache: Arc::new(Mutex::new(PageLruCache::new(MAX_CACHED_PAGES))),
+            continuations: Arc::new(Mutex::new(Vec::new())),
+            http_agent: Arc::new(std::sync::OnceLock::new()),
             last_query: String::new(),
             last_source: SourceMode::YouTube,
             last_end: 0,
@@ -191,7 +249,8 @@ impl SearchManager {
         replace_first: bool,
         on_event: Arc<dyn Fn(SearchEvent) + Send + Sync>,
     ) {
-        let cache_key = (source, query.clone(), start, end);
+        let norm_query = normalize_cache_query(&query);
+        let cache_key = (source, norm_query.clone(), start, end);
         if let Some(cached) = self.cache.lock().ok().and_then(|mut c| c.get(&cache_key)) {
             self.loading.store(false, Ordering::SeqCst);
             self.has_more.store(cached.has_more, Ordering::SeqCst);
@@ -219,9 +278,78 @@ impl SearchManager {
         let has_more_ref = Arc::clone(&self.has_more);
         let child_ref = Arc::clone(&self.active_child);
         let cache_ref = Arc::clone(&self.cache);
+        let continuations_ref = Arc::clone(&self.continuations);
+        let http_agent_ref = Arc::clone(&self.http_agent);
         let source_str = source.as_str().to_string();
 
         thread::spawn(move || {
+            if source == SourceMode::YouTube && !is_http_url(&query) {
+                let agent = http_agent_ref.get_or_init(|| {
+                    ureq::AgentBuilder::new()
+                        .timeout_connect(Duration::from_secs(4))
+                        .timeout_read(Duration::from_secs(5))
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                });
+                match try_direct_youtube_search(
+                    agent,
+                    &query,
+                    &norm_query,
+                    start,
+                    gen,
+                    &gen_ref,
+                    &continuations_ref,
+                ) {
+                    DirectSearchOutcome::Stale => return,
+                    DirectSearchOutcome::Fallback => {}
+                    DirectSearchOutcome::Success {
+                        tracks,
+                        next_token,
+                    } => {
+                        if gen_ref.load(Ordering::SeqCst) != gen {
+                            crate::types::trim_allocator();
+                            return;
+                        }
+                        let has_continuation = next_token.is_some();
+                        if let Some(token) = next_token {
+                            store_continuation(
+                                &continuations_ref,
+                                &norm_query,
+                                end + 1,
+                                token,
+                            );
+                        }
+                        let has_more = has_continuation || tracks.len() >= PAGE_SIZE;
+
+                        on_event(SearchEvent::Tracks {
+                            gen,
+                            tracks: tracks.clone(),
+                            replace: replace_first,
+                            has_more,
+                        });
+
+                        if let Ok(mut cache) = cache_ref.lock() {
+                            cache.insert(
+                                cache_key.clone(),
+                                CachedPage {
+                                    tracks: tracks.clone(),
+                                    has_more,
+                                },
+                            );
+                        }
+
+                        loading_ref.store(false, Ordering::SeqCst);
+                        has_more_ref.store(has_more, Ordering::SeqCst);
+                        on_event(SearchEvent::Finished {
+                            gen,
+                            total: tracks.len(),
+                            has_more,
+                        });
+                        return;
+                    }
+                }
+            }
+
             let tracks = match run_yt_dlp_stage(
                 gen,
                 &query,
@@ -292,6 +420,7 @@ fn run_yt_dlp_stage(
     let tracks = run_yt_dlp_target(
         gen,
         &primary_target,
+        source,
         source_str,
         start,
         end,
@@ -314,6 +443,7 @@ fn run_yt_dlp_stage(
         let tracks = run_yt_dlp_target(
             gen,
             &fallback_target,
+            source,
             source_str,
             start,
             end,
@@ -334,6 +464,7 @@ fn run_yt_dlp_stage(
     run_yt_dlp_target(
         gen,
         &music_target,
+        source,
         source_str,
         start,
         end,
@@ -348,6 +479,7 @@ fn run_yt_dlp_stage(
 fn run_yt_dlp_target(
     gen: u64,
     target: &str,
+    source: SourceMode,
     source_str: &str,
     start: usize,
     end: usize,
@@ -356,28 +488,40 @@ fn run_yt_dlp_target(
     child_ref: &Arc<Mutex<Option<Child>>>,
     on_event: &Arc<dyn Fn(SearchEvent) + Send + Sync>,
 ) -> Result<Vec<Track>, Option<String>> {
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        return Err(None);
+    }
+
     let start_s = start.to_string();
     let end_s = end.to_string();
 
     let mut cmd = Command::new("yt-dlp");
     hide_window(&mut cmd);
-    cmd.env("PYTHONUNBUFFERED", "1")
-        .args([
-            "--lazy-playlist",
-            "--flat-playlist",
-            "-j",
-            "--no-warnings",
-            "--socket-timeout",
-            "10",
-            "--playlist-start",
-            &start_s,
-            "--playlist-end",
-            &end_s,
-            &target,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.env("PYTHONUNBUFFERED", "1").args([
+        "--no-config",
+        "--lazy-playlist",
+        "--flat-playlist",
+        "-j",
+        "--no-warnings",
+        "--ignore-errors",
+        "--skip-download",
+        "--no-check-formats",
+        "--socket-timeout",
+        "10",
+    ]);
+    if source == SourceMode::YouTube {
+        cmd.args(["--extractor-args", "youtube:skip=dash,hls,translated_subs"]);
+    }
+    cmd.args([
+        "--playlist-start",
+        &start_s,
+        "--playlist-end",
+        &end_s,
+        target,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -391,11 +535,20 @@ fn run_yt_dlp_target(
     let stderr = child.stderr.take();
 
     if let Ok(mut guard) = child_ref.lock() {
+        if gen_ref.load(Ordering::SeqCst) != gen {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(None);
+        }
         if let Some(mut old) = guard.take() {
             let _ = old.kill();
             let _ = old.wait();
         }
         *guard = Some(child);
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Some("yt-dlp process lock unavailable".to_string()));
     }
 
     let (tx, rx) = mpsc::channel::<Track>();
@@ -506,6 +659,8 @@ fn run_yt_dlp_target(
         .and_then(|mut g| g.take())
         .and_then(|mut c| c.wait().ok());
 
+    crate::types::trim_allocator();
+
     if gen_ref.load(Ordering::SeqCst) != gen {
         return Err(None);
     }
@@ -581,6 +736,501 @@ fn build_youtube_music_search_url(query: &str) -> String {
         "https://music.youtube.com/search?q={}",
         percent_encode_query(query)
     )
+}
+
+enum DirectSearchOutcome {
+    Success {
+        tracks: Vec<Track>,
+        next_token: Option<String>,
+    },
+    Fallback,
+    Stale,
+}
+
+enum HttpSearchOutcome {
+    Success {
+        tracks: Vec<Track>,
+        next_token: Option<String>,
+    },
+    Failed,
+    Stale,
+}
+
+fn innertube_query_body(query: &str) -> String {
+    serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": INNERTUBE_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "query": query,
+        "params": YOUTUBE_SEARCH_PARAMS
+    })
+    .to_string()
+}
+
+fn innertube_continuation_body(token: &str) -> String {
+    serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": INNERTUBE_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "continuation": token
+    })
+    .to_string()
+}
+
+fn read_bounded_response(response: ureq::Response) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_INNERTUBE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_INNERTUBE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
+fn fetch_innertube_page(
+    agent: &ureq::Agent,
+    body: &str,
+    gen: u64,
+    gen_ref: &Arc<AtomicU64>,
+) -> HttpSearchOutcome {
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        crate::types::trim_allocator();
+        return HttpSearchOutcome::Stale;
+    }
+
+    let response = match agent
+        .post(INNERTUBE_SEARCH_URL)
+        .set("Content-Type", "application/json")
+        .set("User-Agent", YOUTUBE_USER_AGENT)
+        .set("Origin", "https://www.youtube.com")
+        .set("Referer", "https://www.youtube.com/")
+        .send_string(body)
+    {
+        Ok(response) => response,
+        Err(_) => return HttpSearchOutcome::Failed,
+    };
+
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        crate::types::trim_allocator();
+        return HttpSearchOutcome::Stale;
+    }
+
+    let buf = match read_bounded_response(response) {
+        Some(buf) => buf,
+        None => return HttpSearchOutcome::Failed,
+    };
+
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        drop(buf);
+        crate::types::trim_allocator();
+        return HttpSearchOutcome::Stale;
+    }
+
+    let parsed = parse_innertube_search_json(&buf, PAGE_SIZE);
+    drop(buf);
+    crate::types::trim_allocator();
+
+    match parsed {
+        Some((tracks, next_token)) if !tracks.is_empty() => HttpSearchOutcome::Success {
+            tracks,
+            next_token,
+        },
+        _ => HttpSearchOutcome::Failed,
+    }
+}
+
+fn fetch_html_search_page(
+    agent: &ureq::Agent,
+    query: &str,
+    gen: u64,
+    gen_ref: &Arc<AtomicU64>,
+) -> HttpSearchOutcome {
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        crate::types::trim_allocator();
+        return HttpSearchOutcome::Stale;
+    }
+
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}&sp=EgIQAQ%253D%253D",
+        percent_encode_query(query)
+    );
+    let response = match agent
+        .get(&url)
+        .set("User-Agent", YOUTUBE_USER_AGENT)
+        .set("Origin", "https://www.youtube.com")
+        .set("Referer", "https://www.youtube.com/")
+        .call()
+    {
+        Ok(response) => response,
+        Err(_) => return HttpSearchOutcome::Failed,
+    };
+
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        crate::types::trim_allocator();
+        return HttpSearchOutcome::Stale;
+    }
+
+    let buf = match read_bounded_response(response) {
+        Some(buf) => buf,
+        None => return HttpSearchOutcome::Failed,
+    };
+
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        drop(buf);
+        crate::types::trim_allocator();
+        return HttpSearchOutcome::Stale;
+    }
+
+    let parsed = {
+        let html = String::from_utf8_lossy(&buf);
+        extract_yt_initial_data_json(&html)
+            .and_then(|json| parse_innertube_search_json(json.as_bytes(), PAGE_SIZE))
+    };
+    drop(buf);
+    crate::types::trim_allocator();
+
+    match parsed {
+        Some((tracks, next_token)) if !tracks.is_empty() => HttpSearchOutcome::Success {
+            tracks,
+            next_token,
+        },
+        _ => HttpSearchOutcome::Failed,
+    }
+}
+
+fn lookup_continuation(
+    continuations: &ContinuationStore,
+    norm_query: &str,
+    start: usize,
+) -> Option<String> {
+    let guard = continuations.lock().ok()?;
+    guard
+        .iter()
+        .find(|(query, page_start, _)| query == norm_query && *page_start == start)
+        .map(|(_, _, token)| token.clone())
+}
+
+fn store_continuation(
+    continuations: &ContinuationStore,
+    norm_query: &str,
+    start: usize,
+    token: String,
+) {
+    if token.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = continuations.lock() {
+        guard.retain(|(query, page_start, _)| !(query == norm_query && *page_start == start));
+        while guard.len() >= MAX_CACHED_PAGES {
+            guard.remove(0);
+        }
+        guard.push((norm_query.to_string(), start, token));
+    }
+}
+
+fn try_direct_youtube_search(
+    agent: &ureq::Agent,
+    query: &str,
+    norm_query: &str,
+    start: usize,
+    gen: u64,
+    gen_ref: &Arc<AtomicU64>,
+    continuations: &ContinuationStore,
+) -> DirectSearchOutcome {
+    if start == 1 {
+        let body = innertube_query_body(query);
+        match fetch_innertube_page(agent, &body, gen, gen_ref) {
+            HttpSearchOutcome::Success {
+                tracks,
+                next_token,
+            } => {
+                return DirectSearchOutcome::Success {
+                    tracks,
+                    next_token,
+                };
+            }
+            HttpSearchOutcome::Stale => return DirectSearchOutcome::Stale,
+            HttpSearchOutcome::Failed => {}
+        }
+
+        match fetch_html_search_page(agent, query, gen, gen_ref) {
+            HttpSearchOutcome::Success {
+                tracks,
+                next_token,
+            } => DirectSearchOutcome::Success {
+                tracks,
+                next_token,
+            },
+            HttpSearchOutcome::Stale => DirectSearchOutcome::Stale,
+            HttpSearchOutcome::Failed => DirectSearchOutcome::Fallback,
+        }
+    } else {
+        let Some(token) = lookup_continuation(continuations, norm_query, start) else {
+            return DirectSearchOutcome::Fallback;
+        };
+        let body = innertube_continuation_body(&token);
+        match fetch_innertube_page(agent, &body, gen, gen_ref) {
+            HttpSearchOutcome::Success {
+                tracks,
+                next_token,
+            } => DirectSearchOutcome::Success {
+                tracks,
+                next_token,
+            },
+            HttpSearchOutcome::Stale => DirectSearchOutcome::Stale,
+            HttpSearchOutcome::Failed => DirectSearchOutcome::Fallback,
+        }
+    }
+}
+
+fn parse_duration_text(text: &str) -> i32 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut total: i64 = 0;
+    for part in trimmed.split(':') {
+        let part = part.trim();
+        if part.is_empty() {
+            return 0;
+        }
+        let Ok(value) = part.parse::<i64>() else {
+            return 0;
+        };
+        if value < 0 {
+            return 0;
+        }
+        total = total.saturating_mul(60).saturating_add(value);
+    }
+    total.min(i32::MAX as i64) as i32
+}
+
+fn text_content(value: &Value) -> Option<String> {
+    if let Some(text) = value.get("simpleText").and_then(Value::as_str) {
+        let text = text.trim();
+        if !text.is_empty() {
+            return Some(text.to_string());
+        }
+    }
+
+    let runs = value.get("runs").and_then(Value::as_array)?;
+    let mut out = String::new();
+    for run in runs {
+        if let Some(text) = run.get("text").and_then(Value::as_str) {
+            out.push_str(text);
+        }
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.to_string())
+    }
+}
+
+fn extract_continuation_item_token(item: &Value) -> Option<String> {
+    let token = item
+        .pointer("/continuationEndpoint/continuationCommand/token")
+        .and_then(Value::as_str)?
+        .trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn extract_section_list_token(section_list: &Value) -> Option<String> {
+    let continuations = section_list.get("continuations").and_then(Value::as_array)?;
+    for continuation in continuations {
+        for path in [
+            "/nextContinuationData/continuation",
+            "/continuationCommand/token",
+            "/reloadContinuationData/continuation",
+        ] {
+            if let Some(token) = continuation.pointer(path).and_then(Value::as_str) {
+                let token = token.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+struct InnertubePage {
+    tracks: Vec<Track>,
+    seen: HashSet<String>,
+    max_tracks: usize,
+    next_token: Option<String>,
+}
+
+impl InnertubePage {
+    fn new(max_tracks: usize) -> Self {
+        Self {
+            tracks: Vec::new(),
+            seen: HashSet::new(),
+            max_tracks,
+            next_token: None,
+        }
+    }
+
+    fn collect_items(&mut self, items: &[Value]) {
+        for item in items {
+            if let Some(video) = item.get("videoRenderer") {
+                self.push_video(video);
+            } else if let Some(continuation) = item.get("continuationItemRenderer") {
+                if self.next_token.is_none() {
+                    self.next_token = extract_continuation_item_token(continuation);
+                }
+            } else if let Some(contents) = item
+                .pointer("/itemSectionRenderer/contents")
+                .and_then(Value::as_array)
+            {
+                self.collect_items(contents);
+            }
+        }
+    }
+
+    fn push_video(&mut self, video: &Value) {
+        if self.tracks.len() >= self.max_tracks || video.get("upcomingEventData").is_some() {
+            return;
+        }
+        let Some(video_id) = video.get("videoId").and_then(Value::as_str).map(str::trim) else {
+            return;
+        };
+        if !is_youtube_video_id(video_id) {
+            return;
+        }
+        let Some(title) = video.get("title").and_then(text_content) else {
+            return;
+        };
+        let video_id = video_id.to_string();
+        if !self.seen.insert(video_id.clone()) {
+            return;
+        }
+
+        let artist = ["ownerText", "longBylineText", "shortBylineText"]
+            .iter()
+            .find_map(|key| video.get(*key).and_then(text_content))
+            .unwrap_or_default();
+        let duration = video
+            .get("lengthText")
+            .and_then(text_content)
+            .map(|text| parse_duration_text(&text))
+            .unwrap_or(0);
+
+        self.tracks.push(Track {
+            url: format!("https://www.youtube.com/watch?v={video_id}"),
+            art_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+            id: video_id,
+            title,
+            artist,
+            duration,
+            source: SourceMode::YouTube.as_str().to_string(),
+        });
+    }
+}
+
+fn parse_innertube_search_value(
+    value: &Value,
+    max_tracks: usize,
+) -> Option<(Vec<Track>, Option<String>)> {
+    let mut page = InnertubePage::new(max_tracks);
+
+    if let Some(section_list) = value.pointer(
+        "/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer",
+    ) {
+        if let Some(contents) = section_list.get("contents").and_then(Value::as_array) {
+            page.collect_items(contents);
+        }
+        if page.next_token.is_none() {
+            page.next_token = extract_section_list_token(section_list);
+        }
+    }
+
+    if let Some(commands) = value
+        .get("onResponseReceivedCommands")
+        .and_then(Value::as_array)
+    {
+        for command in commands {
+            if let Some(items) = command
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .and_then(Value::as_array)
+            {
+                page.collect_items(items);
+            }
+        }
+    }
+
+    if page.tracks.is_empty() {
+        None
+    } else {
+        Some((page.tracks, page.next_token))
+    }
+}
+
+fn parse_innertube_search_json(
+    bytes: &[u8],
+    max_tracks: usize,
+) -> Option<(Vec<Track>, Option<String>)> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    parse_innertube_search_value(&value, max_tracks)
+}
+
+fn extract_yt_initial_data_json(html: &str) -> Option<&str> {
+    const MARKER: &str = "ytInitialData";
+    let marker_idx = html.find(MARKER)?;
+    let after_marker = &html[marker_idx + MARKER.len()..];
+    let brace_offset = after_marker.find('{')?;
+    let candidate = &html[marker_idx + MARKER.len() + brace_offset..];
+    let bytes = candidate.as_bytes();
+
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&candidate[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub fn format_yt_dlp_error(code: Option<i32>, stderr: &str) -> String {
@@ -1107,5 +1757,242 @@ mod tests {
             "url": "https://www.youtube.com/channel/UC1234567890"
         }"#;
         assert!(parse_track_json(multi_video_no_watch, "YouTube").is_none());
+    }
+
+    #[test]
+    fn normalizes_cache_queries_ascii_only() {
+        assert_eq!(
+            normalize_cache_query("  Lo-Fi   BEATS\t\n עברית  "),
+            "lo-fi beats עברית"
+        );
+        assert_eq!(normalize_cache_query("ÄÖÜ ABC"), "ÄÖÜ abc");
+        assert_eq!(normalize_cache_query("   "), "");
+    }
+
+    #[test]
+    fn detects_rtl_direction_from_first_strong_char() {
+        assert!(is_rtl_text("עומר אדם 2025"));
+        assert!(is_rtl_text("🔥 עומר אדם"));
+        assert!(is_rtl_text("مرحبا 123"));
+        assert!(!is_rtl_text("Daft Punk"));
+        assert!(!is_rtl_text("🔥 123 !!!"));
+        assert!(!is_rtl_text("Привет"));
+        assert!(!is_rtl_text(""));
+        assert!(is_rtl_track("", "עומר אדם"));
+        assert!(is_rtl_track("🔥 עומר אדם", "Omer Adam"));
+        assert!(!is_rtl_track("Daft Punk", "דאפט פאנק"));
+        assert!(!is_rtl_track("", ""));
+    }
+
+    #[test]
+    fn parses_duration_labels() {
+        assert_eq!(parse_duration_text("3:45"), 225);
+        assert_eq!(parse_duration_text("1:02:03"), 3723);
+        assert_eq!(parse_duration_text("0:07"), 7);
+        assert_eq!(parse_duration_text("42"), 42);
+        assert_eq!(parse_duration_text("LIVE"), 0);
+        assert_eq!(parse_duration_text(""), 0);
+    }
+
+    #[test]
+    fn parses_innertube_page_one_and_rejects_non_video_items() {
+        let json = r#"{
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "itemSectionRenderer": {
+                                        "contents": [
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "dQw4w9WgXcQ",
+                                                    "title": {"runs": [{"text": "Never "}, {"text": "Gonna"}]},
+                                                    "ownerText": {"runs": [{"text": "Rick Astley"}]},
+                                                    "lengthText": {"simpleText": "3:45"}
+                                                }
+                                            },
+                                            {"channelRenderer": {"channelId": "UC1234567890"}},
+                                            {"playlistRenderer": {"playlistId": "PL123"}},
+                                            {"reelShelfRenderer": {}},
+                                            {"lockupViewModel": {}},
+                                            {"gridShelfViewModel": {}},
+                                            {"shelfRenderer": {}},
+                                            {"adSlotRenderer": {}},
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "upcoming001",
+                                                    "title": {"simpleText": "Upcoming"},
+                                                    "upcomingEventData": {}
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "dQw4w9WgXcQ",
+                                                    "title": {"simpleText": "Duplicate"}
+                                                }
+                                            },
+                                            {
+                                                "continuationItemRenderer": {
+                                                    "continuationEndpoint": {
+                                                        "continuationCommand": {"token": "NEXT_TOKEN"}
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+
+        let (tracks, next_token) =
+            parse_innertube_search_json(json.as_bytes(), PAGE_SIZE).expect("valid page");
+        assert_eq!(tracks.len(), 1);
+        let track = &tracks[0];
+        assert_eq!(track.id, "dQw4w9WgXcQ");
+        assert_eq!(track.title, "Never Gonna");
+        assert_eq!(track.artist, "Rick Astley");
+        assert_eq!(track.duration, 225);
+        assert_eq!(track.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(
+            track.art_url,
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        );
+        assert_eq!(track.source, "YouTube");
+        assert_eq!(next_token.as_deref(), Some("NEXT_TOKEN"));
+    }
+
+    #[test]
+    fn parses_innertube_emoji_hebrew_and_missing_durations() {
+        let json = r#"{
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "itemSectionRenderer": {
+                                        "contents": [
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "heb12345678",
+                                                    "title": {"runs": [{"text": "🔥 "}, {"text": "עומר אדם"}]},
+                                                    "longBylineText": {"runs": [{"text": "Omer Adam"}]},
+                                                    "lengthText": {"simpleText": "1:02:03"}
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "nodur123456",
+                                                    "title": {"simpleText": "No Duration"},
+                                                    "shortBylineText": {"runs": [{"text": "Somebody"}]}
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "badid",
+                                                    "title": {"simpleText": "Bad Id"}
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            ],
+                            "continuations": [
+                                {"nextContinuationData": {"continuation": "TOKEN2"}}
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+
+        let (tracks, next_token) =
+            parse_innertube_search_json(json.as_bytes(), PAGE_SIZE).expect("valid page");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "🔥 עומר אדם");
+        assert_eq!(tracks[0].artist, "Omer Adam");
+        assert_eq!(tracks[0].duration, 3723);
+        assert_eq!(tracks[1].title, "No Duration");
+        assert_eq!(tracks[1].artist, "Somebody");
+        assert_eq!(tracks[1].duration, 0);
+        assert_eq!(next_token.as_deref(), Some("TOKEN2"));
+    }
+
+    #[test]
+    fn parses_innertube_continuation_response() {
+        let json = r#"{
+            "onResponseReceivedCommands": [
+                {
+                    "appendContinuationItemsAction": {
+                        "continuationItems": [
+                            {
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "cont1234567",
+                                                "title": {"simpleText": "Continued"},
+                                                "ownerText": {"runs": [{"text": "Artist"}]},
+                                                "lengthText": {"runs": [{"text": "4:05"}]}
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                            {
+                                "continuationItemRenderer": {
+                                    "continuationEndpoint": {
+                                        "continuationCommand": {"token": "CONT_NEXT"}
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+
+        let (tracks, next_token) =
+            parse_innertube_search_json(json.as_bytes(), PAGE_SIZE).expect("valid continuation");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "cont1234567");
+        assert_eq!(tracks[0].title, "Continued");
+        assert_eq!(tracks[0].artist, "Artist");
+        assert_eq!(tracks[0].duration, 245);
+        assert_eq!(next_token.as_deref(), Some("CONT_NEXT"));
+    }
+
+    #[test]
+    fn extracts_yt_initial_data_with_escaped_strings() {
+        let html = r#"<script>var ytInitialData = {"a":"escaped \" quote and } brace","b":{"c":[1,2]},"d":"\\{ still text \\}"};</script>"#;
+        let json = extract_yt_initial_data_json(html).expect("should find initial data");
+        assert_eq!(
+            json,
+            r#"{"a":"escaped \" quote and } brace","b":{"c":[1,2]},"d":"\\{ still text \\}"}"#
+        );
+
+        let window_form = r#"<script>window["ytInitialData"] = {"x":1};</script>"#;
+        assert_eq!(
+            extract_yt_initial_data_json(window_form),
+            Some(r#"{"x":1}"#)
+        );
+
+        assert!(extract_yt_initial_data_json("<html></html>").is_none());
+        assert!(extract_yt_initial_data_json("ytInitialData = nope").is_none());
+        assert!(extract_yt_initial_data_json(r#"var ytInitialData = {"a":"#).is_none());
+    }
+
+    #[test]
+    fn malformed_and_empty_innertube_json_falls_back() {
+        assert!(parse_innertube_search_json(b"", PAGE_SIZE).is_none());
+        assert!(parse_innertube_search_json(b"{not json", PAGE_SIZE).is_none());
+        assert!(parse_innertube_search_json(br#"{"contents":{}}"#, PAGE_SIZE).is_none());
+        assert!(parse_innertube_search_json(br#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"channelRenderer":{}}]}}]}}}}}"#, PAGE_SIZE).is_none());
     }
 }

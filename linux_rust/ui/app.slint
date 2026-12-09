@@ -12,6 +12,7 @@ export struct TrackItem {
     is-favorite: bool,
     is-mp4: bool,
     can-rename: bool,
+    is-rtl: bool,
 }
 
 export struct PlaylistCardItem {
@@ -159,6 +160,7 @@ component TrackRow inherits Rectangle {
 
                 Text {
                     text: root.track.title;
+                    horizontal-alignment: root.track.is-rtl ? right : left;
                     color: root.is-playing-row ? Theme.accent-color : #FFFFFF;
                     font-size: 13px;
                     font-weight: 600;
@@ -166,6 +168,7 @@ component TrackRow inherits Rectangle {
                 }
                 Text {
                     text: root.track.artist;
+                    horizontal-alignment: root.track.is-rtl ? right : left;
                     color: Theme.border-color.with-alpha(0.66);
                     font-size: 11.5px;
                     overflow: elide;
@@ -354,6 +357,7 @@ export component AppWindow inherits Window {
     // App state properties
     in-out property <int> active-source: 0; // 0:YT, 1:SC, 2:Local, 3:Fav, 4:Playlists
     in-out property <string> search-query: "";
+    in-out property <bool> search-is-rtl: false;
     in-out property <string> status-text: "Ready";
     in-out property <bool> status-is-error: false;
     in-out property <bool> show-retry: false;
@@ -842,12 +846,29 @@ export component AppWindow inherits Window {
                                         padding-right: 8px;
                                         spacing: 8px;
 
-                                        Path {
+                                        if !root.search-is-rtl : Path {
                                             width: 14px; height: 14px;
                                             y: (parent.height - self.height) / 2;
                                             viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
                                             fill: Theme.border-color.with-alpha(0.5);
                                             commands: "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
+                                        }
+
+                                        if root.search-is-rtl && root.search-query != "" : GlassButton {
+                                            width: 22px; height: 22px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 11px;
+                                            clicked => {
+                                                root.search-query = "";
+                                                root.search-is-rtl = false;
+                                                root.search-changed("");
+                                            }
+                                            Path {
+                                                width: 11px; height: 11px;
+                                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                fill: Theme.border-color.with-alpha(0.75);
+                                                commands: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
+                                            }
                                         }
 
                                         Rectangle {
@@ -868,6 +889,7 @@ export component AppWindow inherits Window {
                                                 text <=> root.search-query;
                                                 color: #FFFFFF;
                                                 font-size: 13px;
+                                                horizontal-alignment: root.search-is-rtl ? right : left;
                                                 vertical-alignment: center;
                                                 single-line: true;
                                                 width: parent.width;
@@ -880,12 +902,21 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        if root.search-query != "" : GlassButton {
+                                        if root.search-is-rtl : Path {
+                                            width: 14px; height: 14px;
+                                            y: (parent.height - self.height) / 2;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                            fill: Theme.border-color.with-alpha(0.5);
+                                            commands: "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
+                                        }
+
+                                        if !root.search-is-rtl && root.search-query != "" : GlassButton {
                                             width: 22px; height: 22px;
                                             y: (parent.height - self.height) / 2;
                                             border-radius: 11px;
                                             clicked => {
                                                 root.search-query = "";
+                                                root.search-is-rtl = false;
                                                 root.search-changed("");
                                             }
                                             Path {

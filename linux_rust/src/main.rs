@@ -38,7 +38,8 @@ use crate::playlist_share::ExtractedPlaylist;
 use crate::search::{SearchEvent, SearchManager};
 use crate::storage::Storage;
 use crate::types::{
-    format_duration, hide_window, Playlist, RepeatMode, ShuffleState, SourceMode, Track,
+    format_duration, hide_window, trim_allocator, Playlist, RepeatMode, ShuffleState, SourceMode,
+    Track,
 };
 
 slint::include_modules!();
@@ -77,16 +78,6 @@ struct AppState {
     volume_dirty: bool,
     latest_release_url: Option<String>,
 }
-
-#[cfg(target_os = "linux")]
-fn trim_allocator() {
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn trim_allocator() {}
 
 fn rgba_to_slint_image(rgba: &[u8], w: u32, h: u32) -> Image {
     let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba, w, h);
@@ -230,6 +221,7 @@ fn track_to_item(
         is_favorite: is_fav,
         is_mp4: t.url.to_ascii_lowercase().ends_with(".mp4"),
         can_rename: is_local_track_source(&t.source),
+        is_rtl: search::is_rtl_track(&t.title, &t.artist),
     }
 }
 
@@ -690,6 +682,7 @@ fn make_search_callback(
                         total,
                         has_more,
                     } => {
+                        trim_allocator();
                         if gen != state.search_gen {
                             return;
                         }
@@ -711,6 +704,7 @@ fn make_search_callback(
                         }
                     }
                     SearchEvent::Failed { gen, error } => {
+                        trim_allocator();
                         if gen != state.search_gen {
                             return;
                         }
@@ -1216,6 +1210,7 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let q = text.to_string();
+                ui.set_search_is_rtl(search::is_rtl_text(&q));
                 if matches!(s.active_source, SourceMode::Local | SourceMode::Favorites | SourceMode::Playlists) {
                     refresh_view_for_source(&mut s, &ui, &q);
                     return;
@@ -1255,6 +1250,7 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let q = text.to_string();
+                ui.set_search_is_rtl(search::is_rtl_text(&q));
                 if matches!(s.active_source, SourceMode::YouTube | SourceMode::SoundCloud) {
                     spawn_search(&mut s, &ui, &q);
                 } else {
@@ -3013,5 +3009,29 @@ mod tests {
         assert_eq!(queue[repeat_idx].id, new_path);
         assert_eq!(queue[repeat_idx].url, new_path);
         assert_eq!(queue[repeat_idx].title, "New Song");
+    }
+
+    #[test]
+    fn search_and_track_rows_follow_rtl_direction() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+
+        for (query, expected) in [
+            ("עומר אדם 2025", true),
+            ("Daft Punk", false),
+            ("", false),
+        ] {
+            ui.set_search_is_rtl(search::is_rtl_text(query));
+            assert_eq!(ui.get_search_is_rtl(), expected);
+        }
+
+        let track = |title: &str, artist: &str| Track {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            ..Track::default()
+        };
+        let art_cache = HashMap::new();
+        assert!(track_to_item(&track("🔥 עומר אדם", "Omer Adam"), false, &art_cache).is_rtl);
+        assert!(!track_to_item(&track("Daft Punk", "דאפט פאנק"), false, &art_cache).is_rtl);
     }
 }

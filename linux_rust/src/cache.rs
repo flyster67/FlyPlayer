@@ -139,6 +139,7 @@ impl TrackCache {
 
     pub fn record_search_results(&mut self, source: SourceMode, query: &str, tracks: &[Track]) {
         let now = now_ts();
+        let query = crate::search::normalize_cache_query(query);
         for (i, track) in tracks.iter().take(SEARCH_KEEP).enumerate() {
             let mut track = track.clone();
             if track.source.is_empty() {
@@ -146,9 +147,9 @@ impl TrackCache {
             }
             let ts = now.saturating_sub(i as u64);
             let entry = self.upsert(&track, ts);
-            entry.last_query = query.to_string();
+            entry.last_query = query.clone();
         }
-        self.prune_query(query, SEARCH_KEEP);
+        self.prune_query(&query, SEARCH_KEEP);
         self.enforce_cap();
     }
 
@@ -210,6 +211,7 @@ impl TrackCache {
     }
 
     fn prune_query(&mut self, query: &str, limit: usize) {
+        let query = crate::search::normalize_cache_query(query);
         let mut count = self
             .entries
             .iter()
