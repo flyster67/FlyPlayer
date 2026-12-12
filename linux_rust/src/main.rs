@@ -9,10 +9,13 @@ mod local;
 mod local_tags;
 mod lyrics;
 mod mp4_extract;
+mod mpris;
 mod mpv_ffi;
 mod playlist_share;
 mod qr;
+mod remote;
 mod search;
+mod smtc;
 mod spotify_port;
 mod storage;
 mod tiktok;
@@ -59,6 +62,10 @@ struct AppState {
     art: ArtManager,
     audio: AudioEngine,
     discord_rpc: discord_rpc::DiscordRpc,
+    remote_status: Arc<std::sync::Mutex<remote::RemoteStatus>>,
+    remote_server: remote::RemoteServer,
+    mpris: mpris::MprisHandle,
+    smtc: smtc::SmtcHandle,
     mp4_extractor: Arc<mp4_extract::Mp4Extractor>,
     tiktok_manager: Arc<tiktok::TiktokManager>,
     downloader: Arc<download::SaveToLocalManager>,
@@ -120,6 +127,13 @@ fn generate_frosted_grain_image() -> Image {
         };
     }
     Image::from_rgba8(pixels)
+}
+
+fn ensure_frosted_grain_image(ui: &AppWindow) {
+    let theme = ui.global::<Theme>();
+    if theme.get_grain_image().size().width == 0 {
+        theme.set_grain_image(generate_frosted_grain_image());
+    }
 }
 
 fn preview_seek(ui: &AppWindow, seconds: f32) {
@@ -192,6 +206,9 @@ fn apply_theme(
     theme.set_accent_color(color_from_rgb(accent));
     theme.set_ambient_color(color_from_rgb(ambient.unwrap_or(accent)));
     theme.set_grain_alpha(cfg.frosted_grain);
+    if cfg.frosted_grain > 0.001 {
+        ensure_frosted_grain_image(ui);
+    }
     theme.set_slider_center_out(cfg.slider_center_out);
 
     if cfg.background_mode == BackgroundMode::Wallpaper {
@@ -378,6 +395,132 @@ fn push_discord_rpc(state: &AppState) {
         show_song: state.config.discord_rpc_show_song,
         icon_key: state.config.discord_rpc_icon_key.clone(),
     });
+}
+
+fn sync_external_media_state(state: &AppState) {
+    push_discord_rpc(state);
+
+    let playing = state.audio.is_playing || state.audio.autoplay_on_load;
+    let status_str = if state.current_track.is_some() && playing {
+        "Playing"
+    } else if state.current_track.is_some() && state.audio.paused {
+        "Paused"
+    } else {
+        "Stopped"
+    };
+
+    let (title, artist, source, art_url, track_id_seed) = match state.current_track.as_ref() {
+        Some(t) => (
+            t.title.clone(),
+            t.artist.clone(),
+            t.source.clone(),
+            if t.art_url.starts_with("http://") || t.art_url.starts_with("https://") {
+                t.art_url.clone()
+            } else {
+                String::new()
+            },
+            t.key(),
+        ),
+        None => (String::new(), String::new(), String::new(), String::new(), String::new()),
+    };
+
+    if let Ok(mut st) = state.remote_status.lock() {
+        st.status = status_str;
+        st.title = title.clone();
+        st.artist = artist.clone();
+        st.source = source;
+        st.position = state.audio.position;
+        st.duration = state.audio.duration;
+    }
+
+    state.mpris.update(mpris::MprisSnapshot {
+        status: status_str,
+        title: title.clone(),
+        artist: artist.clone(),
+        art_url,
+        track_id_seed,
+        duration_us: (state.audio.duration.max(0.0) * 1_000_000.0).round() as i64,
+        position_us: (state.audio.position.max(0.0) * 1_000_000.0).round() as i64,
+        volume: (state.audio.volume as f64 / 100.0).clamp(0.0, 1.0),
+        can_go_next: !state.queue.is_empty() || !state.up_next.is_empty(),
+        can_go_previous: !state.queue.is_empty(),
+        can_play: state.current_track.is_some() || !state.queue.is_empty(),
+        can_pause: state.current_track.is_some(),
+    });
+
+    state.smtc.update(smtc::SmtcSnapshot {
+        status: status_str,
+        title,
+        artist,
+    });
+}
+
+fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::MediaCommand) {
+    match cmd {
+        remote::MediaCommand::Toggle => {
+            if state.current_track.is_none() && !state.queue.is_empty() {
+                let queue_len = state.queue.len();
+                let idx = state.shuffle.current_or_first(queue_len).unwrap_or(0);
+                play_track_at(state, ui, idx);
+            } else {
+                let paused = state.audio.paused;
+                state.audio.toggle_play_pause();
+                ui.set_is_playing(state.audio.is_playing || state.audio.autoplay_on_load);
+                if state.audio.paused != paused {
+                    sync_external_media_state(state);
+                }
+            }
+        }
+        remote::MediaCommand::Play => {
+            if state.current_track.is_none() && !state.queue.is_empty() {
+                let queue_len = state.queue.len();
+                let idx = state.shuffle.current_or_first(queue_len).unwrap_or(0);
+                play_track_at(state, ui, idx);
+            } else if state.audio.paused || !state.audio.is_playing {
+                state.audio.set_paused(false);
+                ui.set_is_playing(true);
+                sync_external_media_state(state);
+            }
+        }
+        remote::MediaCommand::Pause => {
+            if state.current_track.is_some()
+                && (state.audio.is_playing || state.audio.autoplay_on_load)
+            {
+                state.audio.set_paused(true);
+                ui.set_is_playing(false);
+                sync_external_media_state(state);
+            }
+        }
+        remote::MediaCommand::Stop => {
+            state.audio.stop();
+            state.current_track = None;
+            state.playing_index = None;
+            ui.set_playing_index(-1);
+            ui.set_is_playing(false);
+            ui.set_position_sec(0.0);
+            ui.set_position_str("0:00".into());
+            sync_external_media_state(state);
+        }
+        remote::MediaCommand::Next => {
+            if let Some(next_track) = state.up_next.pop_front() {
+                refresh_up_next_ui(state, ui);
+                play_track(state, ui, next_track, None);
+                return;
+            }
+            let current = state.playing_index.or(state.last_main_queue_index);
+            let queue_len = state.queue.len();
+            if let Some(idx) = state.shuffle.manual_next(current, queue_len) {
+                play_track_at(state, ui, idx);
+            }
+        }
+        remote::MediaCommand::Previous => {
+            let current = state.playing_index;
+            let queue_len = state.queue.len();
+            if let Some(idx) = state.shuffle.manual_prev(current, queue_len) {
+                play_track_at(state, ui, idx);
+            }
+        }
+    }
 }
 
 fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, append: bool) {
@@ -831,7 +974,7 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
     }
 
     set_status(ui, &format!("Playing: {}", track.title), false);
-    push_discord_rpc(state);
+    sync_external_media_state(state);
     schedule_next_prewarm(state);
     if ui.get_show_lyrics_drawer() {
         fetch_lyrics_for_current(state, ui);
@@ -1165,14 +1308,37 @@ fn spawn_startup_prefetch(candidates: Vec<Track>) {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // Keep startup worker allocations from raising glibc's retention thresholds.
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 65_536);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 65_536);
+    }
+
+    match remote::parse_cli_args(std::env::args().skip(1)) {
+        remote::CliAction::RunApp => {}
+        remote::CliAction::Remote(req) => std::process::exit(remote::run_cli_remote(req)),
+        remote::CliAction::PrintHelp => {
+            print!("{}", remote::help_text());
+            return;
+        }
+        remote::CliAction::PrintVersion => {
+            println!("FlyPlayer {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        remote::CliAction::Error(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    }
+
     let (config, config_path) = AppConfig::load_or_create();
     let watcher = ConfigWatcher::new(config_path);
     let storage = Storage::new_default();
     let cache = TrackCache::load_default();
 
     let ui = AppWindow::new().expect("Failed to initialize Slint UI");
-    ui.global::<Theme>()
-        .set_grain_image(generate_frosted_grain_image());
     let mut loaded_wallpaper_path = String::new();
     apply_theme(&ui, &config, None, &mut loaded_wallpaper_path);
 
@@ -1188,6 +1354,12 @@ fn main() {
                     match upd {
                         MpvUpdate::Position(pos) => {
                             update_playback_position(&ui, pos);
+                            if let Ok(mut st) = state.remote_status.lock() {
+                                st.position = pos;
+                            }
+                            state
+                                .mpris
+                                .set_position_us((pos.max(0.0) * 1_000_000.0).round() as i64);
                             if ui.get_show_lyrics_drawer() && state.lyrics_synced {
                                 if let Some(idx) =
                                     lyrics::active_line_index(&state.lyrics_lines, pos)
@@ -1206,14 +1378,14 @@ fn main() {
                             ui.set_duration_str(format_duration(dur as i32).into());
                             if let Some(track) = state.current_track.as_mut() {
                                 track.duration = dur.max(0.0) as i32;
-                                push_discord_rpc(&state);
+                                sync_external_media_state(&state);
                             }
                         }
                         MpvUpdate::PlayState(playing) => {
                             ui.set_is_playing(playing);
-                            push_discord_rpc(&state);
+                            sync_external_media_state(&state);
                         }
-                        MpvUpdate::Paused => push_discord_rpc(&state),
+                        MpvUpdate::Paused => sync_external_media_state(&state),
                         MpvUpdate::TrackFinished => {
                             let mode = state.audio.repeat_mode;
                             let queue_len = state.queue.len();
@@ -1237,7 +1409,7 @@ fn main() {
                                         if !state.queue.is_empty() {
                                             set_status(&ui, "Queue finished.", false);
                                         }
-                                        push_discord_rpc(&state);
+                                        sync_external_media_state(&state);
                                     }
                                 }
                             }
@@ -1256,6 +1428,7 @@ fn main() {
                         }
                         MpvUpdate::Shutdown => {
                             ui.set_is_playing(false);
+                            sync_external_media_state(&state);
                         }
                     }
                 }
@@ -1341,9 +1514,32 @@ fn main() {
     }
 
     let settings_draft_folders = config.local_folders.clone();
+    let remote_status = Arc::new(std::sync::Mutex::new(remote::RemoteStatus::default()));
+    let dispatch_media_cmd = {
+        let weak = ui.as_weak();
+        move |cmd: remote::MediaCommand| {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                with_global_state(|rc| {
+                    let mut s = rc.borrow_mut();
+                    handle_media_command(&mut s, &ui, cmd);
+                });
+            });
+        }
+    };
+    let remote_server =
+        remote::RemoteServer::start(Arc::clone(&remote_status), dispatch_media_cmd.clone());
+    let mpris = mpris::MprisHandle::start(dispatch_media_cmd.clone());
+    let _ = ui.show();
+    let smtc = smtc::SmtcHandle::start(dispatch_media_cmd);
 
     let state = Rc::new(RefCell::new(AppState {
         discord_rpc: discord_rpc::DiscordRpc::from_config(&config),
+        remote_status,
+        remote_server,
+        mpris,
+        smtc,
         config,
         watcher,
         storage,
@@ -1450,6 +1646,9 @@ fn main() {
                 flush_dirty_volume(&mut s);
                 let _ = s.cache.save();
                 s.discord_rpc.shutdown();
+                s.remote_server.shutdown();
+                s.mpris.shutdown();
+                s.smtc.shutdown();
             });
             let _ = slint::quit_event_loop();
         });
@@ -1469,6 +1668,9 @@ fn main() {
                 flush_dirty_volume(&mut s);
                 let _ = s.cache.save();
                 s.discord_rpc.shutdown();
+                s.remote_server.shutdown();
+                s.mpris.shutdown();
+                s.smtc.shutdown();
             });
             slint::CloseRequestResponse::HideWindow
         });
@@ -2001,19 +2203,7 @@ fn main() {
         ui.on_play_pause(move || {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
-                let mut s = rc.borrow_mut();
-                if s.current_track.is_none() && !s.queue.is_empty() {
-                    let queue_len = s.queue.len();
-                    let idx = s.shuffle.current_or_first(queue_len).unwrap_or(0);
-                    play_track_at(&mut s, &ui, idx);
-                } else {
-                    let paused = s.audio.paused;
-                    s.audio.toggle_play_pause();
-                    ui.set_is_playing(s.audio.is_playing || s.audio.autoplay_on_load);
-                    if s.audio.paused != paused {
-                        push_discord_rpc(&s);
-                    }
-                }
+                handle_media_command(&mut rc.borrow_mut(), &ui, remote::MediaCommand::Toggle);
             });
         });
     }
@@ -2023,12 +2213,7 @@ fn main() {
         ui.on_prev_track(move || {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
-                let mut s = rc.borrow_mut();
-                let current = s.playing_index;
-                let queue_len = s.queue.len();
-                if let Some(idx) = s.shuffle.manual_prev(current, queue_len) {
-                    play_track_at(&mut s, &ui, idx);
-                }
+                handle_media_command(&mut rc.borrow_mut(), &ui, remote::MediaCommand::Previous);
             });
         });
     }
@@ -2038,17 +2223,7 @@ fn main() {
         ui.on_next_track(move || {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
-                let mut s = rc.borrow_mut();
-                if let Some(next_track) = s.up_next.pop_front() {
-                    refresh_up_next_ui(&s, &ui);
-                    play_track(&mut s, &ui, next_track, None);
-                    return;
-                }
-                let current = s.playing_index.or(s.last_main_queue_index);
-                let queue_len = s.queue.len();
-                if let Some(idx) = s.shuffle.manual_next(current, queue_len) {
-                    play_track_at(&mut s, &ui, idx);
-                }
+                handle_media_command(&mut rc.borrow_mut(), &ui, remote::MediaCommand::Next);
             });
         });
     }
@@ -2120,7 +2295,7 @@ fn main() {
                 s.audio.seek_absolute(ui.get_position_sec() as f64);
                 s.audio.position = ui.get_position_sec() as f64;
                 if (s.audio.position - previous).abs() > 2.0 {
-                    push_discord_rpc(&s);
+                    sync_external_media_state(&s);
                 }
             });
         });
@@ -3230,6 +3405,8 @@ fn main() {
         let weak = ui.as_weak();
         ui.on_open_settings(move || {
             let Some(ui) = weak.upgrade() else { return };
+            // The grain slider previews directly through Theme before settings are saved.
+            ensure_frosted_grain_image(&ui);
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 s.settings_draft_folders = s.config.local_folders.clone();
@@ -3421,6 +3598,9 @@ fn main() {
         let mut s = rc.borrow_mut();
         flush_dirty_volume(&mut s);
         s.discord_rpc.shutdown();
+        s.remote_server.shutdown();
+        s.mpris.shutdown();
+        s.smtc.shutdown();
     });
     run_result.expect("Slint event loop exited with error");
 }
@@ -3470,11 +3650,23 @@ mod tests {
     fn glass_preview_and_cancel_reuse_the_grain_texture() {
         init_test_platform();
         let ui = AppWindow::new().unwrap();
-        let grain = generate_frosted_grain_image();
-        let pixels = grain.to_rgba8().unwrap();
-        ui.global::<Theme>().set_grain_image(grain);
         let saved = AppConfig::default();
         let mut wallpaper = String::new();
+        let disabled = AppConfig {
+            frosted_grain: 0.0,
+            ..saved.clone()
+        };
+        apply_theme(&ui, &disabled, None, &mut wallpaper);
+        assert_eq!(ui.global::<Theme>().get_grain_image().size().width, 0);
+        ensure_frosted_grain_image(&ui);
+        let pixels = ui.global::<Theme>().get_grain_image().to_rgba8().unwrap();
+        assert_eq!((pixels.width(), pixels.height()), (128, 128));
+        let startup_ui = AppWindow::new().unwrap();
+        apply_theme(&startup_ui, &saved, None, &mut String::new());
+        assert_eq!(
+            startup_ui.global::<Theme>().get_grain_image().size().width,
+            128
+        );
         apply_theme(&ui, &saved, None, &mut wallpaper);
         sync_settings_to_ui(&ui, &saved);
 

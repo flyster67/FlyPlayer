@@ -126,9 +126,19 @@ impl AudioEngine {
                 ("demuxer-max-back-bytes", "512KiB"),
                 ("osc", "no"),
                 ("osd-level", "0"),
+                ("load-console", "no"),
                 ("load-osd-console", "no"),
                 ("load-stats-overlay", "no"),
                 ("load-auto-profiles", "no"),
+                ("load-select", "no"),
+                ("load-positioning", "no"),
+                ("load-commands", "no"),
+                ("load-context-menu", "no"),
+                ("config", "no"),
+                ("terminal", "no"),
+                ("input-builtin-bindings", "no"),
+                ("input-default-bindings", "no"),
+                ("input-vo-keyboard", "no"),
                 ("sub-auto", "no"),
                 ("cache-secs", "30"),
             ] {
@@ -201,7 +211,15 @@ impl AudioEngine {
         if self.current_url.is_empty() {
             return;
         }
-        if self.is_playing || self.autoplay_on_load {
+        let pause = self.is_playing || self.autoplay_on_load;
+        self.set_paused(pause);
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.current_url.is_empty() {
+            return;
+        }
+        if paused {
             self.autoplay_on_load = false;
             self.paused = true;
             self.set_pause_flag(true);
