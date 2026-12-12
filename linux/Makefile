@@ -1,8 +1,12 @@
 # Makefile for FlyPlayer Linux (Rust + Slint + libmpv)
 CARGO ?= cargo
+PREFIX ?= $(HOME)/.local
 RUST_DIR = ../linux_rust
 RUST_BIN = $(RUST_DIR)/target/release/flyplayer
 TARGET = flyplayer
+BINDIR = $(PREFIX)/bin
+APPDIR = $(PREFIX)/share/applications
+ICONDIR = $(PREFIX)/share/icons/hicolor/256x256/apps
 
 all: $(TARGET)
 	ln -sf $(TARGET) flyplayer-linux
@@ -12,9 +16,15 @@ $(TARGET):
 	cp -f $(RUST_BIN) $(TARGET)
 
 install: $(TARGET)
-	install -d /usr/local/bin
-	install -m 755 $(TARGET) /usr/local/bin/$(TARGET)
-	ln -sf $(TARGET) /usr/local/bin/flyplayer-linux
+	install -d $(BINDIR) $(APPDIR) $(ICONDIR)
+	install -m 755 $(TARGET) $(BINDIR)/$(TARGET)
+	ln -sf $(TARGET) $(BINDIR)/flyplayer-linux
+	install -m 644 flyplayer.desktop $(APPDIR)/flyplayer.desktop
+	install -m 644 $(RUST_DIR)/assets/flyplayer_icon.png $(ICONDIR)/flyplayer.png
+
+uninstall:
+	rm -f $(BINDIR)/$(TARGET) $(BINDIR)/flyplayer-linux \
+		$(APPDIR)/flyplayer.desktop $(ICONDIR)/flyplayer.png
 
 clean:
 	rm -f $(TARGET) flyplayer-linux
@@ -24,4 +34,4 @@ test: $(TARGET)
 	$(CARGO) test --manifest-path $(RUST_DIR)/Cargo.toml
 	python3 ../measure_runs.py $(CURDIR)/$(TARGET)
 
-.PHONY: all clean install test
+.PHONY: all clean install uninstall test

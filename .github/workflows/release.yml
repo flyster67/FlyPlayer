@@ -127,8 +127,76 @@ jobs:
           path: FlyPlayer-windows-x86_64.zip
           if-no-files-found: error
 
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmpv-dev libfontconfig1-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --manifest-path linux_rust/Cargo.toml
+
+      - name: Build release
+        run: cargo build --release --manifest-path linux_rust/Cargo.toml
+
+      - name: Verify no libdbus/libsystemd linking
+        run: |
+          if ldd linux_rust/target/release/flyplayer | grep -qiE 'libdbus-1|libsystemd'; then
+            echo "ERROR: Unexpected libdbus-1 or libsystemd linkage detected!"
+            ldd linux_rust/target/release/flyplayer
+            exit 1
+          fi
+
+      - name: Package Linux release
+        run: |
+          package_dir="${RUNNER_TEMP}/FlyPlayer-linux-x86_64"
+          mkdir -p "$package_dir"
+          cp linux_rust/target/release/flyplayer "$package_dir/"
+          cp linux/flyplayer.desktop "$package_dir/"
+          cp linux_rust/assets/flyplayer_icon.png "$package_dir/"
+          cp linux/config.config "$package_dir/"
+          cp scripts/install.sh "$package_dir/"
+          chmod +x "$package_dir/flyplayer" "$package_dir/install.sh"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            printf '%s\n' "${GITHUB_REF_NAME}" > "$package_dir/version.txt"
+          else
+            printf '%s\n' "${GITHUB_SHA}" > "$package_dir/version.txt"
+          fi
+          cat > "$package_dir/LINUX_README.txt" <<'EOF'
+          FlyPlayer for Linux (x86_64, Wayland/X11)
+
+          1. Run ./install.sh to install flyplayer to ~/.local/bin, desktop entry, and icon.
+          2. Runtime dependencies: libmpv, yt-dlp, wl-clipboard (wl-copy), optional ffmpeg.
+          3. CLI remote flags: --toggle, --play, --pause, --next, --prev, --stop, --status.
+          4. Your existing ~/.config/flyplayer/config.config is preserved.
+          EOF
+          tar -C "${RUNNER_TEMP}" -czf FlyPlayer-linux-x86_64.tar.gz FlyPlayer-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlyPlayer-linux-x86_64
+          path: FlyPlayer-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: FlyPlayer-windows-x86_64.zip
+          files: |
+            release-assets/FlyPlayer-windows-x86_64.zip
+            release-assets/FlyPlayer-linux-x86_64.tar.gz

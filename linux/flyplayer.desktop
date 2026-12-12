@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FlyPlayer
+GenericName=Music Player
+Comment=Minimalist ultra-low-RAM Wayland frosted-glass music player
+Exec=flyplayer
+Icon=flyplayer
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;audio;player;youtube;soundcloud;wayland;
+StartupNotify=true
+StartupWMClass=flyplayer
