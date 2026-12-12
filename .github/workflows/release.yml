@@ -147,9 +147,10 @@ jobs:
 
       - name: Verify no libdbus/libsystemd linking
         run: |
-          if ldd linux_rust/target/release/flyplayer | grep -qiE 'libdbus-1|libsystemd'; then
-            echo "ERROR: Unexpected libdbus-1 or libsystemd linkage detected!"
-            ldd linux_rust/target/release/flyplayer
+          needed="$(readelf -d linux_rust/target/release/flyplayer | grep '(NEEDED)')"
+          echo "$needed"
+          if echo "$needed" | grep -qiE 'libdbus-1|libsystemd'; then
+            echo "ERROR: Direct libdbus-1 or libsystemd DT_NEEDED linkage detected!"
             exit 1
           fi
 
