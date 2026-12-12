@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (53.75 MB clean-XDG RSS, 0.00% idle CPU) open-source Linux/Wayland frosted-glass music player built with Rust, Slint, and libmpv.
+  A minimalist, ultra-low-RAM (56.41 MiB clean-XDG RSS, 15.19 MiB Private_Dirty, 0.00% idle CPU) open-source Linux/Wayland frosted-glass music player built with Rust, Slint, and libmpv.
 </p>
 
 ## Key Features
@@ -20,13 +20,14 @@
 - Stackable, collapsible playlists with manual track reordering, sort modes (`Order`/`Title`/`Artist`/`Time`), and duplicate prevention; `GP1:` sharing with built-in QR code generation (`<= 1,500` chars) and path-free local fingerprint matching; zero-auth Spotify playlist and album porting.
 - `FluidSlider` with 70ms click-jump easing, 1:1 live drag, and an optional **Center-Out** progress fill style in Settings.
 - Linux Discord Rich Presence without an additional RPC crate, with live progress timestamps, privacy toggles, and clickable YouTube/SoundCloud links.
+- **OS & Wayland Media Integration:** Zero-crate Unix-socket CLI remote (`--toggle`, `--play`, `--pause`, `--next`, `--prev`, `--stop`, `--status` single-line JSON for Waybar/polybar/Sway/Hyprland), pure-Rust Linux MPRIS2 (`org.mpris.MediaPlayer2.flyplayer` over `UnixStream`, zero `libdbus-1`/`libsystemd`), and zero-crate Windows SMTC media controls.
 
 ## Downloads (Windows, Linux & Android)
 
 See [GitHub Releases](https://github.com/flyster67/FlyPlayer/releases).
 
 - **Windows 10/11 (64-bit), manual download:** Download [FlyPlayer-windows-x86_64.zip](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-windows-x86_64.zip), extract it, and double-click `flyplayer.exe`.
-- **Linux:** Build from source using the instructions below.
+- **Linux (x86_64, Wayland/X11):** Download [FlyPlayer-linux-x86_64.tar.gz](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-linux-x86_64.tar.gz), extract it, and run `./install.sh` (installs binary to `~/.local/bin`, `.desktop` entry, icon, and default `config.config` if missing), or build from source below.
 - **Android APK:** Download [FlyPlayer.apk](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer.apk); see the [Android guide](android/README.md) for installation, the fallback APK, and screenshots.
 
 ### Windows Quick Install (1-Line PowerShell)
@@ -51,10 +52,22 @@ From the repository root:
 
 ```sh
 make -C linux
+make -C linux install   # installs flyplayer, .desktop entry, and icon to ~/.local
 ./linux/flyplayer
 ```
 
-The active implementation is in `linux_rust/`; `linux/Makefile` builds and copies the Rust release binary.
+To uninstall: `make -C linux uninstall`.
+
+### CLI Remote Control (Linux / Waybar / Sway / Hyprland)
+
+```sh
+flyplayer --toggle   # play/pause
+flyplayer --next     # next track
+flyplayer --prev     # previous track
+flyplayer --status   # compact JSON: {"status":"Playing","title":"...","artist":"...","source":"...","position":12.3,"duration":180.0}
+```
+
+Also supports `--play`, `--pause`, and `--stop`. The active implementation is in `linux_rust/`; `linux/Makefile` builds and copies the Rust release binary.
 
 ## Configuration & Discord RPC Setup
 
@@ -71,11 +84,12 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | Private_Dirty | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
+| **FlyPlayer v1.0.8 (Rust + Slint, clean XDG)** | **57,768 kB (56.41 MiB)** | **15,552 kB (15.19 MiB)** | **0.00%** | **238 passed** | **2026-12-12** |
 | FlyPlayer v1.0.7 (Rust + Slint, clean XDG) | 59,228 kB (57.84 MiB) | — | 0.00% | 211 passed | 2026-12-12 |
 | FlyPlayer v1.0.6 (Rust + Slint, clean XDG, Dec 9) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
 | FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% | — | — |
 
-FlyPlayer v1.0.7 clean-XDG RSS (59,228 kB / 57.84 MiB — 500 kB lower than freshly rebuilt v1.0.6 on the same system — 0.00% idle CPU) and 211 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-12; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback and cache state.
+FlyPlayer v1.0.8 clean-XDG RSS (57,768 kB / 56.41 MiB — down 1,604 kB from post-Batch-3 baseline, `Private_Dirty` 15,552 kB, 0.00% idle CPU) and 238 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-12; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback, system libraries, and cache state.
 
 ## Contributors
 

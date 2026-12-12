@@ -1,6 +1,6 @@
 # FlyPlayer — Project Map
 
-> **Last verified:** 2026-12-12 · **FlyPlayer v1.0.7** · Paths, symbols, and callbacks checked against disk.
+> **Last verified:** 2026-12-12 · **FlyPlayer v1.0.8** · Paths, symbols, and callbacks checked against disk.
 
 ---
 
@@ -11,7 +11,7 @@
 | **Active codebase** | `linux_rust/` | Rust + Slint + libmpv. Single binary. |
 | **Build output** | `linux/flyplayer` | Release binary copied from `linux_rust/target/release/flyplayer` |
 | **Symlink** | `linux/flyplayer-linux` | Created by `make all` |
-| **Windows release** | `.github/workflows/release.yml` | Manual dispatch or `v*` tags; MSVC x86_64 ZIP artifact, attached to GitHub Releases on tags. |
+| **Release CI** | `.github/workflows/release.yml` | Manual dispatch or `v*` tags; builds Windows (`FlyPlayer-windows-x86_64.zip`) and Linux (`FlyPlayer-linux-x86_64.tar.gz`) and publishes both on `v*` tags. |
 | **Android release** | `android/` | APK port by [@idanknafo](https://github.com/idanknafo); prebuilt APKs hosted on [GitHub Releases](https://github.com/flyster67/FlyPlayer/releases), excluded from git. |
 | **Vendored patch** | `linux_rust/vendor/softbuffer/` | `Cargo.toml` → `[patch.crates-io] softbuffer = { path = "vendor/softbuffer" }` |
 | **Argb8888 patch file** | `linux_rust/vendor/softbuffer/src/backends/wayland/buffer.rs` | Lines 102, 142: `wl_shm::Format::Argb8888` (not `Xrgb8888`) — enables per-pixel alpha for Wayland transparency |
@@ -22,12 +22,13 @@
 
 | Metric | Value |
 |---|---|
-| `cargo test` | 211 passed, 0 failed, 0 warnings (v1.0.7, 2026-12-12) |
-| `make -B -C linux` | Clean release build, 0 warnings |
-| Median S10 & Peak VmHWM (pre-existing Dec-9 v1.0.6 binary, clean XDG) | **54,264 kB (52.99 MiB)** |
-| Median S10 & Peak VmHWM (freshly rebuilt v1.0.6 vs v1.0.7, clean XDG, 2026-12-12) | **59,728 kB (58.33 MiB)** → **59,228 kB (57.84 MiB)** (-500 kB) |
+| `cargo test` | 238 passed, 0 failed, 0 warnings (v1.0.8, 2026-12-12) |
+| `make -B -C linux` | Clean release build, 0 warnings; `ldd` 0 `libdbus-1`/`libsystemd` |
+| Historical Dec-9 v1.0.6 binary (clean XDG) | **54,264 kB (52.99 MiB)** (rebuilding Dec-9 source on current system libs: **57.68 MiB** due to `libglslang.so.16` 7.18 MiB `.bss` + `libmpv` 0.40+ Lua VMs + fontconfig cache) |
+| Post-Batch-3 clean-XDG RSS (before Batch 4) | **59,372 kB (57.98 MiB)**; Private_Dirty **17,020 kB** |
+| **v1.0.8 (Batch 4) clean-XDG RSS** | **57,768 kB (56.41 MiB)** (-1,604 kB vs Batch 3, -1,460 kB vs v1.0.7); Private_Dirty **15,552 kB (15.19 MiB)**; Pss **41,212 kB** |
 | Populated-cache Median S10 & Peak VmHWM (2026-12-07) | **68,104 kB (66.51 MB)**; Private_Dirty **19,608 kB (19.15 MB)** |
-| Idle CPU | **0.00%** (`mpv_set_wakeup_callback`; v1.0.7, 2026-12-12) |
+| Idle CPU | **0.00%** (`mpv_set_wakeup_callback` + blocking `accept()` / `poll(-1)`; v1.0.8, 2026-12-12) |
 
 ---
 
@@ -35,7 +36,7 @@
 
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
-| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.0.7`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.0.8`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
 | `linux_rust/build.rs` | Links `libmpv`, uses `MPV_LIB_DIR` for Windows import-library search, compiles `ui/app.slint`. On Windows only, tracks `assets/flyplayer.rc`/`flyplayer_icon.ico`, runs MSVC `rc.exe` in `assets/` to create `OUT_DIR/flyplayer.res`, and links it directly into the `flyplayer` binary. | — | Build time only; Linux build-script behavior unchanged; no new Cargo crates. |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop, handles Up-Next queue, next-track pre-warming, Save to Local, Synced Lyrics drawer, GP1 QR modal, and Mini glass mode. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread` for search/local-scan/prefetch/prewarm/download/lyrics. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/types.rs` | Shared domain types, zero-crate shuffle engine, Up-Next queue, playlist sort/filter helpers, and allocator trimming. | `SourceMode`, `RepeatMode`, `ShuffleState` (`peek_next_on_finish`), `UpNextQueue`, `PlaylistSortMode`, `sort_tracks()`, `matches_filter()`, `Track`, `Playlist`, `format_duration()`, `trim_allocator()` | `trim_allocator()` calls Linux `libc::malloc_trim(0)` to release unused allocator memory after transient work; no-op on other platforms. Domain types perform no I/O. |
@@ -48,6 +49,9 @@
 | `linux_rust/src/lyrics.rs` | LRCLIB synced lyrics fetcher and `[mm:ss.xx]` LRC parser. | `LyricLine`, `LyricsResult`, `parse_lrc()`, `parse_plain_lyrics()`, `active_line_index()`, `clean_track_metadata()`, `fetch_lyrics()` | Shares `SearchManager`'s lazy `OnceLock<ureq::Agent>`, 256 KiB cap, RTL detection per line, calls `trim_allocator()`. |
 | `linux_rust/src/qr.rs` | Pure-Rust zero-crate ISO/IEC 18004 QR code matrix + RGBA encoder (V1–V28 Level L). | `MAX_QR_CHARS` (1500), `QrRgba`, `encode_qr_matrix()`, `encode_qr_rgba()` | On-demand only while `show-share-modal` is open; cleared + `trim_allocator()` on close. |
 | `linux_rust/src/discord_rpc.rs` | Zero-crate Linux Unix-socket Discord Rich Presence IPC client. | `DiscordRpc` (`from_config`, `update`, `state`, `is_connected`, `shutdown`), `PlaybackSnapshot`, `STATE_OFF`/`STATE_WAITING`/`STATE_CONNECTED` | Optional 128 KB worker thread spawned when `discord_rpc` is enabled. Empty/whitespace `discord_client_id` falls back to built-in `DEFAULT_DISCORD_CLIENT_ID` (`1578586205388284147`); custom override optional. 500ms debounce, 5s→30s→60s backoff while playing, `AtomicU8` state, clean `CLOSE` on drop/exit. |
+| `linux_rust/src/remote.rs` | Unix-socket CLI remote (`--toggle\|--play\|--pause\|--next\|--prev\|--stop\|--status`). | `MediaCommand`, `RemoteRequest`, `CliAction`, `RemoteStatus`, `RemoteServer`, `parse_cli_args()`, `run_cli_remote()` | Linux binds `$XDG_RUNTIME_DIR/flyplayer.sock` (fallback `/tmp/flyplayer-<uid>.sock`), cleans stale sockets, 128 KiB thread with blocking `accept()`. Non-Linux stub. |
+| `linux_rust/src/mpris.rs` | Pure-Rust zero-crate Linux MPRIS2 D-Bus client over `UnixStream`. | `MprisSnapshot`, `MprisHandle` (`start`, `update`, `set_position_us`, `shutdown`) | 128 KiB thread using `libc::poll(-1)` on D-Bus + wake pipe (`0.00%` idle CPU); `AtomicI64` position; no `libdbus-1`/`libsystemd`. Non-Linux no-op stub. |
+| `linux_rust/src/smtc.rs` | Zero-crate Windows System Media Transport Controls (SMTC) integration. | `SmtcSnapshot`, `SmtcHandle` (`start`, `update`, `shutdown`) | Dynamically loads `combase.dll`/`user32.dll` on Windows; fails silently if headless/unavailable. Non-Windows no-op stub. |
 | `linux_rust/src/updater.rs` | GitHub latest-release check and numeric version comparison; current version comes from Cargo. | `CURRENT_VERSION`, `UpdateCheckResult`, `parse_semver()`, `is_newer_version()`, `parse_latest_release_json()`, `check_latest()`, `launch_windows_updater()` (Windows), `open_linux_update_hint()` (Linux) | `main.rs` checks on a worker thread and marshals results to Slint. `ureq` timeout 8s, response cap 256 KB. Windows launches bundled `update.ps1` with wait/relaunch options; Linux opens the release page and displays the update-script hint. |
 | `linux_rust/assets/` | Source `flyplayer_icon.png` (2048×2048), runtime `flyplayer_icon_64.png` (64×64), Windows `flyplayer_icon.ico`, and resource script `flyplayer.rc`. | — | Slint uses the 64×64 PNG for the window icon (16 KiB decoded RGBA before backend copies); the large source PNG is not loaded for it. |
 | `linux_rust/src/storage.rs` | Local persistence for favorites and playlists. | `Storage`, `AddTrackStatus` (`add_track_to_playlist_checked`, `move_track_in_playlist`, `toggle_favorite`, etc.) | JSON file I/O via atomic tmp+rename. Dedup guard on playlist add; immediate persistence on track reorder. Loads both root-array and wrapped JSON shapes. |
@@ -60,7 +64,9 @@
 | `linux_rust/ui/app.slint` | Full UI declaration; `AppWindow.icon` loads `../assets/flyplayer_icon_64.png` via `@image-url`. | `TrackItem`, `PlaylistCardItem`, `LyricLineItem`, `Theme`, `AppWindow` | Unified glass shell; all overlays/drawers (`show-queue-overlay`, `show-lyrics-drawer`, modals) and `mini-mode` are strictly `if`-gated for zero passive RAM. |
 | `linux_rust/ui/fluid-slider.slint` | Custom Slint slider component. | `FluidSlider` (`center-out`, 70ms click-jump easing + 1:1 live drag) | `center-out` defaults to `false` (classic left-to-right fill); opt-in in Settings. |
 | `linux_rust/vendor/softbuffer/src/backends/wayland/buffer.rs` | Vendored Wayland SHM buffer. Patched to use `Argb8888` format for per-pixel alpha compositing. | `WaylandBuffer` (`new`, `resize`, `attach`, `released`, `mapped_mut`), `create_memfile()` | Wayland `wl_shm_pool`. `memfd_create` + `MmapMut`. `AtomicBool` release tracking. Pool grows to next power-of-2. |
-| `linux/Makefile` | Build orchestration. | Targets: `all`, `install`, `clean`, `test` | Calls `cargo build --release`, copies binary, creates the `flyplayer-linux` symlink. `test` target runs `cargo test` + `measure_runs.py`. |
+| `linux/Makefile` | Build & install orchestration (`PREFIX ?= $(HOME)/.local`). | Targets: `all`, `install`, `uninstall`, `clean`, `test` | Builds release binary, copies `flyplayer` + `flyplayer-linux` symlink; `install` installs bin, `.desktop`, and 256×256 icon. |
+| `linux/flyplayer.desktop` | FreeDesktop application entry. | `Exec=flyplayer`, `Icon=flyplayer`, `StartupWMClass=flyplayer` | Installed to `$(PREFIX)/share/applications/flyplayer.desktop`. |
+| `scripts/install.sh` | Portable POSIX `sh` Linux release tarball installer. | `./install.sh` | Installs `flyplayer`, symlink, `.desktop`, icon under `~/.local`, and copies default `config.config` only if absent. |
 | `linux/config.config` | Default config file (plain-text INI). | Keys: `opacity`, `background_mode`, `wallpaper_path`, `bg_hex`, `card_hex`, `border_hex`, `accent_hex`, `frosted_grain`, `startup_prefetch_count`, `tiktok_dir`, `tiktok_fallback_api`, `discord_rpc`, `discord_rpc_show_song`, `discord_client_id`, `discord_rpc_icon_key` | — |
 | `scripts/install.ps1` | Windows quick install from the latest GitHub Release ZIP. | 1-line PowerShell install command in `README.md` | Installs to `%LOCALAPPDATA%/FlyPlayer`, preserves existing `config.config`, creates a Start menu shortcut, and launches the app. |
 | `scripts/update.ps1` | Windows updater for an existing installation. | `-WaitPid`, `-InstallDir`, `-Relaunch` | Downloads and stages the latest release, replaces app files, preserves existing `config.config`, updates `version.txt`, and optionally relaunches. |
@@ -282,6 +288,11 @@ It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.c
 > **When any file, schema, or callback changes**, update this `PROJECT_MAP.md` in the same session.
 > Keep it ≤ 350 lines.
 > Re-verify metrics only when build/runtime behavior changes.
+
+### Release v1.0.8 — 2026-12-12
+
+- **Batch 3 (OS/Wayland Integration & Packaging):** Unix-socket CLI remote (`remote.rs`, `--toggle|--play|--pause|--next|--prev|--stop|--status`), pure-Rust zero-crate Linux MPRIS2 over `UnixStream` (`mpris.rs`, zero `libdbus-1`/`libsystemd`), zero-crate Windows SMTC (`smtc.rs`), `linux/flyplayer.desktop`, `Makefile` `install`/`uninstall`, `scripts/install.sh`, and Linux x86_64 release tarball (`FlyPlayer-linux-x86_64.tar.gz`) in `.github/workflows/release.yml`.
+- **Batch 4 (RAM-Surfing Pass):** Pruned 4 unused mpv builtin LuaJIT VMs + config/input bindings (`mpv_ffi.rs`), added Linux glibc `mallopt` tuning and lazy frosted-grain texture generation (`main.rs`). Clean-XDG RSS dropped **59,372 kB → 57,768 kB (56.41 MiB)** (`-1,604 kB`), `Private_Dirty` **15,552 kB (15.19 MiB)**, `0.00%` idle CPU, **238 tests passing (0 warnings)**.
 
 ### Release v1.0.7 — 2026-12-12
 
