@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -89,14 +89,20 @@ pub struct ArtManager {
     in_flight: Arc<Mutex<HashSet<(String, bool)>>>,
     tx: Option<mpsc::Sender<(String, bool)>>,
     on_art: Arc<dyn Fn(ArtResult) + Send + Sync>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    spawn_once: Once,
+    rx: Arc<Mutex<mpsc::Receiver<(String, bool)>>>,
+    cache_dir: PathBuf,
+    agent: Arc<std::sync::OnceLock<ureq::Agent>>,
 }
 
 impl Drop for ArtManager {
     fn drop(&mut self) {
         self.tx.take();
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
+        if let Ok(mut guard) = self.workers.lock() {
+            for handle in guard.drain(..) {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -114,20 +120,33 @@ impl ArtManager {
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
         let (tx, rx) = mpsc::channel::<(String, bool)>();
         let rx = Arc::new(Mutex::new(rx));
-
         let agent: Arc<std::sync::OnceLock<ureq::Agent>> = Arc::new(std::sync::OnceLock::new());
 
-        let mut workers = Vec::with_capacity(WORKER_THREADS);
-        for _ in 0..WORKER_THREADS {
-            let rx_ref = Arc::clone(&rx);
-            let cache_ref = Arc::clone(&cache);
-            let in_flight_ref = Arc::clone(&in_flight);
-            let on_art_ref = Arc::clone(&on_art);
-            let cache_dir_ref = cache_dir.clone();
-            let agent_ref = Arc::clone(&agent);
+        Self {
+            cache,
+            in_flight,
+            tx: Some(tx),
+            on_art,
+            workers: Arc::new(Mutex::new(Vec::new())),
+            spawn_once: Once::new(),
+            rx,
+            cache_dir,
+            agent,
+        }
+    }
 
-            workers.push(
-                std::thread::Builder::new()
+    fn ensure_workers(&self) {
+        self.spawn_once.call_once(|| {
+            let mut spawned = Vec::with_capacity(WORKER_THREADS);
+            for _ in 0..WORKER_THREADS {
+                let rx_ref = Arc::clone(&self.rx);
+                let cache_ref = Arc::clone(&self.cache);
+                let in_flight_ref = Arc::clone(&self.in_flight);
+                let on_art_ref = Arc::clone(&self.on_art);
+                let cache_dir_ref = self.cache_dir.clone();
+                let agent_ref = Arc::clone(&self.agent);
+
+                if let Ok(handle) = std::thread::Builder::new()
                     .name("art-worker".into())
                     .stack_size(256 * 1024)
                     .spawn(move || loop {
@@ -139,12 +158,19 @@ impl ArtManager {
 
                         let result =
                             load_from_disk(&cache_dir_ref, &url, include_cover).or_else(|| {
-                                let agent = agent_ref.get_or_init(|| {
-                                    ureq::AgentBuilder::new()
-                                        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-                                        .build()
-                                });
-                                let bytes = download_bytes(agent, &url)?;
+                                let bytes =
+                                    if let Some(local_path) = url.strip_prefix("local-art://") {
+                                        crate::local_tags::extract_cover_bytes(Path::new(
+                                            local_path,
+                                        ))?
+                                    } else {
+                                        let agent = agent_ref.get_or_init(|| {
+                                            ureq::AgentBuilder::new()
+                                                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+                                                .build()
+                                        });
+                                        download_bytes(agent, &url)?
+                                    };
                                 let decoded = process_image_bytes(&bytes).ok();
                                 drop(bytes);
                                 crate::types::trim_allocator();
@@ -170,17 +196,14 @@ impl ArtManager {
                             on_art_ref(art);
                         }
                     })
-                    .expect("Failed to spawn art worker"),
-            );
-        }
-
-        Self {
-            cache,
-            in_flight,
-            tx: Some(tx),
-            on_art,
-            workers,
-        }
+                {
+                    spawned.push(handle);
+                }
+            }
+            if let Ok(mut guard) = self.workers.lock() {
+                *guard = spawned;
+            }
+        });
     }
 
     pub fn get_cached(&self, url: &str) -> Option<ArtResult> {
@@ -212,6 +235,7 @@ impl ArtManager {
         if key.is_empty() {
             return;
         }
+        self.ensure_workers();
         let job = (key.to_string(), include_cover);
         {
             let Ok(mut guard) = self.in_flight.lock() else {

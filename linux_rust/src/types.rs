@@ -274,6 +274,34 @@ impl ShuffleState {
         self.on_track_finished_with_seed(repeat_mode, current, queue_len, next_shuffle_seed())
     }
 
+    /// Non-mutating peek at the next index when the current track finishes.
+    pub fn peek_next_on_finish(
+        &self,
+        repeat_mode: RepeatMode,
+        current: Option<usize>,
+        queue_len: usize,
+    ) -> Option<usize> {
+        if !self.enabled {
+            return repeat_mode.next_index_on_finish(current, queue_len);
+        }
+        if queue_len == 0 {
+            return None;
+        }
+        if repeat_mode == RepeatMode::One {
+            return Some(current.unwrap_or(0).min(queue_len - 1));
+        }
+        if self.valid_order(queue_len)
+            && self.pos < queue_len
+            && current.is_none_or(|idx| self.order.get(self.pos) == Some(&idx))
+        {
+            if self.pos + 1 < self.order.len() {
+                return Some(self.order[self.pos + 1]);
+            }
+            return None;
+        }
+        None
+    }
+
     pub fn on_track_finished_with_seed(
         &mut self,
         repeat_mode: RepeatMode,
@@ -407,6 +435,160 @@ pub struct Playlist {
 pub fn format_duration(total_seconds: i32) -> String {
     let s = total_seconds.max(0);
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Ephemeral "Play Next / Up-Next" queue that plays ahead of the active list
+/// without mutating saved playlists.
+#[derive(Debug, Clone, Default)]
+pub struct UpNextQueue {
+    tracks: Vec<Track>,
+}
+
+impl UpNextQueue {
+    pub fn new() -> Self {
+        Self { tracks: Vec::new() }
+    }
+
+    pub fn push_back(&mut self, track: Track) {
+        self.tracks.push(track);
+    }
+
+    #[allow(dead_code)]
+    pub fn play_next(&mut self, track: Track) {
+        self.tracks.insert(0, track);
+    }
+
+    pub fn pop_front(&mut self) -> Option<Track> {
+        if self.tracks.is_empty() {
+            None
+        } else {
+            Some(self.tracks.remove(0))
+        }
+    }
+
+    pub fn remove(&mut self, idx: usize) -> Option<Track> {
+        (idx < self.tracks.len()).then(|| self.tracks.remove(idx))
+    }
+
+    pub fn move_up(&mut self, idx: usize) -> bool {
+        if idx == 0 || idx >= self.tracks.len() {
+            return false;
+        }
+        self.tracks.swap(idx - 1, idx);
+        true
+    }
+
+    pub fn move_down(&mut self, idx: usize) -> bool {
+        if idx + 1 >= self.tracks.len() {
+            return false;
+        }
+        self.tracks.swap(idx, idx + 1);
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.tracks.clear();
+        self.tracks.shrink_to_fit();
+    }
+
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn peek_front(&self) -> Option<&Track> {
+        self.tracks.first()
+    }
+
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistSortMode {
+    #[default]
+    Added = 0,
+    Title = 1,
+    Artist = 2,
+    Duration = 3,
+}
+
+impl PlaylistSortMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Added => Self::Title,
+            Self::Title => Self::Artist,
+            Self::Artist => Self::Duration,
+            Self::Duration => Self::Added,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Title,
+            2 => Self::Artist,
+            3 => Self::Duration,
+            _ => Self::Added,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Added => "Order",
+            Self::Title => "Title",
+            Self::Artist => "Artist",
+            Self::Duration => "Time",
+        }
+    }
+}
+
+pub fn sort_tracks(tracks: &[Track], mode: PlaylistSortMode) -> Vec<Track> {
+    let mut out = tracks.to_vec();
+    match mode {
+        PlaylistSortMode::Added => {}
+        PlaylistSortMode::Title => {
+            out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        }
+        PlaylistSortMode::Artist => {
+            out.sort_by(|a, b| {
+                a.artist
+                    .to_lowercase()
+                    .cmp(&b.artist.to_lowercase())
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+        }
+        PlaylistSortMode::Duration => {
+            out.sort_by(|a, b| {
+                a.duration
+                    .cmp(&b.duration)
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+        }
+    }
+    out
+}
+
+/// Case-insensitive Unicode-safe filter (handles ASCII and Hebrew/RTL text).
+pub fn matches_filter(haystack: &str, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && q.is_ascii() {
+        let q_bytes = q.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(q_bytes.len())
+            .any(|w| w.eq_ignore_ascii_case(q_bytes))
+    } else {
+        haystack.to_lowercase().contains(&q.to_lowercase())
+    }
 }
 
 #[cfg(test)]
@@ -840,5 +1022,63 @@ mod tests {
         assert_eq!(shuffle.order[0], 3);
         assert_eq!(previous, shuffle.order[5]);
         assert_permutation(&shuffle.order, 6);
+    }
+
+    #[test]
+    fn up_next_queue_operations() {
+        let mk = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Track::default()
+        };
+        let mut q = UpNextQueue::new();
+        assert!(q.is_empty());
+        q.push_back(mk("a"));
+        q.push_back(mk("b"));
+        q.play_next(mk("first"));
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.peek_front().unwrap().id, "first");
+        assert!(q.move_down(0));
+        assert_eq!(q.tracks()[1].id, "first");
+        assert!(q.move_up(2));
+        assert_eq!(q.tracks()[1].id, "b");
+        assert!(!q.move_up(0));
+        assert!(!q.move_down(2));
+        assert_eq!(q.remove(1).unwrap().id, "b");
+        assert_eq!(q.pop_front().unwrap().id, "a");
+        q.clear();
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn playlist_sort_modes_and_filter() {
+        let tracks = vec![
+            Track { id: "1".into(), title: "Zeta".into(), artist: "Beta".into(), duration: 200, ..Track::default() },
+            Track { id: "2".into(), title: "alpha".into(), artist: "Alpha".into(), duration: 100, ..Track::default() },
+        ];
+        assert_eq!(sort_tracks(&tracks, PlaylistSortMode::Added)[0].id, "1");
+        assert_eq!(sort_tracks(&tracks, PlaylistSortMode::Title)[0].id, "2");
+        assert_eq!(sort_tracks(&tracks, PlaylistSortMode::Artist)[0].id, "2");
+        assert_eq!(sort_tracks(&tracks, PlaylistSortMode::Duration)[0].id, "2");
+        assert_eq!(PlaylistSortMode::Added.next(), PlaylistSortMode::Title);
+        assert_eq!(PlaylistSortMode::from_i32(3), PlaylistSortMode::Duration);
+
+        assert!(matches_filter("Hello World", "WORLD"));
+        assert!(matches_filter("שיר ישראלי", "ישראלי"));
+        assert!(!matches_filter("שיר ישראלי", "אחר"));
+    }
+
+    #[test]
+    fn shuffle_peek_next_on_finish_is_non_mutating() {
+        let shuffle = seeded_shuffle(4, Some(0), 99);
+        assert_eq!(
+            shuffle.peek_next_on_finish(RepeatMode::Off, Some(0), 4),
+            Some(shuffle.order[1])
+        );
+        assert_eq!(shuffle.pos, 0);
+        assert_eq!(
+            shuffle.peek_next_on_finish(RepeatMode::One, Some(0), 4),
+            Some(0)
+        );
     }
 }

@@ -57,6 +57,8 @@ pub struct AppConfig {
     pub discord_rpc_show_song: bool,
     pub discord_client_id: String,
     pub discord_rpc_icon_key: String,
+    pub local_folders: Vec<String>,
+    pub slider_center_out: bool,
 }
 
 impl Default for AppConfig {
@@ -77,6 +79,8 @@ impl Default for AppConfig {
             discord_rpc_show_song: true,
             discord_client_id: DEFAULT_DISCORD_CLIENT_ID.into(),
             discord_rpc_icon_key: "flyplayer_icon".into(),
+            local_folders: Vec::new(),
+            slider_center_out: false,
         }
     }
 }
@@ -128,7 +132,14 @@ impl AppConfig {
              discord_rpc = {}\n\
              discord_rpc_show_song = {}\n\
              discord_client_id = {}\n\
-             discord_rpc_icon_key = {}\n",
+             discord_rpc_icon_key = {}\n\
+             \n\
+             # Local music folders (pipe-separated; local_folder kept for single-folder compat)\n\
+             local_folder = {}\n\
+             local_folders = {}\n\
+             \n\
+             # FluidSlider fill style: false = classic left-to-right, true = center-out\n\
+             slider_center_out = {}\n",
             config.opacity,
             config.background_mode.as_str(),
             config.wallpaper_path,
@@ -144,6 +155,9 @@ impl AppConfig {
             config.discord_rpc_show_song,
             config.discord_client_id,
             config.discord_rpc_icon_key,
+            config.local_folders.first().map(String::as_str).unwrap_or(""),
+            config.local_folders.join("|"),
+            config.slider_center_out,
         );
 
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -177,6 +191,38 @@ impl AppConfig {
         if self.discord_rpc_icon_key.trim().is_empty() {
             self.discord_rpc_icon_key = AppConfig::default().discord_rpc_icon_key;
         }
+        let mut deduped = Vec::with_capacity(self.local_folders.len());
+        for folder in &self.local_folders {
+            let trimmed = folder.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        self.local_folders = deduped;
+    }
+
+    pub fn resolved_local_folders(&self) -> Vec<PathBuf> {
+        if self.local_folders.is_empty() {
+            vec![crate::local::default_music_dir()]
+        } else {
+            self.local_folders.iter().map(PathBuf::from).collect()
+        }
+    }
+
+    pub fn primary_local_dir(&self) -> PathBuf {
+        self.resolved_local_folders()
+            .into_iter()
+            .next()
+            .unwrap_or_else(crate::local::default_music_dir)
+    }
+
+    pub fn all_scan_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = self.resolved_local_folders();
+        let tiktok = self.resolved_tiktok_dir();
+        if !dirs.iter().any(|d| d == &tiktok) {
+            dirs.push(tiktok);
+        }
+        dirs
     }
 
     /// Returns the configured TikTok directory or the platform data default.
@@ -398,6 +444,23 @@ fn load_from(path: &Path) -> io::Result<AppConfig> {
             }
             "discord_client_id" => config.discord_client_id = value.into(),
             "discord_rpc_icon_key" => config.discord_rpc_icon_key = value.into(),
+            "local_folder" => {
+                if !config.local_folders.iter().any(|f| f == value) {
+                    config.local_folders.push(value.into());
+                }
+            }
+            "local_folders" => {
+                for part in value.split('|').map(str::trim).filter(|p| !p.is_empty()) {
+                    if !config.local_folders.iter().any(|f| f == part) {
+                        config.local_folders.push(part.into());
+                    }
+                }
+            }
+            "slider_center_out" => {
+                if let Ok(v) = value.parse() {
+                    config.slider_center_out = v;
+                }
+            }
             _ => {}
         }
     }
@@ -698,6 +761,7 @@ mod tests {
             discord_rpc_show_song: false,
             discord_client_id: "1234567890".into(),
             discord_rpc_icon_key: "custom_icon".into(),
+            ..AppConfig::default()
         };
 
         config.save(&path).unwrap();
@@ -795,5 +859,28 @@ mod tests {
             assert_eq!(config.opacity, opacity);
             assert_eq!(config.frosted_grain, grain);
         }
+    }
+
+    #[test]
+    fn local_folders_and_slider_style_roundtrip_and_legacy_compat() {
+        let dir = temp_dir("local-folders");
+        let path = dir.join("config.config");
+
+        fs::write(&path, "local_folder = /music/one\n").unwrap();
+        let legacy = load_from(&path).unwrap();
+        assert_eq!(legacy.local_folders, vec!["/music/one"]);
+        assert!(!legacy.slider_center_out);
+
+        let cfg = AppConfig {
+            local_folders: vec!["/music/one".into(), "/music/two".into(), "/music/one".into()],
+            slider_center_out: true,
+            ..AppConfig::default()
+        };
+        cfg.save(&path).unwrap();
+        let reloaded = load_from(&path).unwrap();
+        assert_eq!(reloaded.local_folders, vec!["/music/one", "/music/two"]);
+        assert!(reloaded.slider_center_out);
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

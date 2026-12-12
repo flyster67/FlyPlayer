@@ -149,17 +149,31 @@ pub fn track_from_local_path(path: &Path) -> Track {
         .and_then(|s| s.to_str())
         .unwrap_or("Unknown")
         .to_string();
-    let (artist, title) = match stem.split_once(" - ") {
+    let (fallback_artist, fallback_title) = match stem.split_once(" - ") {
         Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
         None => ("Local".to_string(), stem),
     };
+    let tags = crate::local_tags::read_local_tags(path);
+    let title = tags
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(fallback_title);
+    let artist = tags
+        .artist
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or(fallback_artist);
     let url = path.to_string_lossy().into_owned();
+    let art_url = if tags.has_cover {
+        format!("local-art://{url}")
+    } else {
+        String::new()
+    };
     Track {
         id: url.clone(),
         title,
         artist,
         url,
-        art_url: String::new(),
+        art_url,
         duration: 0,
         source: "Local".to_string(),
     }

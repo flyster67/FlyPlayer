@@ -1,0 +1,334 @@
+//! Single-slot background "Save to Local" downloader using yt-dlp + optional ffmpeg.
+//! Uses atomic staging inside the target directory (zero `/tmp` copies) and drops all
+//! buffers immediately on completion for zero passive RAM overhead.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use crate::local::{sanitize_track_title, track_from_local_path, unique_rename_target};
+use crate::types::{hide_window, trim_allocator, Track};
+
+const STAGING_DIR_NAME: &str = ".flyplayer-dl-staging";
+
+pub struct SaveToLocalManager {
+    busy: Arc<AtomicBool>,
+    canceled: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl Default for SaveToLocalManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SaveToLocalManager {
+    pub fn new() -> Self {
+        Self {
+            busy: Arc::new(AtomicBool::new(false)),
+            canceled: Arc::new(AtomicBool::new(false)),
+            active_pid: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_pid.lock() {
+            if let Some(pid) = guard.take() {
+                kill_pid(pid);
+            }
+        }
+    }
+
+    pub fn start<S, D>(
+        &self,
+        track: Track,
+        target_dir: PathBuf,
+        on_status: S,
+        on_done: D,
+    ) -> Result<(), String>
+    where
+        S: Fn(String) + Send + Sync + 'static,
+        D: FnOnce(Result<Track, String>) + Send + 'static,
+    {
+        if track.url.trim().is_empty()
+            || (!track.url.starts_with("http://") && !track.url.starts_with("https://"))
+        {
+            return Err("Only online streams can be saved to Local".to_string());
+        }
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("A download is already in progress".to_string());
+        }
+
+        self.canceled.store(false, Ordering::SeqCst);
+        let busy = Arc::clone(&self.busy);
+        let canceled = Arc::clone(&self.canceled);
+        let active_pid = Arc::clone(&self.active_pid);
+
+        thread::Builder::new()
+            .name("save-local".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let result = run_download(&track, &target_dir, &canceled, &active_pid, &on_status);
+                if let Ok(mut guard) = active_pid.lock() {
+                    *guard = None;
+                }
+                clean_staging(&target_dir);
+                busy.store(false, Ordering::SeqCst);
+                on_done(result);
+                trim_allocator();
+            })
+            .map_err(|e| {
+                self.busy.store(false, Ordering::SeqCst);
+                format!("Failed to start download thread: {e}")
+            })?;
+
+        Ok(())
+    }
+}
+
+fn has_ffmpeg() -> bool {
+    let mut cmd = Command::new("ffmpeg");
+    hide_window(&mut cmd);
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn clean_staging(dir: &Path) {
+    let _ = fs::remove_dir_all(dir.join(STAGING_DIR_NAME));
+}
+
+fn build_stem(track: &Track) -> String {
+    let raw = if !track.artist.trim().is_empty()
+        && !track.artist.eq_ignore_ascii_case("Unknown Artist")
+        && !track.title.contains(" - ")
+    {
+        format!("{} - {}", track.artist.trim(), track.title.trim())
+    } else {
+        track.title.clone()
+    };
+    sanitize_track_title(&raw)
+}
+
+fn run_download(
+    track: &Track,
+    target_dir: &Path,
+    canceled: &Arc<AtomicBool>,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    on_status: &(dyn Fn(String) + Send + Sync),
+) -> Result<Track, String> {
+    fs::create_dir_all(target_dir).map_err(|e| format!("Failed to create folder: {e}"))?;
+    let staging = target_dir.join(STAGING_DIR_NAME);
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| format!("Failed to create staging dir: {e}"))?;
+
+    if canceled.load(Ordering::SeqCst) {
+        return Err("Download cancelled".to_string());
+    }
+
+    let ffmpeg_ok = has_ffmpeg();
+    let temp_arg = format!("temp:{}", staging.display());
+    let home_arg = format!("home:{}", staging.display());
+    let mut cmd = Command::new("yt-dlp");
+    hide_window(&mut cmd);
+    cmd.args([
+        "--no-playlist",
+        "--no-part",
+        "--newline",
+        "--embed-metadata",
+        "--paths",
+        &home_arg,
+        "--paths",
+        &temp_arg,
+        "-o",
+        "download.%(ext)s",
+    ]);
+    if ffmpeg_ok {
+        cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "2"]);
+    } else {
+        cmd.args([
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=opus]/bestaudio",
+        ]);
+    }
+    cmd.arg(track.url.trim())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("yt-dlp unavailable: {e}"))?;
+    if let Ok(mut pid) = active_pid.lock() {
+        *pid = Some(child.id());
+    }
+
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if canceled.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(pct) = parse_progress_line(&line) {
+                on_status(format!("Saving: {pct}"));
+            }
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
+    if let Ok(mut pid) = active_pid.lock() {
+        *pid = None;
+    }
+
+    if canceled.load(Ordering::SeqCst) {
+        return Err("Download cancelled".to_string());
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("yt-dlp exited with {}", output.status)
+        } else {
+            msg.lines().last().unwrap_or(msg).to_string()
+        });
+    }
+
+    let staged_file = find_staged_audio(&staging)
+        .ok_or_else(|| "Download completed without an audio file".to_string())?;
+    let ext = staged_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp3");
+    let stem = build_stem(track);
+    let final_path = unique_rename_target(target_dir, &stem, ext, Path::new(""));
+    fs::rename(&staged_file, &final_path)
+        .map_err(|e| format!("Failed to move downloaded file: {e}"))?;
+
+    Ok(track_from_local_path(&final_path))
+}
+
+fn find_staged_audio(staging: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(staging).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn parse_progress_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("[download]") {
+        return None;
+    }
+    trimmed
+        .split_whitespace()
+        .find(|tok| tok.ends_with('%'))
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    let mut cmd = Command::new("taskkill");
+    hide_window(&mut cmd);
+    let _ = cmd
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("flyplayer-dl-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn build_stem_combines_artist_and_title_safely() {
+        let t = Track {
+            title: "Song/Name".into(),
+            artist: "Artist".into(),
+            ..Track::default()
+        };
+        assert_eq!(build_stem(&t), "Artist - SongName");
+
+        let t2 = Track {
+            title: "Artist - Song".into(),
+            artist: "Artist".into(),
+            ..Track::default()
+        };
+        assert_eq!(build_stem(&t2), "Artist - Song");
+    }
+
+    #[test]
+    fn parse_progress_extracts_percentage() {
+        assert_eq!(
+            parse_progress_line("[download]  42.3% of ~3.50MiB at 1.20MiB/s"),
+            Some("42.3%")
+        );
+        assert_eq!(parse_progress_line("[ExtractAudio] Destination: a.mp3"), None);
+    }
+
+    #[test]
+    fn rejects_non_http_and_cleans_staging() {
+        let dir = temp_dir("staging");
+        fs::create_dir_all(dir.join(STAGING_DIR_NAME)).unwrap();
+        clean_staging(&dir);
+        assert!(!dir.join(STAGING_DIR_NAME).exists());
+
+        let mgr = SaveToLocalManager::new();
+        let err = mgr
+            .start(
+                Track {
+                    url: "/local/song.mp3".into(),
+                    ..Track::default()
+                },
+                dir.clone(),
+                |_| {},
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(err.contains("online streams"));
+        assert!(!mgr.is_busy());
+        fs::remove_dir_all(dir).ok();
+    }
+}

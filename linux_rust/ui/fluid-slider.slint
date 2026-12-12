@@ -3,8 +3,13 @@ export component FluidSlider inherits Rectangle {
     in property <float> maximum: 100.0;
     in property <color> fill-color;
     in property <color> glass-color;
+    in property <bool> center-out: false;
     out property <bool> dragging: false;
     private property <float> ratio: maximum > 0 ? clamp(value / maximum, 0.0, 1.0) : 0.0;
+    private property <bool> live-dragging: false;
+    private property <float> smooth-ratio: root.ratio;
+    animate smooth-ratio { duration: root.live-dragging ? 0ms : 70ms; easing: ease-out; }
+    private property <float> render-ratio: root.smooth-ratio;
     callback moved(float);
     callback released(float);
     callback cancelled();
@@ -18,7 +23,7 @@ export component FluidSlider inherits Rectangle {
     height: 22px;
     background: transparent;
 
-    // Fixed geometry and no position animations: the thumb follows the pointer 1:1.
+    // Clicks ease into place; live dragging bypasses the animated ratio.
     Rectangle {
         x: 6px;
         y: (parent.height - self.height) / 2;
@@ -28,8 +33,9 @@ export component FluidSlider inherits Rectangle {
         background: root.glass-color.with-alpha(0.14);
 
         Rectangle {
+            x: root.center-out ? parent.width * (0.5 - root.render-ratio * 0.5) : 0px;
             height: 100%;
-            width: parent.width * root.ratio;
+            width: parent.width * root.render-ratio;
             border-radius: 1.5px;
             background: root.fill-color;
         }
@@ -46,7 +52,7 @@ export component FluidSlider inherits Rectangle {
     }
 
     thumb := Rectangle {
-        x: max(0px, parent.width - self.width) * root.ratio;
+        x: max(0px, parent.width - self.width) * root.render-ratio;
         y: (parent.height - self.height) / 2;
         width: 12px;
         height: 8px;
@@ -61,10 +67,14 @@ export component FluidSlider inherits Rectangle {
         moved => {
             // Move events carry button=other; pressed records the left-button grab.
             if (self.pressed && root.dragging) {
+                root.live-dragging = true;
                 root.update-value();
             }
         }
         pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                root.live-dragging = false;
+            }
             if (ev.kind == PointerEventKind.cancel) {
                 if (root.dragging) {
                     root.dragging = false;

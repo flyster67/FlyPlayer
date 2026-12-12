@@ -168,6 +168,10 @@ impl SearchManager {
         }
     }
 
+    pub fn http_agent(&self) -> Arc<std::sync::OnceLock<ureq::Agent>> {
+        Arc::clone(&self.http_agent)
+    }
+
     pub fn search(
         &mut self,
         query: &str,
@@ -1451,6 +1455,55 @@ fn extract_thumbnail(val: &Value) -> String {
         }
     }
     best_url.unwrap_or_default()
+}
+
+pub fn resolve_stream_url_cancellable(
+    url: &str,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty track URL".to_string());
+    }
+
+    let mut cmd = Command::new("yt-dlp");
+    hide_window(&mut cmd);
+    let child = cmd
+        .args([
+            "-g",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout",
+            "8",
+            trimmed,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+
+    if let Ok(mut guard) = active_pid.lock() {
+        *guard = Some(child.id());
+    }
+    let output = child.wait_with_output();
+    if let Ok(mut guard) = active_pid.lock() {
+        *guard = None;
+    }
+    let output = output.map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format_yt_dlp_error(output.status.code(), &stderr));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "yt-dlp returned no stream URL".to_string())
 }
 
 pub fn resolve_stream_url(url: &str) -> Result<String, String> {

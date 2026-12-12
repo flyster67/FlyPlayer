@@ -1,10 +1,12 @@
 //! Persistent recent/played mix cache, stored as newline-delimited JSON.
 
-use crate::types::{SourceMode, Track};
+use crate::types::{RepeatMode, ShuffleState, SourceMode, Track};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_ENTRIES: usize = 200;
@@ -242,6 +244,116 @@ impl TrackCache {
     }
 }
 
+pub fn is_remote_stream_track(track: &Track) -> bool {
+    !track.source.eq_ignore_ascii_case("local")
+        && (track.url.starts_with("http://") || track.url.starts_with("https://"))
+}
+
+/// Selects the next stream track to pre-warm (Up-Next -> Shuffle -> RepeatMode),
+/// skipping Local tracks and tracks that already have a fresh stream URL.
+pub fn select_next_prewarm_track<'a>(
+    up_next: &'a [Track],
+    queue: &'a [Track],
+    shuffle: &ShuffleState,
+    repeat_mode: RepeatMode,
+    playing_index: Option<usize>,
+    cache: &TrackCache,
+) -> Option<&'a Track> {
+    if repeat_mode == RepeatMode::One {
+        return None;
+    }
+    let candidate = up_next.first().or_else(|| {
+        shuffle
+            .peek_next_on_finish(repeat_mode, playing_index, queue.len())
+            .and_then(|idx| queue.get(idx))
+    })?;
+    if !is_remote_stream_track(candidate) || cache.get_fresh_stream_url(candidate).is_some() {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Single-slot, generation-cancelled background stream URL pre-warmer.
+pub struct PrewarmManager {
+    gen: Arc<AtomicU64>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl Default for PrewarmManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PrewarmManager {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl PrewarmManager {
+    pub fn new() -> Self {
+        Self {
+            gen: Arc::new(AtomicU64::new(0)),
+            active_pid: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_pid.lock() {
+            if let Some(pid) = guard.take() {
+                kill_prewarm_pid(pid);
+            }
+        }
+    }
+
+    pub fn schedule<F>(&self, track: Track, on_resolved: F)
+    where
+        F: FnOnce(Track, String) + Send + 'static,
+    {
+        self.cancel();
+        let gen = self.gen.load(Ordering::SeqCst);
+        let gen_ref = Arc::clone(&self.gen);
+        let pid_ref = Arc::clone(&self.active_pid);
+
+        let _ = std::thread::Builder::new()
+            .name("prewarm-worker".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                if gen_ref.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                let res = crate::search::resolve_stream_url_cancellable(&track.url, &pid_ref);
+                if gen_ref.load(Ordering::SeqCst) == gen {
+                    if let Ok(resolved) = res {
+                        on_resolved(track, resolved);
+                    }
+                }
+                crate::types::trim_allocator();
+            });
+    }
+}
+
+#[cfg(unix)]
+fn kill_prewarm_pid(pid: u32) {
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+}
+
+#[cfg(windows)]
+fn kill_prewarm_pid(pid: u32) {
+    let mut cmd = std::process::Command::new("taskkill");
+    crate::types::hide_window(&mut cmd);
+    let _ = cmd
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +529,43 @@ mod tests {
         assert_eq!(ids, vec!["boosted", "old"]);
 
         assert_eq!(cache.recent_mix(SourceMode::SoundCloud, 10).len(), 1);
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn select_next_prewarm_respects_up_next_shuffle_and_repeat() {
+        let dir = tmp_dir("prewarm");
+        let mut cache = TrackCache::new_in_dir(dir.clone());
+        let yt1 = track("yt1", SourceMode::YouTube);
+        let mut yt2 = track("yt2", SourceMode::YouTube);
+        yt2.url = "https://www.youtube.com/watch?v=yt2".into();
+        let mut local_t = track("loc", SourceMode::Local);
+        local_t.url = "/music/loc.mp3".into();
+        let mut up_next_t = track("up", SourceMode::SoundCloud);
+        up_next_t.url = "https://soundcloud.com/a/up".into();
+
+        let queue = vec![yt1.clone(), yt2.clone(), local_t.clone()];
+        let shuffle = ShuffleState::default();
+
+        // RepeatMode::One returns None
+        assert!(select_next_prewarm_track(&[up_next_t.clone()], &queue, &shuffle, RepeatMode::One, Some(0), &cache).is_none());
+
+        // Up-Next takes priority over main queue
+        let up_slice = [up_next_t.clone()];
+        let picked = select_next_prewarm_track(&up_slice, &queue, &shuffle, RepeatMode::Off, Some(0), &cache);
+        assert_eq!(picked.unwrap().id, "up");
+
+        // Main queue next track
+        let picked = select_next_prewarm_track(&[], &queue, &shuffle, RepeatMode::Off, Some(0), &cache);
+        assert_eq!(picked.unwrap().id, "yt2");
+
+        // Local track is skipped
+        assert!(select_next_prewarm_track(&[], &queue, &shuffle, RepeatMode::Off, Some(1), &cache).is_none());
+
+        // Already-fresh cached track is skipped
+        cache.set_stream_url(&yt2, "https://cdn.example/stream".into(), 3600);
+        assert!(select_next_prewarm_track(&[], &queue, &shuffle, RepeatMode::Off, Some(0), &cache).is_none());
 
         fs::remove_dir_all(dir).ok();
     }

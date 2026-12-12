@@ -15,6 +15,13 @@ use crate::types::{Playlist, Track};
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddTrackStatus {
+    Added,
+    Duplicate,
+    InvalidPlaylist,
+}
+
 #[derive(Debug)]
 pub struct Storage {
     dir: PathBuf,
@@ -162,15 +169,46 @@ impl Storage {
         Ok(true)
     }
 
+    #[allow(dead_code)]
     pub fn add_track_to_playlist(
         &mut self,
         playlist_index: usize,
         track: &Track,
     ) -> io::Result<bool> {
+        Ok(self.add_track_to_playlist_checked(playlist_index, track)? == AddTrackStatus::Added)
+    }
+
+    pub fn add_track_to_playlist_checked(
+        &mut self,
+        playlist_index: usize,
+        track: &Track,
+    ) -> io::Result<AddTrackStatus> {
+        let Some(playlist) = self.playlists.get_mut(playlist_index) else {
+            return Ok(AddTrackStatus::InvalidPlaylist);
+        };
+        if playlist.tracks.iter().any(|existing| existing.identity_eq(track)) {
+            return Ok(AddTrackStatus::Duplicate);
+        }
+        playlist.tracks.push(track.clone());
+        self.save_playlists()?;
+        Ok(AddTrackStatus::Added)
+    }
+
+    pub fn move_track_in_playlist(
+        &mut self,
+        playlist_index: usize,
+        from_index: usize,
+        to_index: usize,
+    ) -> io::Result<bool> {
         let Some(playlist) = self.playlists.get_mut(playlist_index) else {
             return Ok(false);
         };
-        playlist.tracks.push(track.clone());
+        let len = playlist.tracks.len();
+        if from_index >= len || to_index >= len || from_index == to_index {
+            return Ok(false);
+        }
+        let track = playlist.tracks.remove(from_index);
+        playlist.tracks.insert(to_index, track);
         self.save_playlists()?;
         Ok(true)
     }
@@ -199,12 +237,17 @@ impl Storage {
         new_path: &str,
         new_title: &str,
     ) -> io::Result<bool> {
+        let old_art = format!("local-art://{old_path}");
+        let new_art = format!("local-art://{new_path}");
         let mut favorites_changed = false;
         for track in &mut self.favorites {
             if track.url == old_path || track.id == old_path {
                 track.id = new_path.into();
                 track.url = new_path.into();
                 track.title = new_title.into();
+                if track.art_url == old_art {
+                    track.art_url = new_art.clone();
+                }
                 favorites_changed = true;
             }
         }
@@ -216,6 +259,9 @@ impl Storage {
                     track.id = new_path.into();
                     track.url = new_path.into();
                     track.title = new_title.into();
+                    if track.art_url == old_art {
+                        track.art_url = new_art.clone();
+                    }
                     playlists_changed = true;
                 }
             }
@@ -584,6 +630,27 @@ mod tests {
         assert_eq!(reloaded.favorites()[0].url, kept);
         assert_eq!(reloaded.playlists()[0].tracks.len(), 1);
         assert_eq!(reloaded.playlists()[0].tracks[0].id, kept);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn playlist_dedup_and_reorder_persist() {
+        let dir = temp_dir("dedup-reorder");
+        let mut storage = Storage::new_in_dir(dir.clone());
+        let idx = storage.create_playlist("Mix").unwrap();
+        let t1 = track("1", "https://example.com/1");
+        let t2 = track("2", "https://example.com/2");
+
+        assert_eq!(storage.add_track_to_playlist_checked(idx, &t1).unwrap(), AddTrackStatus::Added);
+        assert_eq!(storage.add_track_to_playlist_checked(idx, &t1).unwrap(), AddTrackStatus::Duplicate);
+        assert_eq!(storage.add_track_to_playlist_checked(idx, &t2).unwrap(), AddTrackStatus::Added);
+        assert!(storage.move_track_in_playlist(idx, 1, 0).unwrap());
+
+        let reloaded = Storage::new_in_dir(dir.clone());
+        assert_eq!(reloaded.playlists()[0].tracks.len(), 2);
+        assert_eq!(reloaded.playlists()[0].tracks[0].id, "2");
+        assert_eq!(reloaded.playlists()[0].tracks[1].id, "1");
 
         fs::remove_dir_all(dir).unwrap();
     }
