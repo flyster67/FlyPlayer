@@ -12,10 +12,37 @@ use crate::types::hide_window;
 
 pub const FFMPEG_SAMPLE_RATE: u32 = 48_000;
 pub const FFMPEG_CHANNELS: u32 = 2;
+pub const READY_PREBUFFER_BYTES: usize = 24 * 1024;
 
 const FRAME_BYTES: usize = FFMPEG_CHANNELS as usize * std::mem::size_of::<f32>();
 const STDERR_CAP: usize = 16 * 1024;
 const BACKPRESSURE_DELAY: Duration = Duration::from_millis(5);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamHeaders {
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamError {
+    HttpForbidden(String),
+    NoAudioStream,
+    Other(String),
+}
+
+impl StreamError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoAudioStream => "No audio stream in file".into(),
+            Self::HttpForbidden(message) | Self::Other(message) => message.clone(),
+        }
+    }
+
+    pub fn is_http_forbidden(&self) -> bool {
+        matches!(self, Self::HttpForbidden(_))
+    }
+}
 
 pub fn is_http_url(input: &str) -> bool {
     input.trim().split_once("://").is_some_and(|(scheme, _)| {
@@ -118,7 +145,16 @@ pub fn resolve_ffprobe_bin() -> PathBuf {
     resolve_bin("ffprobe")
 }
 
+#[allow(dead_code)]
 pub fn build_ffmpeg_args(input: &str, start_sec: f64) -> Vec<String> {
+    build_ffmpeg_args_with_headers(input, start_sec, None)
+}
+
+pub fn build_ffmpeg_args_with_headers(
+    input: &str,
+    start_sec: f64,
+    headers: Option<&StreamHeaders>,
+) -> Vec<String> {
     let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error"]
         .into_iter()
         .map(String::from)
@@ -126,6 +162,12 @@ pub fn build_ffmpeg_args(input: &str, start_sec: f64) -> Vec<String> {
     if is_http_url(input) {
         args.extend(
             [
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "200000",
+                "-fflags",
+                "+nobuffer+discardcorrupt",
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
@@ -136,6 +178,20 @@ pub fn build_ffmpeg_args(input: &str, start_sec: f64) -> Vec<String> {
             .into_iter()
             .map(String::from),
         );
+        if let Some(headers) = headers {
+            if let Some(user_agent) = &headers.user_agent {
+                let user_agent = user_agent.trim().replace(['\r', '\n'], "");
+                if !user_agent.is_empty() {
+                    args.extend(["-user_agent".into(), user_agent]);
+                }
+            }
+            if let Some(referer) = &headers.referer {
+                let referer = referer.trim().replace(['\r', '\n'], "");
+                if !referer.is_empty() {
+                    args.extend(["-headers".into(), format!("Referer: {referer}\r\n")]);
+                }
+            }
+        }
     }
     if start_sec > 0.0 {
         args.extend(["-ss".into(), format!("{start_sec:.3}")]);
@@ -154,9 +210,82 @@ pub fn build_ffmpeg_args(input: &str, start_sec: f64) -> Vec<String> {
     args
 }
 
+pub fn build_ytdlp_pipe_args(webpage_url: &str) -> Vec<String> {
+    [
+        "--no-config",
+        "--no-warnings",
+        "--no-playlist",
+        "-f",
+        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+        "-o",
+        "-",
+        webpage_url,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+pub fn build_piped_ffmpeg_args(start_sec: f64) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "200000",
+        "-fflags",
+        "+nobuffer+discardcorrupt",
+        "-i",
+        "pipe:0",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if start_sec > 0.0 {
+        args.extend(["-ss".into(), format!("{start_sec:.3}")]);
+    }
+    args.extend(
+        [
+            "-vn", "-sn", "-dn", "-f", "f32le", "-ac", "2", "-ar", "48000", "pipe:1",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    args
+}
+
+#[allow(dead_code)]
 pub fn classify_ffmpeg_error(stderr: &str, pcm_bytes_read: u64, exit_code: Option<i32>) -> String {
+    classify_stream_error(stderr, pcm_bytes_read, exit_code).message()
+}
+
+pub fn classify_stream_error(
+    stderr: &str,
+    pcm_bytes_read: u64,
+    exit_code: Option<i32>,
+) -> StreamError {
     let detail = stderr.trim();
     let lower = detail.to_ascii_lowercase();
+    if [
+        "403 forbidden",
+        "server returned 403",
+        "http error 403",
+        "status code 403",
+        "410 gone",
+        "server returned 410",
+        "http error 410",
+        "401 unauthorized",
+        "server returned 401",
+        "http error 401",
+    ]
+    .iter()
+    .any(|message| lower.contains(message))
+    {
+        return StreamError::HttpForbidden(format!("FFmpeg failed: {detail}"));
+    }
     if [
         "does not contain any stream",
         "matches no streams",
@@ -168,16 +297,16 @@ pub fn classify_ffmpeg_error(stderr: &str, pcm_bytes_read: u64, exit_code: Optio
     .any(|message| lower.contains(message))
         || (pcm_bytes_read == 0 && detail.is_empty() && exit_code == Some(0))
     {
-        return "No audio stream in file".into();
+        return StreamError::NoAudioStream;
     }
     if !detail.is_empty() {
-        return format!("FFmpeg failed: {detail}");
+        return StreamError::Other(format!("FFmpeg failed: {detail}"));
     }
-    match exit_code {
+    StreamError::Other(match exit_code {
         Some(0) => String::new(),
         Some(code) => format!("FFmpeg exited with code {code}"),
         None => "FFmpeg terminated without an exit code".into(),
-    }
+    })
 }
 
 pub fn parse_ffmpeg_duration_from_stderr(stderr: &str) -> Option<f64> {
@@ -199,16 +328,14 @@ pub fn parse_ffmpeg_duration_from_stderr(stderr: &str) -> Option<f64> {
     })
 }
 
-#[allow(dead_code)]
-pub fn probe_duration(input: &str) -> Option<f64> {
-    probe_duration_cancellable(input, &Arc::new(Mutex::new(None)), None)
-}
-
 pub(crate) fn probe_duration_cancellable(
     input: &str,
     active_pid: &Arc<Mutex<Option<u32>>>,
     generation: Option<(&AtomicU64, u64)>,
 ) -> Option<f64> {
+    if is_http_url(input) {
+        return None;
+    }
     let mut probe = Command::new(resolve_ffprobe_bin());
     hide_window(&mut probe);
     probe
@@ -414,6 +541,7 @@ where
     let mut samples = Vec::with_capacity(16 * 1024 / std::mem::size_of::<f32>());
     let mut carry_len = 0;
     let mut pcm_bytes_read = 0;
+    let mut pushed_bytes = 0;
     let mut on_ready = Some(on_ready);
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -423,7 +551,14 @@ where
             Ok(0) if carry_len != 0 => {
                 return Err("FFmpeg produced an incomplete stereo PCM frame".into());
             }
-            Ok(0) => return Ok(pcm_bytes_read),
+            Ok(0) => {
+                if pushed_bytes > 0 {
+                    if let Some(ready) = on_ready.take() {
+                        ready();
+                    }
+                }
+                return Ok(pcm_bytes_read);
+            }
             Ok(count) => count,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(format!("Failed to read FFmpeg PCM: {err}")),
@@ -441,9 +576,6 @@ where
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         );
         if !samples.is_empty() {
-            if let Some(ready) = on_ready.take() {
-                ready();
-            }
             let mut offset = 0;
             while offset < samples.len() {
                 if cancel.load(Ordering::Acquire) {
@@ -452,6 +584,12 @@ where
                 let offered = samples.len() - offset;
                 let accepted = push_pcm(&samples[offset..]).min(offered);
                 offset += accepted;
+                pushed_bytes += accepted * std::mem::size_of::<f32>();
+                if pushed_bytes >= READY_PREBUFFER_BYTES {
+                    if let Some(ready) = on_ready.take() {
+                        ready();
+                    }
+                }
                 if accepted < offered {
                     thread::sleep(BACKPRESSURE_DELAY);
                 }
@@ -466,14 +604,45 @@ where
 pub struct FfmpegPcmStream {
     cancel: Arc<AtomicBool>,
     active_pid: Arc<Mutex<Option<u32>>>,
+    aux_pid: Arc<Mutex<Option<u32>>>,
     reader: Option<JoinHandle<()>>,
 }
 
 impl FfmpegPcmStream {
-    /// `push_pcm` returns the number of interleaved f32 samples accepted.
-    /// Callbacks run on the reader thread; cancellation suppresses terminal callbacks.
-    pub fn spawn<FPush, FReady, FEof, FErr>(
+    pub fn spawn_with_headers<FPush, FReady, FEof, FErr>(
         input: String,
+        start_sec: f64,
+        headers: Option<StreamHeaders>,
+        push_pcm: FPush,
+        on_ready: FReady,
+        on_eof: FEof,
+        on_error: FErr,
+    ) -> Result<Self, String>
+    where
+        FPush: FnMut(&[f32]) -> usize + Send + 'static,
+        FReady: FnOnce() + Send + 'static,
+        FEof: FnOnce() + Send + 'static,
+        FErr: FnOnce(StreamError) + Send + 'static,
+    {
+        let bin = resolve_ffmpeg_bin();
+        let mut command = Command::new(&bin);
+        hide_window(&mut command);
+        let child = command
+            .args(build_ffmpeg_args_with_headers(
+                &input,
+                start_sec,
+                headers.as_ref(),
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| format!("Failed to start FFmpeg ('{}'): {err}", bin.display()))?;
+        Self::spawn_reader(child, None, push_pcm, on_ready, on_eof, on_error)
+    }
+
+    pub fn spawn_ytdlp_piped_ffmpeg<FPush, FReady, FEof, FErr>(
+        webpage_url: String,
         start_sec: f64,
         push_pcm: FPush,
         on_ready: FReady,
@@ -484,19 +653,61 @@ impl FfmpegPcmStream {
         FPush: FnMut(&[f32]) -> usize + Send + 'static,
         FReady: FnOnce() + Send + 'static,
         FEof: FnOnce() + Send + 'static,
-        FErr: FnOnce(String) + Send + 'static,
+        FErr: FnOnce(StreamError) + Send + 'static,
     {
-        let bin = resolve_ffmpeg_bin();
+        let bin = resolve_bin("yt-dlp");
         let mut command = Command::new(&bin);
         hide_window(&mut command);
         let child = command
-            .args(build_ffmpeg_args(&input, start_sec))
+            .args(build_ytdlp_pipe_args(&webpage_url))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
-            .map_err(|err| format!("Failed to start FFmpeg ('{}'): {err}", bin.display()))?;
+            .map_err(|err| format!("Failed to start yt-dlp ('{}'): {err}", bin.display()))?;
+        let mut aux_child = ChildGuard {
+            active_pid: Arc::new(Mutex::new(Some(child.id()))),
+            child,
+        };
+        let ytdlp_stdout = aux_child
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| "yt-dlp stdout pipe unavailable".to_string())?;
+        let bin = resolve_ffmpeg_bin();
+        let child = {
+            let mut command = Command::new(&bin);
+            hide_window(&mut command);
+            command
+                .args(build_piped_ffmpeg_args(start_sec))
+                .stdin(Stdio::from(ytdlp_stdout))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|err| format!("Failed to start FFmpeg ('{}'): {err}", bin.display()))?
+        }; // Drop the parent's copy of the input pipe immediately after spawning.
+        Self::spawn_reader(child, Some(aux_child), push_pcm, on_ready, on_eof, on_error)
+    }
+
+    fn spawn_reader<FPush, FReady, FEof, FErr>(
+        child: Child,
+        aux_child: Option<ChildGuard>,
+        push_pcm: FPush,
+        on_ready: FReady,
+        on_eof: FEof,
+        on_error: FErr,
+    ) -> Result<Self, String>
+    where
+        FPush: FnMut(&[f32]) -> usize + Send + 'static,
+        FReady: FnOnce() + Send + 'static,
+        FEof: FnOnce() + Send + 'static,
+        FErr: FnOnce(StreamError) + Send + 'static,
+    {
         let active_pid = Arc::new(Mutex::new(Some(child.id())));
+        let aux_pid = aux_child
+            .as_ref()
+            .map(|child| Arc::clone(&child.active_pid))
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
         let mut child = ChildGuard {
             child,
             active_pid: Arc::clone(&active_pid),
@@ -514,6 +725,7 @@ impl FfmpegPcmStream {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_ref = Arc::clone(&cancel);
         let pid_ref = Arc::clone(&active_pid);
+        let aux_pid_ref = Arc::clone(&aux_pid);
         let reader = thread::Builder::new()
             .name("fp-ffmpeg".into())
             .stack_size(128 * 1024)
@@ -526,18 +738,23 @@ impl FfmpegPcmStream {
                     Ok(reader) => reader,
                     Err(err) => {
                         drop(child);
+                        drop(aux_child);
                         if !cancel_ref.load(Ordering::Acquire) {
-                            on_error(format!("Failed to start FFmpeg stderr reader: {err}"));
+                            on_error(StreamError::Other(format!(
+                                "Failed to start FFmpeg stderr reader: {err}"
+                            )));
                         }
                         return;
                     }
                 };
                 let pcm = read_pcm(stdout, &cancel_ref, push_pcm, on_ready);
                 if pcm.is_err() || cancel_ref.load(Ordering::Acquire) {
+                    kill_active_pid(&aux_pid_ref);
                     kill_active_pid(&pid_ref);
                 }
                 let status = child.wait();
                 drop(child);
+                drop(aux_child);
                 let stderr = stderr_reader
                     .join()
                     .map_err(|_| "FFmpeg stderr reader panicked".to_string())
@@ -546,14 +763,16 @@ impl FfmpegPcmStream {
                     return;
                 }
                 match (pcm, status, stderr) {
-                    (Err(err), _, _) => on_error(err),
-                    (_, Err(err), _) => on_error(format!("Failed to wait for FFmpeg: {err}")),
-                    (_, _, Err(err)) => on_error(err),
+                    (Err(err), _, _) => on_error(StreamError::Other(err)),
+                    (_, Err(err), _) => on_error(StreamError::Other(format!(
+                        "Failed to wait for FFmpeg: {err}"
+                    ))),
+                    (_, _, Err(err)) => on_error(StreamError::Other(err)),
                     (Ok(count), Ok(status), Ok(stderr)) => {
                         if status.success() && count > 0 {
                             on_eof();
                         } else {
-                            on_error(classify_ffmpeg_error(&stderr, count, status.code()));
+                            on_error(classify_stream_error(&stderr, count, status.code()));
                         }
                     }
                 }
@@ -562,12 +781,14 @@ impl FfmpegPcmStream {
         Ok(Self {
             cancel,
             active_pid,
+            aux_pid,
             reader: Some(reader),
         })
     }
 
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        kill_active_pid(&self.aux_pid);
         kill_active_pid(&self.active_pid);
         if let Some(reader) = self.reader.take() {
             // A callback may drop its own stream; a thread cannot join itself.
@@ -595,6 +816,7 @@ mod tests {
         let active_pid = Arc::new(Mutex::new(None));
         let generation = AtomicU64::new(2);
         let mut command = Command::new("flyplayer-process-must-not-be-launched");
+        hide_window(&mut command);
         let error =
             output_cancellable(&mut command, &active_pid, Some((&generation, 1))).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
@@ -606,6 +828,7 @@ mod tests {
     fn cancellable_output_drains_both_pipes_and_clears_the_pid() {
         let active_pid = Arc::new(Mutex::new(None));
         let mut command = Command::new("sh");
+        hide_window(&mut command);
         command
             .args(["-c", "printf stdout; printf stderr >&2"])
             .stdin(Stdio::null())
@@ -626,6 +849,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             let mut command = Command::new("cat");
+            hide_window(&mut command);
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -645,6 +869,99 @@ mod tests {
         worker.join().unwrap();
         assert!(!output.status.success());
         assert!(active_pid.lock().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn piped_stream_stop_and_drop_kill_and_reap_both_processes() {
+        for stop_explicitly in [true, false] {
+            let mut command = Command::new("cat");
+            hide_window(&mut command);
+            let child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut aux_child = ChildGuard {
+                active_pid: Arc::new(Mutex::new(Some(child.id()))),
+                child,
+            };
+            // Keep the producer waiting for input until cancellation kills it.
+            let _stdin = aux_child.child.stdin.take().unwrap();
+            let stdout = aux_child.child.stdout.take().unwrap();
+            let child = {
+                let mut command = Command::new("cat");
+                hide_window(&mut command);
+                command
+                    .stdin(Stdio::from(stdout))
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            };
+            let callbacks = Arc::new(AtomicU64::new(0));
+            let eof_callbacks = Arc::clone(&callbacks);
+            let error_callbacks = Arc::clone(&callbacks);
+            let mut stream = FfmpegPcmStream::spawn_reader(
+                child,
+                Some(aux_child),
+                |samples| samples.len(),
+                || panic!("An empty pipe must not announce readiness"),
+                move || {
+                    eof_callbacks.fetch_add(1, Ordering::Relaxed);
+                },
+                move |_| {
+                    error_callbacks.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+            let active_pid = Arc::clone(&stream.active_pid);
+            let aux_pid = Arc::clone(&stream.aux_pid);
+            let pids = [
+                active_pid.lock().unwrap().unwrap(),
+                aux_pid.lock().unwrap().unwrap(),
+            ];
+            if stop_explicitly {
+                stream.stop();
+            }
+            drop(stream);
+            assert!(active_pid.lock().unwrap().is_none());
+            assert!(aux_pid.lock().unwrap().is_none());
+            assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+            for pid in pids {
+                assert_eq!(
+                    unsafe {
+                        libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG)
+                    },
+                    -1
+                );
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_duration_skips_http_urls_before_process_management() {
+        let active_pid = Arc::new(Mutex::new(None));
+        let generation = AtomicU64::new(2);
+        let active = active_pid.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = ["http://example.test/a", "https://a", " HTTPS://a "].map(|input| {
+                    probe_duration_cancellable(input, &active_pid, Some((&generation, 1)))
+                });
+                let _ = tx.send(result);
+            });
+            // A cancelled generation prevents a regressed probe from spawning once unlocked.
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(active);
+            assert_eq!(result.unwrap(), [None; 3]);
+        });
     }
 
     #[test]
@@ -696,6 +1013,12 @@ mod tests {
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "200000",
+                "-fflags",
+                "+nobuffer+discardcorrupt",
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
@@ -716,6 +1039,132 @@ mod tests {
                 "pipe:1",
             ]
         );
+    }
+
+    #[test]
+    fn http_headers_and_low_latency_options_precede_input() {
+        let headers = StreamHeaders {
+            user_agent: Some("FlyPlayer/1.0".into()),
+            referer: Some("https://example.test/watch".into()),
+        };
+        let input = "https://cdn.test/song";
+        let args = build_ffmpeg_args_with_headers(input, 12.34567, Some(&headers));
+        let input_index = args.iter().position(|arg| arg == "-i").unwrap();
+        assert_eq!(
+            &args[..input_index],
+            [
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "200000",
+                "-fflags",
+                "+nobuffer+discardcorrupt",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
+                "-user_agent",
+                "FlyPlayer/1.0",
+                "-headers",
+                "Referer: https://example.test/watch\r\n",
+                "-ss",
+                "12.346",
+            ]
+        );
+        assert_eq!(args[input_index + 1], input);
+        assert_eq!(
+            build_ffmpeg_args_with_headers("song.wav", 0.0, Some(&headers)),
+            build_ffmpeg_args("song.wav", 0.0)
+        );
+    }
+
+    #[test]
+    fn http_headers_strip_crlf_and_omit_empty_values() {
+        let input = "https://cdn.test/song";
+        let headers = StreamHeaders {
+            user_agent: Some(" \tFly\rPlayer\n/1.0\r\n ".into()),
+            referer: Some(" \r\nhttps://example.test/\r\nwatch\n ".into()),
+        };
+        let args = build_ffmpeg_args_with_headers(input, 0.0, Some(&headers));
+        let ua = args.iter().position(|arg| arg == "-user_agent").unwrap();
+        let referer = args.iter().position(|arg| arg == "-headers").unwrap();
+        assert_eq!(args[ua + 1], "FlyPlayer/1.0");
+        assert_eq!(args[referer + 1], "Referer: https://example.test/watch\r\n");
+        for headers in [
+            StreamHeaders::default(),
+            StreamHeaders {
+                user_agent: Some(" \r\n\t".into()),
+                referer: Some("\n \r\n".into()),
+            },
+        ] {
+            assert_eq!(
+                build_ffmpeg_args_with_headers(input, 0.0, Some(&headers)),
+                build_ffmpeg_args(input, 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn ytdlp_pipe_args_select_audio_and_stdout() {
+        let url = "https://example.test/watch?v=123&list=456";
+        assert_eq!(
+            build_ytdlp_pipe_args(url),
+            [
+                "--no-config",
+                "--no-warnings",
+                "--no-playlist",
+                "-f",
+                "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+                "-o",
+                "-",
+                url,
+            ]
+        );
+    }
+
+    #[test]
+    fn piped_ffmpeg_args_seek_after_pipe_input() {
+        assert_eq!(
+            build_piped_ffmpeg_args(12.34567),
+            [
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "200000",
+                "-fflags",
+                "+nobuffer+discardcorrupt",
+                "-i",
+                "pipe:0",
+                "-ss",
+                "12.346",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-f",
+                "f32le",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "pipe:1",
+            ]
+        );
+        for start in [0.0, -0.0, -1.0, f64::NAN] {
+            let args = build_piped_ffmpeg_args(start);
+            assert!(!args.iter().any(|arg| arg == "-ss"));
+            let input_index = args.iter().position(|arg| arg == "-i").unwrap();
+            assert_eq!(&args[input_index..input_index + 3], ["-i", "pipe:0", "-vn"]);
+        }
     }
 
     #[test]
@@ -869,6 +1318,9 @@ mod tests {
             "No audio track in input",
             "No streams to mux were specified",
         ] {
+            let error = classify_stream_error(stderr, 0, Some(1));
+            assert_eq!(error, StreamError::NoAudioStream);
+            assert!(!error.is_http_forbidden());
             assert_eq!(
                 classify_ffmpeg_error(stderr, 0, Some(1)),
                 "No audio stream in file"
@@ -878,6 +1330,34 @@ mod tests {
             classify_ffmpeg_error("", 0, Some(0)),
             "No audio stream in file"
         );
+        assert_eq!(
+            classify_stream_error("", 0, Some(0)),
+            StreamError::NoAudioStream
+        );
+    }
+
+    #[test]
+    fn http_errors_are_forbidden_before_streamless_errors() {
+        for stderr in [
+            "403 Forbidden",
+            "Server returned 403",
+            "HTTP error 403",
+            "Status code 403",
+            "410 Gone",
+            "SERVER RETURNED 410",
+            "HTTP error 410",
+            "401 Unauthorized",
+            "Server returned 401",
+            "HTTP ERROR 401",
+        ] {
+            let stderr = format!("  {stderr}\nNo audio stream found\n");
+            let error = classify_stream_error(&stderr, 0, Some(1));
+            let message = format!("FFmpeg failed: {}", stderr.trim());
+            assert_eq!(error, StreamError::HttpForbidden(message.clone()));
+            assert!(error.is_http_forbidden());
+            assert_eq!(error.message(), message);
+            assert_eq!(classify_ffmpeg_error(&stderr, 0, Some(1)), message);
+        }
     }
 
     #[test]
@@ -889,6 +1369,13 @@ mod tests {
         ] {
             assert!(classify_ffmpeg_error(stderr, 0, Some(1)).contains(stderr));
         }
+        let error = classify_stream_error("  Invalid data\n", 0, Some(1));
+        assert_eq!(
+            error,
+            StreamError::Other("FFmpeg failed: Invalid data".into())
+        );
+        assert!(!error.is_http_forbidden());
+        assert_eq!(error.message(), "FFmpeg failed: Invalid data");
         assert_eq!(classify_ffmpeg_error("", 8, Some(0)), "");
         assert_eq!(
             classify_ffmpeg_error("", 0, Some(7)),
@@ -923,6 +1410,7 @@ mod tests {
             TinyReads(Cursor::new(bytes)),
             &AtomicBool::new(false),
             |samples| {
+                assert_eq!(ready.get(), 0, "Short streams become ready at clean EOF");
                 calls += 1;
                 let accepted = if calls == 1 { 0 } else { samples.len().min(1) };
                 received.extend_from_slice(&samples[..accepted]);
@@ -937,16 +1425,68 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_frames_fail_without_announcing_ready() {
-        let ready = Cell::new(false);
-        let result = read_pcm(
-            Cursor::new(vec![0; FRAME_BYTES - 1]),
-            &AtomicBool::new(false),
-            |_| panic!("incomplete frames must not be offered"),
-            || ready.set(true),
+    fn readiness_waits_for_accepted_prebuffer_bytes() {
+        let pushed_bytes = Cell::new(0);
+        let ready = Cell::new(0);
+        let mut calls = 0;
+        let byte_count = READY_PREBUFFER_BYTES + FRAME_BYTES * 2;
+        assert_eq!(
+            read_pcm(
+                Cursor::new(vec![0; byte_count]),
+                &AtomicBool::new(false),
+                |samples| {
+                    assert_eq!(
+                        ready.get(),
+                        usize::from(pushed_bytes.get() >= READY_PREBUFFER_BYTES)
+                    );
+                    calls += 1;
+                    let accepted = if calls == 1 {
+                        0
+                    } else {
+                        samples.len().min(1024)
+                    };
+                    pushed_bytes.set(pushed_bytes.get() + accepted * std::mem::size_of::<f32>());
+                    accepted
+                },
+                || {
+                    assert_eq!(pushed_bytes.get(), READY_PREBUFFER_BYTES);
+                    ready.set(ready.get() + 1);
+                },
+            )
+            .unwrap(),
+            byte_count as u64
         );
-        assert!(result.unwrap_err().contains("incomplete stereo PCM frame"));
-        assert!(!ready.get());
+        assert_eq!(pushed_bytes.get(), byte_count);
+        assert_eq!(ready.get(), 1);
+    }
+
+    #[test]
+    fn empty_pcm_does_not_announce_ready() {
+        assert_eq!(
+            read_pcm(
+                io::empty(),
+                &AtomicBool::new(false),
+                |_| panic!("Empty input must not offer samples"),
+                || panic!("Empty input must not announce readiness"),
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn incomplete_frames_fail_without_announcing_ready() {
+        for byte_count in [FRAME_BYTES - 1, FRAME_BYTES + 1, READY_PREBUFFER_BYTES - 1] {
+            let ready = Cell::new(false);
+            let result = read_pcm(
+                Cursor::new(vec![0; byte_count]),
+                &AtomicBool::new(false),
+                |samples| samples.len(),
+                || ready.set(true),
+            );
+            assert!(result.unwrap_err().contains("incomplete stereo PCM frame"));
+            assert!(!ready.get());
+        }
     }
 
     #[test]

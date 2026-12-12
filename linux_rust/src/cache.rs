@@ -33,6 +33,12 @@ pub struct CachedTrack {
     pub stream_url: String,
     #[serde(default)]
     pub stream_expires_ts: u64,
+    #[serde(default)]
+    pub stream_user_agent: Option<String>,
+    #[serde(default)]
+    pub stream_referer: Option<String>,
+    #[serde(default)]
+    pub stream_duration_secs: Option<u64>,
 }
 
 impl CachedTrack {
@@ -135,6 +141,9 @@ impl TrackCache {
             play_count: 0,
             stream_url: String::new(),
             stream_expires_ts: 0,
+            stream_user_agent: None,
+            stream_referer: None,
+            stream_duration_secs: None,
         });
         self.entries.last_mut().expect("just pushed")
     }
@@ -161,26 +170,48 @@ impl TrackCache {
         self.enforce_cap();
     }
 
-    pub fn set_stream_url(&mut self, track: &Track, stream_url: String, ttl_secs: u64) {
+    pub fn set_resolved_stream(
+        &mut self,
+        track: &Track,
+        stream: crate::search::ResolvedStream,
+        ttl_secs: u64,
+    ) {
         let now = now_ts();
         let entry = self.upsert(track, now);
-        entry.stream_url = stream_url;
+        entry.stream_url = stream.url;
+        entry.stream_user_agent = stream.user_agent;
+        entry.stream_referer = stream.referer;
+        entry.stream_duration_secs = stream.duration_secs;
         entry.stream_expires_ts = now.saturating_add(ttl_secs);
         self.enforce_cap();
     }
 
-    pub fn get_fresh_stream_url(&self, track: &Track) -> Option<&str> {
-        let now = now_ts();
-        self.entries
-            .iter()
-            .find(|e| e.track.identity_eq(track))
-            .and_then(|e| {
-                if now < e.stream_expires_ts && !e.stream_url.is_empty() {
-                    Some(e.stream_url.as_str())
-                } else {
-                    None
-                }
-            })
+    pub fn get_fresh_resolved_stream(
+        &self,
+        track: &Track,
+    ) -> Option<crate::search::ResolvedStream> {
+        let entry = self.entries.iter().find(|e| e.track.identity_eq(track))?;
+        if now_ts() >= entry.stream_expires_ts || entry.stream_url.is_empty() {
+            return None;
+        }
+        Some(crate::search::ResolvedStream {
+            url: entry.stream_url.clone(),
+            user_agent: entry.stream_user_agent.clone(),
+            referer: entry.stream_referer.clone(),
+            duration_secs: entry.stream_duration_secs,
+        })
+    }
+
+    pub fn invalidate(&mut self, key: &str) {
+        for entry in &mut self.entries {
+            if entry.track.url == key || entry.track.id == key || entry.stream_url == key {
+                entry.stream_url.clear();
+                entry.stream_expires_ts = 0;
+                entry.stream_user_agent = None;
+                entry.stream_referer = None;
+                entry.stream_duration_secs = None;
+            }
+        }
     }
 
     pub fn recent_mix(&self, source: SourceMode, limit: usize) -> Vec<Track> {
@@ -202,7 +233,7 @@ impl TrackCache {
             .iter()
             .filter(|e| {
                 SourceMode::from_str_lossy(&e.track.source) == source
-                    && self.get_fresh_stream_url(&e.track).is_none()
+                    && self.get_fresh_resolved_stream(&e.track).is_none()
             })
             .collect();
         hits.sort_by(|a, b| b.score().cmp(&a.score()));
@@ -267,7 +298,7 @@ pub fn select_next_prewarm_track<'a>(
             .peek_next_on_finish(repeat_mode, playing_index, queue.len())
             .and_then(|idx| queue.get(idx))
     })?;
-    if !is_remote_stream_track(candidate) || cache.get_fresh_stream_url(candidate).is_some() {
+    if !is_remote_stream_track(candidate) || cache.get_fresh_resolved_stream(candidate).is_some() {
         return None;
     }
     Some(candidate)
@@ -308,9 +339,9 @@ impl PrewarmManager {
         }
     }
 
-    pub fn schedule<F>(&self, track: Track, on_resolved: F)
+    pub fn schedule_resolved<F>(&self, track: Track, on_resolved: F)
     where
-        F: FnOnce(Track, String) + Send + 'static,
+        F: FnOnce(Track, crate::search::ResolvedStream) + Send + 'static,
     {
         self.cancel();
         let gen = self.gen.load(Ordering::SeqCst);
@@ -324,7 +355,7 @@ impl PrewarmManager {
                 if gen_ref.load(Ordering::SeqCst) != gen {
                     return;
                 }
-                let res = crate::search::resolve_stream_url_cancellable(&track.url, &pid_ref);
+                let res = crate::search::resolve_stream_cancellable(&track.url, &pid_ref);
                 if gen_ref.load(Ordering::SeqCst) == gen {
                     if let Ok(resolved) = res {
                         on_resolved(track, resolved);
@@ -386,6 +417,13 @@ mod tests {
         }
     }
 
+    fn resolved_stream(url: &str) -> crate::search::ResolvedStream {
+        crate::search::ResolvedStream {
+            url: url.to_string(),
+            ..Default::default()
+        }
+    }
+
     fn entry(track: Track, ts: u64, plays: u32) -> CachedTrack {
         CachedTrack {
             track,
@@ -394,6 +432,9 @@ mod tests {
             play_count: plays,
             stream_url: String::new(),
             stream_expires_ts: 0,
+            stream_user_agent: None,
+            stream_referer: None,
+            stream_duration_secs: None,
         }
     }
 
@@ -404,7 +445,7 @@ mod tests {
         let mut cache = TrackCache::new_in_dir(dir.clone());
         cache.record_search_results(SourceMode::YouTube, "lofi", &[song.clone()]);
         cache.record_play(&song);
-        cache.set_stream_url(&song, "https://stream.test/1".to_string(), 3600);
+        cache.set_resolved_stream(&song, resolved_stream("https://stream.test/1"), 3600);
         cache.save().unwrap();
 
         let loaded = TrackCache::load_in_dir(dir.clone());
@@ -415,10 +456,135 @@ mod tests {
         assert_eq!(loaded_entry.play_count, 1);
         assert_eq!(loaded_entry.stream_url, "https://stream.test/1");
         assert_eq!(
-            loaded.get_fresh_stream_url(&song),
-            Some("https://stream.test/1")
+            loaded.get_fresh_resolved_stream(&song),
+            Some(resolved_stream("https://stream.test/1"))
         );
 
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn resolved_stream_jsonl_roundtrip_and_legacy_defaults() {
+        let dir = tmp_dir("resolved_roundtrip");
+        let song = track("headers", SourceMode::YouTube);
+        let legacy_song = track("legacy", SourceMode::SoundCloud);
+        let stream = crate::search::ResolvedStream {
+            url: "https://stream.test/audio".into(),
+            user_agent: Some("Player UA".into()),
+            referer: Some("https://youtube.com/".into()),
+            duration_secs: Some(213),
+        };
+        let mut cache = TrackCache::new_in_dir(dir.clone());
+        cache.set_resolved_stream(&song, stream.clone(), 3600);
+        cache.save().unwrap();
+        let legacy = serde_json::json!({
+            "track": legacy_song, "stream_url": "https://stream.test/legacy",
+            "stream_expires_ts": now_ts() + 3600
+        });
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(cache.path())
+                .unwrap(),
+            "{legacy}"
+        )
+        .unwrap();
+
+        let loaded = TrackCache::load_in_dir(dir.clone());
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(
+            loaded.get_fresh_resolved_stream(&song),
+            Some(stream.clone())
+        );
+        let legacy_stream = crate::search::ResolvedStream {
+            url: "https://stream.test/legacy".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            loaded.get_fresh_resolved_stream(&legacy_song),
+            Some(legacy_stream.clone())
+        );
+        loaded.save().unwrap();
+        let mut reloaded = TrackCache::load_in_dir(dir.clone());
+        assert_eq!(reloaded.get_fresh_resolved_stream(&song), Some(stream));
+        assert_eq!(
+            reloaded.get_fresh_resolved_stream(&legacy_song),
+            Some(legacy_stream)
+        );
+
+        reloaded.set_resolved_stream(&song, resolved_stream("https://stream.test/replaced"), 3600);
+        assert_eq!(
+            reloaded.get_fresh_resolved_stream(&song),
+            Some(crate::search::ResolvedStream {
+                url: "https://stream.test/replaced".into(),
+                ..Default::default()
+            })
+        );
+        reloaded.set_resolved_stream(&song, resolved_stream("https://stream.test/expired"), 0);
+        assert!(reloaded.get_fresh_resolved_stream(&song).is_none());
+        reloaded.set_resolved_stream(&song, resolved_stream(""), 3600);
+        assert!(reloaded.get_fresh_resolved_stream(&song).is_none());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn invalidate_clears_all_matching_streams_and_preserves_tracks() {
+        let dir = tmp_dir("invalidate");
+        let mut cache = TrackCache::new_in_dir(dir.clone());
+        let by_id = track("key", SourceMode::YouTube);
+        let mut by_url = track("url", SourceMode::YouTube);
+        by_url.url = "key".into();
+        let by_stream = track("stream", SourceMode::YouTube);
+        let untouched = track("other", SourceMode::SoundCloud);
+        for song in [&by_id, &by_url, &by_stream, &untouched] {
+            cache.record_play(song);
+            cache.set_resolved_stream(
+                song,
+                crate::search::ResolvedStream {
+                    url: if song.id == "stream" {
+                        "key".into()
+                    } else {
+                        format!("https://stream.test/{}", song.id)
+                    },
+                    user_agent: Some("UA".into()),
+                    referer: Some("https://youtube.com/".into()),
+                    duration_secs: Some(60),
+                },
+                3600,
+            );
+        }
+        let untouched_stream = cache.get_fresh_resolved_stream(&untouched);
+        cache.invalidate("missing");
+        assert_eq!(
+            cache
+                .entries
+                .iter()
+                .filter(|e| !e.stream_url.is_empty())
+                .count(),
+            4
+        );
+        cache.invalidate("key");
+        assert_eq!(cache.entries.len(), 4);
+        for song in [&by_id, &by_url, &by_stream] {
+            let entry = cache
+                .entries
+                .iter()
+                .find(|e| e.track.identity_eq(song))
+                .unwrap();
+            assert!(entry.stream_url.is_empty());
+            assert_eq!(entry.stream_expires_ts, 0);
+            assert_eq!(entry.stream_user_agent, None);
+            assert_eq!(entry.stream_referer, None);
+            assert_eq!(entry.stream_duration_secs, None);
+            assert_eq!(entry.play_count, 1);
+            assert!(cache.get_fresh_resolved_stream(song).is_none());
+        }
+        assert_eq!(
+            cache.get_fresh_resolved_stream(&untouched),
+            untouched_stream
+        );
+        cache.invalidate("key");
+        assert_eq!(cache.entries.len(), 4);
         fs::remove_dir_all(dir).ok();
     }
 
@@ -488,23 +654,23 @@ mod tests {
         let song = track("ttl", SourceMode::SoundCloud);
         let mut cache = TrackCache::new_in_dir(dir.clone());
 
-        cache.set_stream_url(&song, "https://stream.test/old".to_string(), 0);
-        assert_eq!(cache.get_fresh_stream_url(&song), None);
+        cache.set_resolved_stream(&song, resolved_stream("https://stream.test/old"), 0);
+        assert_eq!(cache.get_fresh_resolved_stream(&song), None);
         let prefetch = cache.top_prefetch_candidates(SourceMode::SoundCloud, 10);
         assert_eq!(prefetch.len(), 1);
         assert_eq!(prefetch[0].id, song.id);
 
-        cache.set_stream_url(&song, "https://stream.test/fresh".to_string(), 3600);
+        cache.set_resolved_stream(&song, resolved_stream("https://stream.test/fresh"), 3600);
         assert_eq!(
-            cache.get_fresh_stream_url(&song),
-            Some("https://stream.test/fresh")
+            cache.get_fresh_resolved_stream(&song),
+            Some(resolved_stream("https://stream.test/fresh"))
         );
         assert!(cache
             .top_prefetch_candidates(SourceMode::SoundCloud, 10)
             .is_empty());
 
         cache.entries[0].stream_expires_ts = now_ts().saturating_sub(1);
-        assert_eq!(cache.get_fresh_stream_url(&song), None);
+        assert_eq!(cache.get_fresh_resolved_stream(&song), None);
 
         fs::remove_dir_all(dir).ok();
     }
@@ -564,7 +730,7 @@ mod tests {
         assert!(select_next_prewarm_track(&[], &queue, &shuffle, RepeatMode::Off, Some(1), &cache).is_none());
 
         // Already-fresh cached track is skipped
-        cache.set_stream_url(&yt2, "https://cdn.example/stream".into(), 3600);
+        cache.set_resolved_stream(&yt2, resolved_stream("https://cdn.example/stream"), 3600);
         assert!(select_next_prewarm_track(&[], &queue, &shuffle, RepeatMode::Off, Some(0), &cache).is_none());
 
         fs::remove_dir_all(dir).ok();

@@ -17,9 +17,20 @@ const BATCH_MAX_TRACKS: usize = 5;
 const BATCH_FLUSH_MS: u64 = 50;
 const MAX_INNERTUBE_BYTES: u64 = 2 * 1024 * 1024;
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
+const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YOUTUBE_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const INNERTUBE_CLIENT_VERSION: &str = "2.20250101.00.00";
 const YOUTUBE_SEARCH_PARAMS: &str = "EgIQAQ==";
+
+static PLAYER_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub duration_secs: Option<u64>,
+}
 
 #[derive(Debug, Clone)]
 pub enum SearchEvent {
@@ -1361,6 +1372,32 @@ fn is_youtube_video_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+pub fn extract_youtube_video_id(url: &str) -> Option<String> {
+    let url = ureq::get(url.trim()).request_url().ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    let id = match url.host() {
+        "youtu.be" => path.strip_prefix('/')?.to_string(),
+        "youtube.com" | "www.youtube.com" | "music.youtube.com" | "m.youtube.com" => {
+            if path == "/watch" {
+                url.as_url()
+                    .query_pairs()
+                    .find(|(key, _)| key == "v")?
+                    .1
+                    .into_owned()
+            } else {
+                path.strip_prefix("/shorts/")
+                    .or_else(|| path.strip_prefix("/embed/"))?
+                    .to_string()
+            }
+        }
+        _ => return None,
+    };
+    is_youtube_video_id(&id).then_some(id)
+}
+
 fn json_id(val: &Value) -> String {
     match val.get("id") {
         Some(Value::String(s)) => s.trim().to_string(),
@@ -1457,90 +1494,260 @@ fn extract_thumbnail(val: &Value) -> String {
     best_url.unwrap_or_default()
 }
 
-pub fn resolve_stream_url_cancellable(
-    url: &str,
-    active_pid: &Arc<Mutex<Option<u32>>>,
-) -> Result<String, String> {
-    resolve_stream_url_with_generation(url, active_pid, None)
+fn stream_header_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case("NA") && !value.eq_ignore_ascii_case("None"))
+        .then(|| value.to_string())
 }
 
-pub(crate) fn resolve_stream_url_with_generation(
+pub fn parse_innertube_player_stream(bytes: &[u8], user_agent: &str) -> Option<ResolvedStream> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if let Some(status) = value.pointer("/playabilityStatus/status") {
+        if status.as_str() != Some("OK") {
+            return None;
+        }
+    }
+    let number = |value: &Value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse::<u64>().ok())
+    };
+    let streaming = value.get("streamingData")?;
+    let format = ["adaptiveFormats", "formats"].iter().find_map(|key| {
+        streaming
+            .get(key)?
+            .as_array()?
+            .iter()
+            .filter(|format| {
+                format.get("signatureCipher").is_none()
+                    && format.get("cipher").is_none()
+                    && format
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .is_some_and(|mime| mime.starts_with("audio/"))
+                    && format
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_http_url)
+            })
+            .max_by_key(|format| {
+                let mime = format
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let codec_rank = if mime.contains("opus") || mime.contains("audio/webm") {
+                    2
+                } else if mime.contains("audio/mp4") || mime.contains("mp4a") {
+                    1
+                } else {
+                    0
+                };
+                let bitrate = format
+                    .get("averageBitrate")
+                    .and_then(number)
+                    .or_else(|| format.get("bitrate").and_then(number))
+                    .unwrap_or(0);
+                (codec_rank, bitrate)
+            })
+    })?;
+    let duration_secs = format
+        .get("approxDurationMs")
+        .and_then(number)
+        .map(|ms| ms.saturating_add(500) / 1000)
+        .or_else(|| {
+            value
+                .pointer("/videoDetails/lengthSeconds")
+                .and_then(number)
+        });
+    Some(ResolvedStream {
+        url: format.get("url")?.as_str()?.trim().to_string(),
+        user_agent: stream_header_value(user_agent),
+        referer: Some("https://www.youtube.com/".to_string()),
+        duration_secs,
+    })
+}
+
+pub fn try_resolve_youtube_innertube(
+    video_id: &str,
+    generation: Option<(&AtomicU64, u64)>,
+) -> Option<ResolvedStream> {
+    let is_stale = || generation.is_some_and(|(g, expected)| g.load(Ordering::SeqCst) != expected);
+    if is_stale() || !is_youtube_video_id(video_id) {
+        return None;
+    }
+    let agent = PLAYER_HTTP_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout_read(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+    });
+    for (client, user_agent) in [
+        (serde_json::json!({
+            "clientName": "ANDROID_VR", "clientVersion": "1.60.19",
+            "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32,
+            "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"
+        }), "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+        (serde_json::json!({
+            "clientName": "IOS", "clientVersion": "20.10.4",
+            "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+            "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US"
+        }), "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"),
+    ] {
+        if is_stale() {
+            return None;
+        }
+        let parsed = (|| {
+            let body = serde_json::json!({
+                "context": {"client": client}, "videoId": video_id,
+                "contentCheckOk": true, "racyCheckOk": true
+            }).to_string();
+            let response = agent.post(INNERTUBE_PLAYER_URL)
+                .set("Content-Type", "application/json")
+                .set("User-Agent", user_agent)
+                .set("Origin", "https://www.youtube.com")
+                .set("Referer", "https://www.youtube.com/")
+                .send_string(&body).ok()?;
+            if is_stale() {
+                return None;
+            }
+            let buf = read_bounded_response(response)?;
+            let parsed = if is_stale() {
+                None
+            } else {
+                parse_innertube_player_stream(&buf, user_agent)
+            };
+            drop(buf);
+            parsed
+        })();
+        crate::types::trim_allocator();
+        if is_stale() {
+            return None;
+        }
+        if parsed.is_some() {
+            return parsed;
+        }
+    }
+    None
+}
+
+pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
+    let fields: Vec<_> = line.split('\t').map(str::trim).collect();
+    let (duration, headers, referer, url) = match fields.as_slice() {
+        [duration, headers, url] => (*duration, *headers, None, *url),
+        [duration, headers, referer, url] => {
+            (*duration, *headers, stream_header_value(referer), *url)
+        }
+        _ => return None,
+    };
+    if !is_http_url(url) {
+        return None;
+    }
+    let (user_agent, referer) = match serde_json::from_str::<Value>(headers) {
+        Ok(Value::Object(headers)) => {
+            let header = |name: &str| {
+                headers.iter().find_map(|(key, value)| {
+                    if key.eq_ignore_ascii_case(name) {
+                        value.as_str().and_then(stream_header_value)
+                    } else {
+                        None
+                    }
+                })
+            };
+            (header("User-Agent"), header("Referer").or(referer))
+        }
+        Err(_) => (stream_header_value(headers), referer),
+        _ => (None, referer),
+    };
+    Some(ResolvedStream {
+        url: url.to_string(),
+        user_agent,
+        referer,
+        duration_secs: duration
+            .parse::<f64>()
+            .ok()
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| d.round() as u64),
+    })
+}
+
+pub(crate) fn resolve_stream_via_ytdlp_with_generation(
     url: &str,
     active_pid: &Arc<Mutex<Option<u32>>>,
     generation: Option<(&AtomicU64, u64)>,
-) -> Result<String, String> {
+) -> Result<ResolvedStream, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("Empty track URL".to_string());
+    }
+    if generation.is_some_and(|(g, expected)| g.load(Ordering::SeqCst) != expected) {
+        return Err("Stream resolution cancelled".to_string());
     }
 
     let mut cmd = Command::new("yt-dlp");
     hide_window(&mut cmd);
     cmd.args([
-        "-g",
-        "-f",
-        "bestaudio/best",
-        "--no-playlist",
+        "--no-config",
         "--no-warnings",
+        "--no-playlist",
         "--socket-timeout",
         "8",
+        "-f",
+        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+        "--print",
+        // A dotted User-Agent lookup can return "NA"; print the full header object.
+        "%(duration)s\t%(http_headers)j\t%(url)s",
         trimmed,
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let output = crate::audio_ffmpeg::output_cancellable(&mut cmd, active_pid, generation)
-        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format_yt_dlp_error(output.status.code(), &stderr));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "yt-dlp returned no stream URL".to_string())
+    let result = crate::audio_ffmpeg::output_cancellable(&mut cmd, active_pid, generation)
+        .map_err(|e| format!("Failed to run yt-dlp: {e}"))
+        .and_then(|output| {
+            if generation.is_some_and(|(g, expected)| g.load(Ordering::SeqCst) != expected) {
+                return Err("Stream resolution cancelled".to_string());
+            }
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format_yt_dlp_error(output.status.code(), &stderr));
+            }
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find_map(parse_ytdlp_print_line)
+                .ok_or_else(|| "yt-dlp returned no stream URL".to_string())
+        });
+    crate::types::trim_allocator();
+    result
 }
 
-pub fn resolve_stream_url(url: &str) -> Result<String, String> {
+pub(crate) fn resolve_stream_with_generation(
+    url: &str,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    generation: Option<(&AtomicU64, u64)>,
+) -> Result<ResolvedStream, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("Empty track URL".to_string());
     }
 
-    let mut cmd = Command::new("yt-dlp");
-    hide_window(&mut cmd);
-    let output = cmd
-        .args([
-            "-g",
-            "-f",
-            "bestaudio/best",
-            "--no-playlist",
-            "--no-warnings",
-            "--socket-timeout",
-            "8",
-            trimmed,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format_yt_dlp_error(output.status.code(), &stderr));
+    if let Some(video_id) = extract_youtube_video_id(trimmed) {
+        if let Some(stream) = try_resolve_youtube_innertube(&video_id, generation) {
+            return Ok(stream);
+        }
     }
+    resolve_stream_via_ytdlp_with_generation(trimmed, active_pid, generation)
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "yt-dlp returned no stream URL".to_string())
+pub fn resolve_stream_cancellable(
+    url: &str,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+) -> Result<ResolvedStream, String> {
+    resolve_stream_with_generation(url, active_pid, None)
+}
+
+pub fn resolve_stream(url: &str) -> Result<ResolvedStream, String> {
+    resolve_stream_cancellable(url, &Arc::new(Mutex::new(None)))
 }
 
 #[allow(dead_code)]
@@ -1608,6 +1815,234 @@ pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_youtube_video_ids() {
+        for url in [
+            "https://youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?list=PL123&v=dQw4w9WgXcQ&t=12",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "http://m.youtube.com/watch?v=dQw4w9WgXcQ#t=12",
+            "https://youtu.be/dQw4w9WgXcQ?si=share",
+            "https://youtube.com/shorts/dQw4w9WgXcQ",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?start=12",
+            "  https://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ  ",
+        ] {
+            assert_eq!(
+                extract_youtube_video_id(url).as_deref(),
+                Some("dQw4w9WgXcQ"),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            extract_youtube_video_id("https://youtu.be/abC_d-Ef012").as_deref(),
+            Some("abC_d-Ef012")
+        );
+        for url in [
+            "",
+            "dQw4w9WgXcQ",
+            "not a URL",
+            "https://youtube.com/watch?v=short",
+            "https://youtube.com/watch?v=dQw4w9WgXcQextra",
+            "https://youtube.com/watch?v=dQw4w9WgXc!",
+            "https://youtube.com/watch?list=dQw4w9WgXcQ",
+            "https://youtu.be/",
+            "https://youtube.com/shorts/invalid",
+            "https://youtube.com/playlist?v=dQw4w9WgXcQ",
+            "https://youtube.com.evil.test/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com@evil.test/watch?v=dQw4w9WgXcQ",
+            "ftp://youtube.com/watch?v=dQw4w9WgXcQ",
+        ] {
+            assert!(extract_youtube_video_id(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn parses_ytdlp_json_headers() {
+        let stream = parse_ytdlp_print_line(concat!(
+            "213.6\t",
+            r#"{"uSeR-aGeNt":" Test UA ","rEfErEr":"https://youtube.com/","Accept":"*/*"}"#,
+            "\thttps://stream.test/audio\r\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            stream,
+            ResolvedStream {
+                url: "https://stream.test/audio".into(),
+                user_agent: Some("Test UA".into()),
+                referer: Some("https://youtube.com/".into()),
+                duration_secs: Some(214),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_ytdlp_plain_user_agent_and_four_fields() {
+        let mut expected = ResolvedStream {
+            url: "http://stream.test/audio".into(),
+            user_agent: Some("Test UA".into()),
+            referer: None,
+            duration_secs: Some(12),
+        };
+        assert_eq!(
+            parse_ytdlp_print_line("12.4\tTest UA\thttp://stream.test/audio"),
+            Some(expected.clone())
+        );
+        expected.referer = Some("https://youtube.com/".into());
+        assert_eq!(
+            parse_ytdlp_print_line("12.4\tTest UA\thttps://youtube.com/\thttp://stream.test/audio"),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn sanitizes_ytdlp_missing_headers_and_durations() {
+        for headers in [
+            "NA",
+            "None",
+            "",
+            " nA ",
+            " none ",
+            r#"{"User-Agent":"NA","Referer":"None"}"#,
+            r#"{"user-agent":"","referer":null}"#,
+        ] {
+            let stream =
+                parse_ytdlp_print_line(&format!("NA\t{headers}\thttps://stream.test/audio"))
+                    .unwrap();
+            assert_eq!(
+                stream,
+                ResolvedStream {
+                    url: "https://stream.test/audio".into(),
+                    ..Default::default()
+                }
+            );
+        }
+        for duration in ["None", "", "-1", "NaN", "inf"] {
+            let stream =
+                parse_ytdlp_print_line(&format!("{duration}\tNone\tNA\thttps://stream.test/audio"))
+                    .unwrap();
+            assert_eq!(stream.duration_secs, None);
+            assert_eq!(stream.user_agent, None);
+            assert_eq!(stream.referer, None);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_ytdlp_print_lines() {
+        for line in [
+            "",
+            "https://stream.test/audio",
+            "12\tUA",
+            "12\tUA\tNA",
+            "12\tUA\t",
+            "12\tUA\tftp://stream.test/audio",
+            "12\tUA\tjavascript:alert(1)",
+            "12\tUA\tref\thttps://stream.test/audio\textra",
+        ] {
+            assert!(parse_ytdlp_print_line(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn ranks_innertube_opus_above_aac_and_skips_unusable_formats() {
+        let bytes = br#"{
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [
+                {"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"", "bitrate":256000, "url":"https://stream.test/aac"},
+                {"mimeType":"audio/webm; codecs=\"opus\"", "averageBitrate":96000, "bitrate":200000, "url":"https://stream.test/low"},
+                {"mimeType":"audio/webm; codecs=\"opus\"", "averageBitrate":128000, "url":"https://stream.test/opus", "approxDurationMs":"213500"},
+                {"mimeType":"audio/webm", "bitrate":500000, "url":"https://stream.test/signed", "signatureCipher":"s=abc"},
+                {"mimeType":"audio/webm", "bitrate":500000, "url":"https://stream.test/cipher", "cipher":"s=abc"},
+                {"mimeType":"audio/webm", "bitrate":500000},
+                {"mimeType":"audio/webm", "bitrate":500000, "url":"ftp://stream.test/invalid"},
+                {"mimeType":"video/webm", "bitrate":500000, "url":"https://stream.test/video"}
+            ]},
+            "videoDetails": {"lengthSeconds":"999"}
+        }"#;
+        assert_eq!(
+            parse_innertube_player_stream(bytes, "Player UA"),
+            Some(ResolvedStream {
+                url: "https://stream.test/opus".into(),
+                user_agent: Some("Player UA".into()),
+                referer: Some("https://www.youtube.com/".into()),
+                duration_secs: Some(214),
+            })
+        );
+    }
+
+    #[test]
+    fn innertube_falls_back_to_formats_and_video_length() {
+        let mut value = serde_json::json!({
+            "streamingData": {"formats": [
+                {"mimeType":"audio/mp4", "bitrate":64000, "url":"https://stream.test/low"},
+                {"mimeType":"audio/mp4", "bitrate":128000, "url":"http://stream.test/aac"}
+            ]},
+            "videoDetails": {"lengthSeconds":"42"}
+        });
+        for adaptive in [
+            Value::Null,
+            serde_json::json!([]),
+            serde_json::json!([{"signatureCipher":"s=abc"}]),
+        ] {
+            value["streamingData"]["adaptiveFormats"] = adaptive;
+            let stream =
+                parse_innertube_player_stream(&serde_json::to_vec(&value).unwrap(), "UA").unwrap();
+            assert_eq!(stream.url, "http://stream.test/aac");
+            assert_eq!(stream.duration_secs, Some(42));
+        }
+        for (duration, expected) in [(serde_json::json!(1499), 1), (serde_json::json!("1500"), 2)] {
+            value["streamingData"]["formats"][1]["approxDurationMs"] = duration;
+            assert_eq!(
+                parse_innertube_player_stream(&serde_json::to_vec(&value).unwrap(), "UA")
+                    .unwrap()
+                    .duration_secs,
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unplayable_or_invalid_innertube_player_responses() {
+        let mut value = serde_json::json!({
+            "streamingData": {"adaptiveFormats": [
+                {"mimeType":"audio/webm", "url":"https://stream.test/audio"}
+            ]}
+        });
+        for status in ["ERROR", "UNPLAYABLE", "LOGIN_REQUIRED"] {
+            value["playabilityStatus"] = serde_json::json!({"status":status});
+            assert!(
+                parse_innertube_player_stream(&serde_json::to_vec(&value).unwrap(), "UA").is_none()
+            );
+        }
+        for bytes in [b"".as_slice(), b"{bad json", b"null", b"{}",
+            br#"{"streamingData":{"adaptiveFormats":[{"mimeType":"audio/webm","signatureCipher":"s=abc"}]}}"#,
+        ] {
+            assert!(parse_innertube_player_stream(bytes, "UA").is_none());
+        }
+    }
+
+    #[test]
+    fn resolution_rejects_empty_urls_and_stale_generations() {
+        let pid = Arc::new(Mutex::new(None));
+        let generation = AtomicU64::new(2);
+        assert!(try_resolve_youtube_innertube("dQw4w9WgXcQ", Some((&generation, 1))).is_none());
+        assert!(try_resolve_youtube_innertube("invalid", None).is_none());
+        assert!(resolve_stream_with_generation(
+            "https://youtu.be/dQw4w9WgXcQ",
+            &pid,
+            Some((&generation, 1))
+        )
+        .is_err());
+        assert!(resolve_stream_via_ytdlp_with_generation(
+            "https://soundcloud.com/a/b",
+            &pid,
+            Some((&generation, 1))
+        )
+        .is_err());
+        assert!(resolve_stream(" ").is_err());
+        assert!(resolve_stream_cancellable(" ", &pid).is_err());
+        assert_eq!(*pid.lock().unwrap(), None);
+    }
 
     #[test]
     fn parses_youtube_flat_playlist_entry_with_fallback_url() {

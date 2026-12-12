@@ -92,7 +92,6 @@ struct AppState {
     playing_index: Option<usize>,
     playing_playlist_id: Option<String>,
     current_track: Option<Track>,
-    fallback_url: Option<String>,
     search_gen: u64,
     pending_query: String,
     loaded_wallpaper_path: String,
@@ -641,16 +640,18 @@ fn schedule_next_prewarm(state: &AppState) {
         return;
     };
 
-    state.prewarm.schedule(next_track, |track, resolved| {
-        let _ = slint::invoke_from_event_loop(move || {
-            with_global_state(|rc| {
-                let mut s = rc.borrow_mut();
-                s.cache
-                    .set_stream_url(&track, resolved, STREAM_URL_TTL_SECS);
-                let _ = s.cache.save();
+    state
+        .prewarm
+        .schedule_resolved(next_track, |track, resolved| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_global_state(|rc| {
+                    let mut s = rc.borrow_mut();
+                    s.cache
+                        .set_resolved_stream(&track, resolved, STREAM_URL_TTL_SECS);
+                    let _ = s.cache.save();
+                });
             });
         });
-    });
 }
 
 fn clear_lyrics_state(state: &mut AppState, ui: &AppWindow) {
@@ -967,13 +968,12 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         let _ = state.cache.save();
     }
 
-    if let Some(cached_stream) = state.cache.get_fresh_stream_url(&track).map(str::to_string) {
-        state.fallback_url = Some(track.url.clone());
-        state.audio.play(&cached_stream);
-    } else {
-        state.fallback_url = None;
-        state.audio.play(&track.url);
-    }
+    let cached_stream = state.cache.get_fresh_resolved_stream(&track);
+    state.audio.play_with_cached(
+        &track.url,
+        cached_stream,
+        (track.duration > 0).then_some(track.duration as f64),
+    );
 
     set_status(ui, &format!("Playing: {}", track.title), false);
     sync_external_media_state(state);
@@ -1294,13 +1294,13 @@ fn spawn_startup_prefetch(candidates: Vec<Track>) {
             if t.url.is_empty() {
                 continue;
             }
-            if let Ok(resolved) = search::resolve_stream_url(&t.url) {
+            if let Ok(resolved) = search::resolve_stream(&t.url) {
                 let _ = slint::invoke_from_event_loop(move || {
                     with_global_state(|rc| {
                         let mut state = rc.borrow_mut();
                         state
                             .cache
-                            .set_stream_url(&t, resolved, STREAM_URL_TTL_SECS);
+                            .set_resolved_stream(&t, resolved, STREAM_URL_TTL_SECS);
                         let _ = state.cache.save();
                     });
                 });
@@ -1416,17 +1416,12 @@ fn main() {
                                 }
                             }
                         }
+                        AudioUpdate::CacheInvalidated(url) => {
+                            state.cache.invalidate(&url);
+                            let _ = state.cache.save();
+                        }
                         AudioUpdate::Error(msg) => {
-                            if let Some(fallback) = state.fallback_url.take() {
-                                // Cached direct stream expired; clear it and play original webpage URL.
-                                if let Some(cur) = state.current_track.clone() {
-                                    state.cache.set_stream_url(&cur, String::new(), 0);
-                                    let _ = state.cache.save();
-                                }
-                                state.audio.play(&fallback);
-                            } else {
-                                set_status(&ui, &format!("Playback error: {msg}"), true);
-                            }
+                            set_status(&ui, &format!("Playback error: {msg}"), true);
                         }
                         AudioUpdate::Shutdown => {
                             ui.set_is_playing(false);
@@ -1573,7 +1568,6 @@ fn main() {
         playing_index: None,
         playing_playlist_id: None,
         current_track: None,
-        fallback_url: None,
         search_gen: 0,
         pending_query: String::new(),
         loaded_wallpaper_path,
@@ -2479,7 +2473,6 @@ fn main() {
                 if was_playing {
                     state.audio.stop();
                     state.current_track = None;
-                    state.fallback_url = None;
                     state.playing_index = None;
                     state.playing_playlist_id = None;
                     ui.set_playing_playlist_index(-1);

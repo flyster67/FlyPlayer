@@ -1,11 +1,11 @@
 //! Playback control for native files and cancellable FFmpeg PCM streams.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::audio_ffmpeg::{self, FfmpegPcmStream};
+use crate::audio_ffmpeg::{self, FfmpegPcmStream, StreamError, StreamHeaders};
 use crate::audio_miniaudio::{self, FP_MA_MODE_FILE, FP_MA_MODE_PCM};
 use crate::types::{trim_allocator, RepeatMode};
 
@@ -17,6 +17,7 @@ pub enum AudioUpdate {
     Paused,
     TrackFinished,
     Error(String),
+    CacheInvalidated(String),
     #[allow(dead_code)]
     Shutdown,
 }
@@ -24,6 +25,14 @@ pub enum AudioUpdate {
 enum EngineEvent {
     FileLoaded,
     Update(AudioUpdate),
+    HttpForbidden { tier: u8, message: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadTier {
+    Fast,
+    FreshYtdlp,
+    YtdlpPipe,
 }
 
 #[derive(Default)]
@@ -66,7 +75,8 @@ pub struct AudioEngine {
     generation: Arc<AtomicU64>,
     active_pid: Arc<Mutex<Option<u32>>>,
     stream: Arc<Mutex<Option<FfmpegPcmStream>>>,
-    resolved_url: Arc<Mutex<Option<String>>>,
+    resolved_stream: Arc<Mutex<Option<crate::search::ResolvedStream>>>,
+    use_pipe_fallback: Arc<AtomicBool>,
     event_tx: mpsc::Sender<(u64, EngineEvent)>,
     event_rx: mpsc::Receiver<(u64, EngineEvent)>,
     on_wakeup: Arc<dyn Fn() + Send + Sync>,
@@ -93,7 +103,8 @@ impl AudioEngine {
             generation: Arc::new(AtomicU64::new(0)),
             active_pid: Arc::new(Mutex::new(None)),
             stream: Arc::new(Mutex::new(None)),
-            resolved_url: Arc::new(Mutex::new(None)),
+            resolved_stream: Arc::new(Mutex::new(None)),
+            use_pipe_fallback: Arc::new(AtomicBool::new(false)),
             event_tx,
             event_rx,
             on_wakeup: Arc::new(on_wakeup),
@@ -167,12 +178,27 @@ impl AudioEngine {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn play(&mut self, url: &str) {
-        if url.trim().is_empty() {
+        self.play_with_cached(url, None, None);
+    }
+
+    pub fn play_with_cached(
+        &mut self,
+        source_url: &str,
+        cached: Option<crate::search::ResolvedStream>,
+        known_duration: Option<f64>,
+    ) {
+        if source_url.trim().is_empty() {
             return;
         }
         self.stop();
-        self.current_url = url.to_string();
+        self.duration = known_duration
+            .filter(|duration| *duration > 0.0)
+            .unwrap_or(0.0);
+        *self.resolved_stream.lock().unwrap() = cached;
+        self.use_pipe_fallback.store(false, Ordering::Release);
+        self.current_url = source_url.to_string();
         self.autoplay_on_load = true;
         self.is_playing = false;
         self.paused = false;
@@ -182,10 +208,12 @@ impl AudioEngine {
             return;
         }
 
-        if !audio_ffmpeg::is_http_url(url) && audio_ffmpeg::is_native_miniaudio_ext(url) {
+        if !audio_ffmpeg::is_http_url(source_url)
+            && audio_ffmpeg::is_native_miniaudio_ext(source_url)
+        {
             let result = {
                 let mut backend = self.backend.as_ref().unwrap().lock().unwrap();
-                backend.load_file(url).map(|()| backend.duration())
+                backend.load_file(source_url).map(|()| backend.duration())
             };
             let events = self.load_events();
             match result {
@@ -196,21 +224,23 @@ impl AudioEngine {
                 Err(error) => events.send(EngineEvent::Update(AudioUpdate::Error(error))),
             }
         } else {
-            self.spawn_loader(0.0, true);
+            self.spawn_loader(0.0, true, LoadTier::Fast);
         }
     }
 
-    fn spawn_loader(&mut self, start_sec: f64, probe: bool) {
+    fn spawn_loader(&mut self, start_sec: f64, probe: bool, tier: LoadTier) {
         let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
             return;
         };
         let input = self.current_url.clone();
-        let cached = self.resolved_url.lock().unwrap().clone();
-        let resolved_cache = Arc::clone(&self.resolved_url);
+        let source_url = input.clone();
+        let cached = self.resolved_stream.lock().unwrap().clone();
+        let resolved_cache = Arc::clone(&self.resolved_stream);
         let active_pid = Arc::clone(&self.active_pid);
         let stream_slot = Arc::clone(&self.stream);
         let tick = Arc::clone(&self.tick);
         let events = self.load_events();
+        let has_duration = self.duration > 0.0;
         let loader = thread::Builder::new()
             .name("fp-loader".into())
             .stack_size(128 * 1024)
@@ -218,40 +248,69 @@ impl AudioEngine {
                 if !events.is_current() {
                     return;
                 }
-                let resolved = match cached {
-                    Some(url) => url,
-                    None if audio_ffmpeg::needs_ytdlp_resolve(&input) => {
-                        match crate::search::resolve_stream_url_with_generation(
+                let resolved = match tier {
+                    LoadTier::Fast => match cached {
+                        Some(stream) => Some(stream),
+                        None if audio_ffmpeg::needs_ytdlp_resolve(&input) => {
+                            let result = crate::search::resolve_stream_with_generation(
+                                &input,
+                                &active_pid,
+                                Some((&events.generation, events.expected)),
+                            );
+                            trim_allocator();
+                            match result {
+                                Ok(stream) => Some(stream),
+                                Err(error) => {
+                                    events.send(EngineEvent::Update(AudioUpdate::Error(error)));
+                                    return;
+                                }
+                            }
+                        }
+                        None => Some(crate::search::ResolvedStream {
+                            url: input.clone(),
+                            ..Default::default()
+                        }),
+                    },
+                    LoadTier::FreshYtdlp => {
+                        let result = crate::search::resolve_stream_via_ytdlp_with_generation(
                             &input,
                             &active_pid,
                             Some((&events.generation, events.expected)),
-                        ) {
-                            Ok(url) => url,
+                        );
+                        trim_allocator();
+                        match result {
+                            Ok(stream) => Some(stream),
                             Err(error) => {
                                 events.send(EngineEvent::Update(AudioUpdate::Error(error)));
                                 return;
                             }
                         }
                     }
-                    None => input,
+                    LoadTier::YtdlpPipe => None,
                 };
-                {
+                if let Some(stream) = resolved.as_ref() {
+                    if let Some(duration) = stream
+                        .duration_secs
+                        .filter(|duration| *duration > 0 && (probe || !has_duration))
+                    {
+                        events.send(EngineEvent::Update(AudioUpdate::Duration(duration as f64)));
+                    }
+                    if tier == LoadTier::Fast && probe && !audio_ffmpeg::is_http_url(&stream.url) {
+                        if let Some(duration) = audio_ffmpeg::probe_duration_cancellable(
+                            &stream.url,
+                            &active_pid,
+                            Some((&events.generation, events.expected)),
+                        ) {
+                            if duration > 0.0 {
+                                events.send(EngineEvent::Update(AudioUpdate::Duration(duration)));
+                            }
+                        }
+                    }
                     let mut cache = resolved_cache.lock().unwrap();
                     if !events.is_current() {
                         return;
                     }
-                    *cache = Some(resolved.clone());
-                }
-                if probe {
-                    if let Some(duration) = audio_ffmpeg::probe_duration_cancellable(
-                        &resolved,
-                        &active_pid,
-                        Some((&events.generation, events.expected)),
-                    ) {
-                        if duration > 0.0 {
-                            events.send(EngineEvent::Update(AudioUpdate::Duration(duration)));
-                        }
-                    }
+                    *cache = Some(stream.clone());
                 }
 
                 // Hold the slot through spawn/install so cancellation cannot miss a stream.
@@ -266,15 +325,20 @@ impl AudioEngine {
                     }
                     backend.pcm_reset();
                 }
-                let push_backend = Arc::clone(&backend);
+                let eof_backend = Arc::clone(&backend);
+                let ready_sent = Arc::new(AtomicBool::new(false));
+                let push_ready_sent = Arc::clone(&ready_sent);
                 let push_events = events.clone();
                 let ready_events = events.clone();
                 let eof_events = events.clone();
                 let error_events = events.clone();
-                match FfmpegPcmStream::spawn(
-                    resolved,
-                    start_sec,
-                    move |samples| {
+                let tier_num = match tier {
+                    LoadTier::Fast => 0,
+                    LoadTier::FreshYtdlp => 1,
+                    LoadTier::YtdlpPipe => 2,
+                };
+                let push_pcm = move |samples: &[f32]| {
+                    if push_ready_sent.load(Ordering::Acquire) {
                         let (state, wake) = &*tick;
                         let state = wake
                             .wait_while(state.lock().unwrap(), |state| {
@@ -282,26 +346,59 @@ impl AudioEngine {
                             })
                             .unwrap();
                         drop(state);
-                        let backend = push_backend.lock().unwrap();
-                        if push_events.is_current() {
-                            backend.pcm_push(samples).unwrap_or(0)
-                        } else {
-                            0
-                        }
-                    },
-                    move || ready_events.send(EngineEvent::FileLoaded),
-                    move || {
-                        let mut backend = backend.lock().unwrap();
-                        if eof_events.is_current() {
-                            backend.pcm_mark_eof();
-                        }
-                        drop(backend);
-                        eof_events.wakeup();
-                    },
-                    move |error| {
-                        error_events.send(EngineEvent::Update(AudioUpdate::Error(error)));
-                    },
-                ) {
+                    }
+                    let backend = backend.lock().unwrap();
+                    if push_events.is_current() {
+                        backend.pcm_push(samples).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                };
+                let on_ready = move || {
+                    ready_sent.store(true, Ordering::Release);
+                    ready_events.send(EngineEvent::FileLoaded);
+                };
+                let on_eof = move || {
+                    let mut backend = eof_backend.lock().unwrap();
+                    if eof_events.is_current() {
+                        backend.pcm_mark_eof();
+                    }
+                    drop(backend);
+                    eof_events.wakeup();
+                };
+                let on_error = move |error: StreamError| {
+                    if error.is_http_forbidden()
+                        && matches!(tier, LoadTier::Fast | LoadTier::FreshYtdlp)
+                        && audio_ffmpeg::needs_ytdlp_resolve(&source_url)
+                    {
+                        error_events.send(EngineEvent::HttpForbidden {
+                            tier: tier_num,
+                            message: error.message(),
+                        });
+                    } else {
+                        error_events.send(EngineEvent::Update(AudioUpdate::Error(error.message())));
+                    }
+                };
+                let stream = if tier == LoadTier::YtdlpPipe {
+                    FfmpegPcmStream::spawn_ytdlp_piped_ffmpeg(
+                        input, start_sec, push_pcm, on_ready, on_eof, on_error,
+                    )
+                } else {
+                    let stream = resolved.unwrap();
+                    FfmpegPcmStream::spawn_with_headers(
+                        stream.url,
+                        start_sec,
+                        Some(StreamHeaders {
+                            user_agent: stream.user_agent,
+                            referer: stream.referer,
+                        }),
+                        push_pcm,
+                        on_ready,
+                        on_eof,
+                        on_error,
+                    )
+                };
+                match stream {
                     Ok(stream) => *slot = Some(stream),
                     Err(error) => events.send(EngineEvent::Update(AudioUpdate::Error(error))),
                 }
@@ -394,7 +491,8 @@ impl AudioEngine {
             let _ = backend.stop();
             backend.unload_file();
         }
-        self.resolved_url.lock().unwrap().take();
+        self.resolved_stream.lock().unwrap().take();
+        self.use_pipe_fallback.store(false, Ordering::Release);
         self.file_loaded = false;
         self.pcm_seek_offset = 0.0;
         self.current_url.clear();
@@ -441,7 +539,12 @@ impl AudioEngine {
             if let Some(backend) = &self.backend {
                 backend.lock().unwrap().pcm_reset();
             }
-            self.spawn_loader(target, self.duration <= 0.0);
+            let tier = if self.use_pipe_fallback.load(Ordering::Acquire) {
+                LoadTier::YtdlpPipe
+            } else {
+                LoadTier::Fast
+            };
+            self.spawn_loader(target, self.duration <= 0.0, tier);
         }
         self.position = target;
         self.load_events()
@@ -488,6 +591,50 @@ impl AudioEngine {
                     updates.push(AudioUpdate::Error(error));
                 }
                 EngineEvent::Update(update) => updates.push(update),
+                EngineEvent::HttpForbidden { tier, message } => {
+                    if tier > 1 {
+                        self.stop();
+                        updates.push(AudioUpdate::PlayState(false));
+                        updates.push(AudioUpdate::Error(message));
+                        continue;
+                    }
+
+                    let source_url = self.current_url.clone();
+                    let resume_at = if self.file_loaded {
+                        self.position
+                    } else {
+                        self.pcm_seek_offset
+                    };
+                    let autoplay = self.autoplay_on_load;
+                    let paused = self.paused;
+                    let duration = self.duration;
+
+                    self.cancel_pending();
+                    self.file_loaded = false;
+                    self.is_playing = false;
+                    self.current_url = source_url.clone();
+                    self.position = resume_at;
+                    self.pcm_seek_offset = resume_at;
+                    self.duration = duration;
+                    self.autoplay_on_load = autoplay;
+                    self.paused = paused;
+                    self.resolved_stream.lock().unwrap().take();
+                    self.use_pipe_fallback.store(tier == 1, Ordering::Release);
+                    if let Some(backend) = &self.backend {
+                        backend.lock().unwrap().pcm_reset();
+                    }
+
+                    updates.push(AudioUpdate::CacheInvalidated(source_url));
+                    self.spawn_loader(
+                        resume_at,
+                        duration <= 0.0,
+                        if tier == 0 {
+                            LoadTier::FreshYtdlp
+                        } else {
+                            LoadTier::YtdlpPipe
+                        },
+                    );
+                }
             }
         }
         if !self.file_loaded {
@@ -544,7 +691,7 @@ mod tests {
     // Model an in-flight load without opening a device or starting subprocesses.
     fn loading_engine() -> AudioEngine {
         let mut engine = AudioEngine::new(|| {}).unwrap();
-        engine.current_url = "https://example.test/track.mp3".into();
+        engine.current_url = "https://www.youtube.com/watch?v=abcdefghijk".into();
         engine.autoplay_on_load = true;
         engine
     }
@@ -712,5 +859,113 @@ mod tests {
         assert!(!engine.is_playing);
         assert!(!engine.autoplay_on_load);
         assert!(engine.current_url.is_empty());
+    }
+
+    #[test]
+    fn fast_forbidden_invalidates_cache_and_retries_without_losing_loaded_state() {
+        let mut engine = loading_engine();
+        let source_url = engine.current_url.clone();
+        engine.file_loaded = true;
+        engine.position = 42.5;
+        engine.pcm_seek_offset = 8.0;
+        engine.duration = 180.0;
+        engine.is_playing = true;
+        let generation = engine.generation.load(Ordering::Acquire);
+
+        engine.load_events().send(EngineEvent::HttpForbidden {
+            tier: 0,
+            message: "HTTP 403".into(),
+        });
+        let updates = engine.drain_events();
+
+        assert_eq!(
+            updates,
+            vec![AudioUpdate::CacheInvalidated(source_url.clone())]
+        );
+        assert!(!updates.contains(&AudioUpdate::Error("HTTP 403".into())));
+        assert_eq!(engine.current_url, source_url);
+        assert!(engine.autoplay_on_load);
+        assert!(!engine.paused);
+        assert_eq!(engine.duration, 180.0);
+        assert_eq!(engine.position, 42.5);
+        assert_eq!(engine.pcm_seek_offset, 42.5);
+        assert!(!engine.file_loaded);
+        assert!(!engine.is_playing);
+        assert_eq!(engine.generation.load(Ordering::Acquire), generation + 1);
+        assert!(!engine.use_pipe_fallback.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fast_forbidden_preserves_mid_load_pause_and_resumes_from_seek_offset() {
+        let mut engine = loading_engine();
+        let source_url = engine.current_url.clone();
+        engine.duration = 120.0;
+        engine.position = 11.0;
+        engine.pcm_seek_offset = 27.0;
+        engine.set_paused(true);
+        assert_eq!(engine.drain_events(), vec![AudioUpdate::Paused]);
+        let generation = engine.generation.load(Ordering::Acquire);
+
+        engine.load_events().send(EngineEvent::HttpForbidden {
+            tier: 0,
+            message: "HTTP 403".into(),
+        });
+        assert_eq!(
+            engine.drain_events(),
+            vec![AudioUpdate::CacheInvalidated(source_url.clone())]
+        );
+
+        assert_eq!(engine.current_url, source_url);
+        assert!(!engine.autoplay_on_load);
+        assert!(engine.paused);
+        assert_eq!(engine.duration, 120.0);
+        assert_eq!(engine.position, 27.0);
+        assert_eq!(engine.pcm_seek_offset, 27.0);
+        assert_eq!(engine.generation.load(Ordering::Acquire), generation + 1);
+    }
+
+    #[test]
+    fn stale_forbidden_event_does_not_retry_or_invalidate_cache() {
+        let mut engine = loading_engine();
+        let source_url = engine.current_url.clone();
+        let stale_generation = engine.generation.load(Ordering::Acquire);
+        let _ = engine.event_tx.send((
+            stale_generation,
+            EngineEvent::HttpForbidden {
+                tier: 0,
+                message: "stale HTTP 403".into(),
+            },
+        ));
+        engine.generation.fetch_add(1, Ordering::AcqRel);
+
+        assert!(engine.drain_events().is_empty());
+        assert_eq!(engine.current_url, source_url);
+        assert!(engine.autoplay_on_load);
+        assert!(!engine.use_pipe_fallback.load(Ordering::Acquire));
+        assert_eq!(
+            engine.generation.load(Ordering::Acquire),
+            stale_generation + 1
+        );
+    }
+
+    #[test]
+    fn fresh_forbidden_switches_to_pipe_fallback() {
+        let mut engine = loading_engine();
+        let source_url = engine.current_url.clone();
+        engine.duration = 90.0;
+
+        engine.load_events().send(EngineEvent::HttpForbidden {
+            tier: 1,
+            message: "HTTP 403".into(),
+        });
+
+        assert_eq!(
+            engine.drain_events(),
+            vec![AudioUpdate::CacheInvalidated(source_url.clone())]
+        );
+        assert_eq!(engine.current_url, source_url);
+        assert_eq!(engine.duration, 90.0);
+        assert!(engine.autoplay_on_load);
+        assert!(engine.use_pipe_fallback.load(Ordering::Acquire));
     }
 }
