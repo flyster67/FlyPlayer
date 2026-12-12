@@ -21,7 +21,7 @@ class QrCodecTest {
         assertNull(QrCodec.encodeQrMatrix("a".repeat(QrCodec.MAX_QR_CHARS + 1)))
         assertNull(QrCodec.encodeQrMatrix(text, -1))
         val longest = "a".repeat(QrCodec.MAX_QR_CHARS)
-        val (largeWidth, largeMatrix) = QrCodec.encodeQrMatrix(longest, 1)!!
+        val (largeWidth, largeMatrix) = QrCodec.encodeQrMatrix(longest, 512)!!
         val largePixels = IntArray(largeMatrix.size) { if (largeMatrix[it]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt() }
         assertEquals(longest, QrCodec.decodeQrFromRgb(largePixels, largeWidth, largeWidth))
 
