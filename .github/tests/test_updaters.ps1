@@ -83,7 +83,7 @@ try {
     $env:APPDATA = Join-Path $testRoot 'roaming'
     $package = Join-Path $testRoot 'package'
     New-Item -ItemType Directory -Path $env:TEMP, $package -Force | Out-Null
-    foreach ($file in @('flyplayer.exe', 'libmpv-2.dll', 'yt-dlp.exe', 'update.ps1', 'Update-FlyPlayer.bat', 'WINDOWS_README.txt', 'config.config', 'extra.txt')) {
+    foreach ($file in @('flyplayer.exe', 'ffmpeg.exe', 'yt-dlp.exe', 'update.ps1', 'Update-FlyPlayer.bat', 'WINDOWS_README.txt', 'config.config', 'extra.txt')) {
         Set-Content -LiteralPath (Join-Path $package $file) -Value "release $file"
     }
     $testState.archive = Join-Path $testRoot 'release.zip'

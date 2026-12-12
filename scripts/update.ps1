@@ -29,7 +29,7 @@ try {
         throw 'The FlyPlayer download is missing or empty.'
     }
     Expand-Archive -LiteralPath $zipPath -DestinationPath $stagingDir -Force
-    $files = @('flyplayer.exe', 'libmpv-2.dll', 'yt-dlp.exe', 'update.ps1', 'Update-FlyPlayer.bat', 'WINDOWS_README.txt')
+    $files = @('flyplayer.exe', 'ffmpeg.exe', 'yt-dlp.exe', 'update.ps1', 'Update-FlyPlayer.bat', 'WINDOWS_README.txt')
     foreach ($file in $files) {
         if (-not (Test-Path -LiteralPath (Join-Path $stagingDir $file) -PathType Leaf)) {
             throw "The FlyPlayer archive is missing $file."
@@ -49,6 +49,7 @@ try {
     foreach ($file in $files) {
         Copy-Item -LiteralPath (Join-Path $stagingDir $file) -Destination $InstallDir -Force
     }
+    Remove-Item -LiteralPath (Join-Path $InstallDir 'libmpv-2.dll') -Force -ErrorAction SilentlyContinue
     $configPath = Join-Path $InstallDir 'config.config'
     if (-not (Test-Path -LiteralPath $configPath)) {
         Copy-Item -LiteralPath (Join-Path $stagingDir 'config.config') -Destination $configPath -Force

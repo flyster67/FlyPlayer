@@ -28,61 +28,6 @@ jobs:
         with:
           arch: x64
 
-      - name: Prepare libmpv
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $headers = @{
-            Accept = 'application/vnd.github+json'
-            Authorization = "Bearer $env:GH_TOKEN"
-          }
-          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $headers
-          $assets = @($release.assets | Where-Object { $_.name -like 'mpv-dev-x86_64-*.7z' })
-          $asset = $assets | Where-Object { $_.name -like 'mpv-dev-x86_64-20*.7z' } | Select-Object -First 1
-          if (-not $asset) { $asset = $assets | Select-Object -First 1 }
-          if (-not $asset) { throw 'No x86_64 mpv development archive found in the latest release.' }
-
-          $archive = Join-Path $env:RUNNER_TEMP 'mpv.7z'
-          $mpvDir = Join-Path $env:RUNNER_TEMP 'mpv'
-          New-Item -ItemType Directory -Path $mpvDir -Force | Out-Null
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
-          7z x $archive "-o$mpvDir" -y
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract libmpv.' }
-
-          $dll = Get-ChildItem -LiteralPath $mpvDir -Recurse -File -Filter 'libmpv-2.dll' | Select-Object -First 1
-          if (-not $dll) { throw 'The mpv archive is missing libmpv-2.dll.' }
-          $dllPath = Join-Path $mpvDir 'libmpv-2.dll'
-          $libPath = Join-Path $mpvDir 'mpv.lib'
-          if ($dll.FullName -ne $dllPath) {
-            Copy-Item -LiteralPath $dll.FullName -Destination $dllPath
-          }
-
-          $def = Get-ChildItem -LiteralPath $mpvDir -Recurse -File -Filter '*.def' | Select-Object -First 1
-          $importLib = Get-ChildItem -LiteralPath $mpvDir -Recurse -File -Filter 'mpv.lib' | Select-Object -First 1
-          if (-not $def -and -not $importLib) {
-            # Archives with only a MinGW .dll.a also need an MSVC import library.
-            $dump = dumpbin.exe /EXPORTS $dllPath
-            if ($LASTEXITCODE -ne 0) { throw 'Failed to read libmpv exports.' }
-            $exports = @($dump | ForEach-Object {
-              if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') { $Matches[1] }
-            })
-            if ($exports.Count -eq 0) { throw 'No named exports found in libmpv-2.dll.' }
-            $defPath = Join-Path $mpvDir 'mpv.def'
-            @('LIBRARY libmpv-2.dll', 'EXPORTS') + $exports | Set-Content -LiteralPath $defPath -Encoding ascii
-            $def = Get-Item -LiteralPath $defPath
-          }
-
-          if ($def) {
-            lib.exe "/def:$($def.FullName)" "/out:$libPath" /machine:x64
-            if ($LASTEXITCODE -ne 0) { throw 'Failed to generate mpv.lib.' }
-          } elseif ($importLib.FullName -ne $libPath) {
-            Copy-Item -LiteralPath $importLib.FullName -Destination $libPath
-          }
-          if (-not (Test-Path -LiteralPath $libPath -PathType Leaf)) { throw 'mpv.lib was not prepared.' }
-
-          "MPV_LIB_DIR=$mpvDir" >> $env:GITHUB_ENV
-          $mpvDir >> $env:GITHUB_PATH
-
       - name: Test
         run: cargo test --manifest-path linux_rust/Cargo.toml
 
@@ -92,7 +37,6 @@ jobs:
       - name: Windows Memory Benchmark
         shell: pwsh
         run: |
-          Copy-Item "$env:MPV_LIB_DIR/libmpv-2.dll" 'linux_rust/target/release/'
           python measure_runs.py --clean linux_rust/target/release/flyplayer.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows memory benchmark failed.' }
 
@@ -100,12 +44,32 @@ jobs:
         run: |
           Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile "$env:RUNNER_TEMP/yt-dlp.exe"
 
+      - name: Download ffmpeg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{
+            Accept = 'application/vnd.github+json'
+            Authorization = "Bearer $env:GH_TOKEN"
+          }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/GyanD/codexffmpeg/releases/latest' -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -like '*essentials_build.zip' } | Select-Object -First 1
+          if (-not $asset) { throw 'No ffmpeg essentials_build.zip asset found in the latest release.' }
+
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $ffmpegDir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $ffmpegDir -Force
+          $ffmpeg = Get-ChildItem -LiteralPath $ffmpegDir -Recurse -File -Filter 'ffmpeg.exe' | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          if (-not $ffmpeg) { throw 'The ffmpeg essentials archive is missing bin/ffmpeg.exe.' }
+          Copy-Item -LiteralPath $ffmpeg.FullName -Destination "$env:RUNNER_TEMP/ffmpeg.exe"
+
       - name: Package Windows release
         run: |
           $packageDir = Join-Path $env:RUNNER_TEMP 'FlyPlayer-windows-x86_64'
           New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
           Copy-Item 'linux_rust/target/release/flyplayer.exe' $packageDir
-          Copy-Item "$env:MPV_LIB_DIR/libmpv-2.dll" $packageDir
+          Copy-Item "$env:RUNNER_TEMP/ffmpeg.exe" $packageDir
           Copy-Item "$env:RUNNER_TEMP/yt-dlp.exe" $packageDir
           Copy-Item 'linux/config.config' $packageDir
           Copy-Item 'scripts/update.ps1' $packageDir
@@ -117,7 +81,7 @@ jobs:
 
           Extract this ZIP, then double-click flyplayer.exe.
           To update, double-click Update-FlyPlayer.bat. Your config.config is preserved.
-          Install ffmpeg on PATH for .mp4 -> .mp3 export or TikTok MP3 transcoding.
+          ffmpeg.exe and yt-dlp.exe are bundled.
           '@ | Set-Content -Path "$packageDir/WINDOWS_README.txt" -Encoding utf8
           Compress-Archive -Path "$packageDir/*" -DestinationPath 'FlyPlayer-windows-x86_64.zip'
 
@@ -135,7 +99,7 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libmpv-dev libfontconfig1-dev pkg-config
+          sudo apt-get install -y libfontconfig1-dev pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -145,12 +109,12 @@ jobs:
       - name: Build release
         run: cargo build --release --manifest-path linux_rust/Cargo.toml
 
-      - name: Verify no libdbus/libsystemd linking
+      - name: Verify no libmpv/libplacebo/libglslang/libdbus/libsystemd/libpipewire/libasound linking
         run: |
           needed="$(readelf -d linux_rust/target/release/flyplayer | grep '(NEEDED)')"
           echo "$needed"
-          if echo "$needed" | grep -qiE 'libdbus-1|libsystemd'; then
-            echo "ERROR: Direct libdbus-1 or libsystemd DT_NEEDED linkage detected!"
+          if echo "$needed" | grep -qiE 'libmpv|libplacebo|libglslang|libdbus-1|libsystemd|libpipewire|libasound'; then
+            echo "ERROR: Direct libmpv, libplacebo, libglslang, libdbus-1, libsystemd, libpipewire, or libasound DT_NEEDED linkage detected!"
             exit 1
           fi
 
@@ -173,7 +137,7 @@ jobs:
           FlyPlayer for Linux (x86_64, Wayland/X11)
 
           1. Run ./install.sh to install flyplayer to ~/.local/bin, desktop entry, and icon.
-          2. Runtime dependencies: libmpv, yt-dlp, wl-clipboard (wl-copy), optional ffmpeg.
+          2. Runtime dependencies: yt-dlp, wl-clipboard (wl-copy), and ffmpeg (for streams/.mp4/MP3 export). No libmpv required.
           3. CLI remote flags: --toggle, --play, --pause, --next, --prev, --stop, --status.
           4. Your existing ~/.config/flyplayer/config.config is preserved.
           EOF

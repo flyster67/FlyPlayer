@@ -1,4 +1,4 @@
-# Makefile for FlyPlayer Linux (Rust + Slint + libmpv)
+# Makefile for FlyPlayer Linux (Rust + Slint + miniaudio + ffmpeg)
 CARGO ?= cargo
 PREFIX ?= $(HOME)/.local
 RUST_DIR = ../linux_rust

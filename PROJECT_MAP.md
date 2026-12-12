@@ -1,6 +1,6 @@
 # FlyPlayer — Project Map
 
-> **Last verified:** 2026-12-12 · **FlyPlayer v1.0.8** · Paths, symbols, and callbacks checked against disk.
+> **Last verified:** 2026-12-12 · **FlyPlayer v1.1.0** · Paths, symbols, and callbacks checked against disk.
 
 ---
 
@@ -8,7 +8,7 @@
 
 | Component | Location | Notes |
 |---|---|---|
-| **Active codebase** | `linux_rust/` | Rust + Slint + libmpv. Single binary. |
+| **Active codebase** | `linux_rust/` | Rust + Slint + vendored `miniaudio.h` + on-demand `ffmpeg`. Single binary. |
 | **Build output** | `linux/flyplayer` | Release binary copied from `linux_rust/target/release/flyplayer` |
 | **Symlink** | `linux/flyplayer-linux` | Created by `make all` |
 | **Release CI** | `.github/workflows/release.yml` | Manual dispatch or `v*` tags; builds Windows (`FlyPlayer-windows-x86_64.zip`) and Linux (`FlyPlayer-linux-x86_64.tar.gz`) and publishes both on `v*` tags. |
@@ -22,13 +22,11 @@
 
 | Metric | Value |
 |---|---|
-| `cargo test` | 238 passed, 0 failed, 0 warnings (v1.0.8, 2026-12-12) |
-| `make -B -C linux` | Clean release build, 0 warnings; `ldd` 0 `libdbus-1`/`libsystemd` |
-| Historical Dec-9 v1.0.6 binary (clean XDG) | **54,264 kB (52.99 MiB)** (rebuilding Dec-9 source on current system libs: **57.68 MiB** due to `libglslang.so.16` 7.18 MiB `.bss` + `libmpv` 0.40+ Lua VMs + fontconfig cache) |
-| Post-Batch-3 clean-XDG RSS (before Batch 4) | **59,372 kB (57.98 MiB)**; Private_Dirty **17,020 kB** |
-| **v1.0.8 (Batch 4) clean-XDG RSS** | **57,768 kB (56.41 MiB)** (-1,604 kB vs Batch 3, -1,460 kB vs v1.0.7); Private_Dirty **15,552 kB (15.19 MiB)**; Pss **41,212 kB** |
-| Populated-cache Median S10 & Peak VmHWM (2026-12-07) | **68,104 kB (66.51 MB)**; Private_Dirty **19,608 kB (19.15 MB)** |
-| Idle CPU | **0.00%** (`mpv_set_wakeup_callback` + blocking `accept()` / `poll(-1)`; v1.0.8, 2026-12-12) |
+| `cargo test` | 264 passed, 0 failed, 0 warnings (v1.1.0, 2026-12-12) |
+| `make -B -C linux` | Clean release build, 0 warnings; `readelf -d` 0 `libmpv`/`libplacebo`/`libglslang`/`libdbus-1`/`libsystemd`/`libpipewire`/`libasound` |
+| **v1.1.0 (Tier 2 pure-audio) clean-XDG RSS** | **26,336 kB (25.72 MiB)** median S10 (-31,432 kB / -54.4% vs v1.0.8); Private_Dirty **3,508 kB (3.43 MiB)**; Pss **10,360 kB (10.12 MiB)** |
+| v1.0.8 (Batch 4, libmpv) clean-XDG RSS | 57,768 kB (56.41 MiB); Private_Dirty 15,552 kB (15.19 MiB); Pss 41,212 kB |
+| Idle CPU | **0.00%** (lazy device init + `Condvar` tick thread + blocking `accept()` / `poll(-1)`; v1.1.0, 2026-12-12) |
 
 ---
 
@@ -36,11 +34,13 @@
 
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
-| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.0.8`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
-| `linux_rust/build.rs` | Links `libmpv`, uses `MPV_LIB_DIR` for Windows import-library search, compiles `ui/app.slint`. On Windows only, tracks `assets/flyplayer.rc`/`flyplayer_icon.ico`, runs MSVC `rc.exe` in `assets/` to create `OUT_DIR/flyplayer.res`, and links it directly into the `flyplayer` binary. | — | Build time only; Linux build-script behavior unchanged; no new Cargo crates. |
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.1.0`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` redirects softbuffer. Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
+| `linux_rust/build.rs` | Compiles `vendor/miniaudio/miniaudio_shim.c` into static `miniaudio_shim` (`cc`/`ar` on Unix, `cl.exe`/`lib.exe` on Windows MSVC; zero Cargo crates) and `ui/app.slint`. On Windows only, runs MSVC `rc.exe` on `assets/flyplayer.rc` into `OUT_DIR/flyplayer.res`. | — | Build time only; zero `libmpv` linkage. |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop, handles Up-Next queue, next-track pre-warming, Save to Local, Synced Lyrics drawer, GP1 QR modal, and Mini glass mode. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread` for search/local-scan/prefetch/prewarm/download/lyrics. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/types.rs` | Shared domain types, zero-crate shuffle engine, Up-Next queue, playlist sort/filter helpers, and allocator trimming. | `SourceMode`, `RepeatMode`, `ShuffleState` (`peek_next_on_finish`), `UpNextQueue`, `PlaylistSortMode`, `sort_tracks()`, `matches_filter()`, `Track`, `Playlist`, `format_duration()`, `trim_allocator()` | `trim_allocator()` calls Linux `libc::malloc_trim(0)` to release unused allocator memory after transient work; no-op on other platforms. Domain types perform no I/O. |
-| `linux_rust/src/mpv_ffi.rs` | Raw `extern "C"` bindings to libmpv. Wakeup-callback event loop. | `AudioEngine` (`new`, `play`, `toggle_play_pause`, `resolve_file_loaded_autoplay`, `stop`, `seek_absolute`, `seek_relative`, `set_volume`, `cycle_repeat`, `drain_events`), `MpvUpdate` enum, `wakeup_trampoline` | `mpv_set_wakeup_callback` → `Arc<dyn Fn()>` → `slint::invoke_from_event_loop`. **Zero CPU at idle.** `AudioEngine` stores `autoplay_on_load` flag; `resolve_file_loaded_autoplay()` gates pause-during-load. All `EOF` events emit `MpvUpdate::TrackFinished` for `main.rs` repeat handling. |
+| `linux_rust/src/audio_engine.rs` | Pure-audio playback coordinator uniting `audio_miniaudio` (native MP3/FLAC/WAV) and `audio_ffmpeg` (HTTP/MP4/M4A/OGG/OPUS). | `AudioEngine` (`new`, `play`, `toggle_play_pause`, `set_paused`, `resolve_file_loaded_autoplay`, `stop`, `seek_absolute`, `seek_relative`, `set_volume`, `cycle_repeat`, `drain_events`), `AudioUpdate` enum | Lazy `miniaudio` + 128 KiB `Condvar` tick thread (`0.00%` idle CPU); `autoplay_on_load` mid-load pause guard; generation-cancelled `fp-loader` + `trim_allocator()` on stop/EOF. |
+| `linux_rust/src/audio_miniaudio.rs` | Safe RAII wrapper around `vendor/miniaudio/miniaudio_shim.c` (`miniaudio.h` v0.11.26, runtime `dlopen`, 48 kHz stereo `f32`, 256 KiB `ma_pcm_rb`). | `AudioEngine`, `SAMPLE_RATE`, `CHANNELS`, `PCM_RING_FRAMES` | Audio callback sets atomic `eof_pending` flag only; zero `DT_NEEDED` audio daemon libs. |
+| `linux_rust/src/audio_ffmpeg.rs` | On-demand `ffmpeg` PCM streamer (`-f f32le -ac 2 -ar 48000 pipe:1`) + `ffprobe`/stderr duration probe. | `FfmpegPcmStream`, `is_native_miniaudio_ext`, `needs_ytdlp_resolve`, `build_ffmpeg_args`, `classify_ffmpeg_error` | 128 KiB reader thread with backpressure, `"No audio stream in file"` detection, instant PID kill + reap, `CREATE_NO_WINDOW`. |
 | `linux_rust/src/search.rs` | Direct YouTube InnerTube fast path, `ytInitialData` HTML fallback, streaming yt-dlp fallback, and cancellable stream URL resolution. | `SearchManager` (`search`, `load_more`, `cancel`, `http_agent`), `SearchEvent`, `normalize_cache_query()`, `is_rtl_text()`, `is_rtl_track()`, `resolve_stream_url()`, `resolve_stream_url_cancellable()`, `resolve_playlist_url()`, `parse_track_json()` | Worker threads; `AtomicU64` cancellation. Lazy shared `OnceLock<ureq::Agent>` initializes on first direct search/lyrics fetch. `PageLruCache` (25 entries). |
 | `linux_rust/src/cache.rs` | Persistent recent/played mix cache, instant startup tracks, and single-slot generation-cancelled next-track pre-warming. | `TrackCache`, `CachedTrack`, `PrewarmManager`, `select_next_prewarm_track()`, `is_remote_stream_track()` | JSONL file I/O. Max 200 entries (`MAX_ENTRIES`). Stream URL TTL: `STREAM_URL_TTL_SECS` (2h). `PrewarmManager` spawns 128 KiB thread, cancels stale PIDs, calls `trim_allocator()`. |
 | `linux_rust/src/config.rs` | INI config loading/saving/polling. Volume persistence. | `AppConfig` (`local_folders`, `slider_center_out`), `BackgroundMode`, `ConfigWatcher`, `parse_hex_rgb()`, `load_volume()`/`save_volume()` | Atomic tmp+rename save. Backward-compatible `local_folder` single key + pipe-delimited `local_folders`. `ConfigWatcher` checks mtime on focus. |
@@ -86,15 +86,13 @@
 - Glass stack in `app.slint` (line 478–526): optional wallpaper image → `bg_color.with-alpha(opacity)` tint → `ambient_color` radial gradient (album-art derived) → procedural frosted grain (128×128 deterministic PRNG texture, `generate_frosted_grain_image()` in `main.rs`) → specular rim border (3-stop linear gradient).
 - **`apply_theme()`** (`main.rs:112`) pushes `AppConfig` values + ambient RGB to the `Theme` global.
 
-### mpv Playback Lifecycle
+### Pure-Audio Playback Lifecycle (`audio_engine.rs`)
 
-1. `AudioEngine::new()` creates mpv context with `vo=null`, `vid=no`, `audio-display=no`, `ytdl=yes`, `load-scripts=yes`, `cache=yes`, `cache-secs=30`, `osc=no`, `osd-level=0`, `load-osd-console=no`, `load-stats-overlay=no`, `load-auto-profiles=no`, `sub-auto=no`, observes `time-pos`/`duration`/`pause`.
-2. `mpv_set_wakeup_callback` → `wakeup_trampoline` → `slint::invoke_from_event_loop` → `drain_events()`. **Zero idle CPU.**
-3. `play()` sets `autoplay_on_load = true`, issues `loadfile` async command.
-4. On `MPV_EVENT_FILE_LOADED` → `resolve_file_loaded_autoplay()`: if `autoplay_on_load` is true, unpauses; if false (user toggled pause mid-load), stays paused. This is the **mid-load pause guard**.
-5. Double-click / Return in track list → `track-activated` callback → `play_track_at()`. First play also triggered by play-pause when `current_track.is_none()`.
-6. On `TrackFinished`: `RepeatMode::One` re-calls `play()` with same URL (inside `drain_events`); `RepeatMode::All` wraps around queue; `RepeatMode::Off` advances or stops.
-7. **Fallback URL**: if a cached direct stream URL fails, `fallback_url` (original webpage URL) is tried; expired stream entry is cleared from cache.
+1. `AudioEngine::new(on_wakeup)` stores the wakeup callback without touching audio hardware or spawning threads (**0.00% idle CPU**, **25.72 MiB** RSS).
+2. First `play(url)` lazily initializes `audio_miniaudio::AudioEngine` (`fp_ma_init()`, runtime `dlopen` of Pulse/PipeWire/ALSA) and a 128 KiB `Condvar` tick thread (sleeps infinitely when paused/stopped; ticks every 200ms only while playing).
+3. Local `.mp3`/`.flac`/`.wav` files load into `ma_decoder` (0 ms seek, zero subprocesses). Remote URLs and `.mp4`/`.m4a`/`.ogg`/`.opus` route through `yt-dlp -f bestaudio/best -g` (if needed) + `FfmpegPcmStream` into the 256 KiB `ma_pcm_rb` ring buffer; video-only `.mp4`s emit `"No audio stream in file"`.
+4. `play()` sets `autoplay_on_load = true`; on `FileLoaded`, `resolve_file_loaded_autoplay()` starts playback only if the user did not pause mid-load (**mid-load pause guard**).
+5. On `TrackFinished`: `RepeatMode::One` replays current track; `RepeatMode::All` wraps around queue; `RepeatMode::Off` advances or stops. `trim_allocator()` releases transient heap on stop/EOF.
 
 ### Volume Restore & Debounce
 
@@ -225,8 +223,8 @@
 
 - **Zero Mesa/OpenGL/tokio/wgpu.** Rendering is `renderer-software` via Slint + patched softbuffer SHM. No GPU drivers required.
 - **Zero unapproved Cargo crates.** Only: `slint` (1.19), `serde`/`serde_json`, `ureq` (TLS-only), `image`, `libc`. All others come transitively. Never add async runtimes.
-- **RSS ≤ 69 MB.** Verified at 69,028 kB. Any change must be re-measured with `measure_runs.py`.
-- **Idle CPU = 0.00%.** Achieved via `mpv_set_wakeup_callback`. Never poll mpv in a timer loop.
+- **RSS ≤ 35 MB.** Verified at 26,336 kB (25.72 MiB) clean-XDG. Any change must be re-measured with `measure_runs.py`.
+- **Idle CPU = 0.00%.** Achieved via lazy audio device init + `Condvar` tick thread (never poll while paused/stopped).
 
 ### Vendored Patch
 
@@ -288,6 +286,11 @@ It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.c
 > **When any file, schema, or callback changes**, update this `PROJECT_MAP.md` in the same session.
 > Keep it ≤ 350 lines.
 > Re-verify metrics only when build/runtime behavior changes.
+
+### Release v1.1.0 — 2026-12-12
+
+- **Tier 2 Pure-Audio Engine (Zero `libmpv`):** Replaced `libmpv` with vendored `miniaudio.h` (v0.11.26, runtime `dlopen`, native MP3/FLAC/WAV decoding) + on-demand `ffmpeg` PCM streamer (`audio_ffmpeg.rs`) and lazy `AudioEngine` (`audio_engine.rs`). Windows CI now bundles `ffmpeg.exe` instead of `libmpv-2.dll`; Linux `DT_NEEDED` has zero `libmpv`/`libplacebo`/`libglslang`/`libdbus-1`/`libsystemd`/`libpipewire`/`libasound`.
+- **Verified:** Clean-XDG RSS dropped **57,768 kB → 26,336 kB (25.72 MiB)** (`-54.4%`), `Private_Dirty` **3,508 kB (3.43 MiB)**, `Pss` **10,360 kB (10.12 MiB)**, `0.00%` idle CPU, **264 tests passing (0 warnings)**.
 
 ### Release v1.0.8 — 2026-12-12
 

@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (56.41 MiB clean-XDG RSS, 15.19 MiB Private_Dirty, 0.00% idle CPU) open-source Linux/Wayland frosted-glass music player built with Rust, Slint, and libmpv.
+  A minimalist, ultra-low-RAM (25.72 MiB clean-XDG RSS, 3.43 MiB Private_Dirty, 0.00% idle CPU) open-source Linux/Wayland & Windows frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
 </p>
 
 ## Key Features
@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/flyster67/FlyPlayer/main/scripts/install.p
 
 ## Dependencies & Build
 
-Requires a Linux/Wayland session, `make`, the Rust toolchain (`cargo` and `rustc`), `libmpv` (including development/linker files), `yt-dlp`, `ffmpeg`, and `wl-copy` (from `wl-clipboard`).
+Requires a Linux/Wayland session, `make`, a C compiler (`cc`), the Rust toolchain (`cargo` and `rustc`), `yt-dlp`, `ffmpeg`, and `wl-copy` (from `wl-clipboard`). Zero `libmpv` required.
 
 From the repository root:
 
@@ -84,12 +84,13 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | Private_Dirty | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
-| **FlyPlayer v1.0.8 (Rust + Slint, clean XDG)** | **57,768 kB (56.41 MiB)** | **15,552 kB (15.19 MiB)** | **0.00%** | **238 passed** | **2026-12-12** |
+| **FlyPlayer v1.1.0 (Rust + Slint + miniaudio, clean XDG)** | **26,336 kB (25.72 MiB)** | **3,508 kB (3.43 MiB)** | **0.00%** | **264 passed** | **2026-12-12** |
+| FlyPlayer v1.0.8 (Rust + Slint + libmpv, clean XDG) | 57,768 kB (56.41 MiB) | 15,552 kB (15.19 MiB) | 0.00% | 238 passed | 2026-12-12 |
 | FlyPlayer v1.0.7 (Rust + Slint, clean XDG) | 59,228 kB (57.84 MiB) | — | 0.00% | 211 passed | 2026-12-12 |
 | FlyPlayer v1.0.6 (Rust + Slint, clean XDG, Dec 9) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
 | FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% | — | — |
 
-FlyPlayer v1.0.8 clean-XDG RSS (57,768 kB / 56.41 MiB — down 1,604 kB from post-Batch-3 baseline, `Private_Dirty` 15,552 kB, 0.00% idle CPU) and 238 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-12; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback, system libraries, and cache state.
+FlyPlayer v1.1.0 clean-XDG RSS (26,336 kB / 25.72 MiB — down 54.4% from v1.0.8 after dropping `libmpv`, `Private_Dirty` 3,508 kB, `Pss` 10,360 kB, 0.00% idle CPU) and 264 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-12; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback, system libraries, and cache state.
 
 ## Contributors
 

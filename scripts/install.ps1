@@ -35,6 +35,7 @@ try {
             Copy-Item -LiteralPath $_.FullName -Destination $installDir -Recurse -Force
         }
     }
+    Remove-Item -LiteralPath (Join-Path $installDir 'libmpv-2.dll') -Force -ErrorAction SilentlyContinue
     if (-not (Test-Path -LiteralPath (Join-Path $stagingDir 'version.txt'))) {
         $release.tag_name | Set-Content -LiteralPath (Join-Path $installDir 'version.txt') -Encoding utf8
     }
