@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -21,6 +22,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.flyster67.flyplayer.data.LibraryStore
@@ -164,6 +166,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             sync(player)
         }
 
+        @OptIn(UnstableApi::class)
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
             if (oldPosition.mediaItem?.mediaId == trackedId) {
                 playTracker.onPosition(oldPosition.positionMs / 1000.0, isPlaying)
