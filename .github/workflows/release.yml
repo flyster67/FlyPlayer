@@ -149,8 +149,59 @@ jobs:
           path: FlyPlayer-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Android signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          FLYPLAYER_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          FLYPLAYER_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          FLYPLAYER_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            FLYPLAYER_KEYSTORE="${RUNNER_TEMP}/flyplayer-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$FLYPLAYER_KEYSTORE"
+          else
+            FLYPLAYER_KEYSTORE="${RUNNER_TEMP}/flyplayer-sideload.jks"
+            keytool -genkeypair -noprompt -keystore "$FLYPLAYER_KEYSTORE" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias flyplayer -storepass flyplayer -keypass flyplayer \
+              -dname "CN=FlyPlayer"
+            FLYPLAYER_KEYSTORE_PASSWORD=flyplayer
+            FLYPLAYER_KEY_ALIAS=flyplayer
+            FLYPLAYER_KEY_PASSWORD=flyplayer
+          fi
+          {
+            printf 'FLYPLAYER_KEYSTORE=%s\n' "$FLYPLAYER_KEYSTORE"
+            printf 'FLYPLAYER_KEYSTORE_PASSWORD=%s\n' "$FLYPLAYER_KEYSTORE_PASSWORD"
+            printf 'FLYPLAYER_KEY_ALIAS=%s\n' "$FLYPLAYER_KEY_ALIAS"
+            printf 'FLYPLAYER_KEY_PASSWORD=%s\n' "$FLYPLAYER_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Test and build Android release
+        run: cd android && chmod +x gradlew && ./gradlew testDebugUnitTest assembleRelease lintDebug --no-daemon
+
+      - name: Package Android release
+        run: cp android/app/build/outputs/apk/release/app-release.apk FlyPlayer-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlyPlayer-android
+          path: FlyPlayer-android.apk
+          if-no-files-found: error
+
   publish-release:
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -165,3 +216,4 @@ jobs:
           files: |
             release-assets/FlyPlayer-windows-x86_64.zip
             release-assets/FlyPlayer-linux-x86_64.tar.gz
+            release-assets/FlyPlayer-android.apk

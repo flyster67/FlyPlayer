@@ -1,0 +1,1375 @@
+package com.flyster67.flyplayer.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.common.Player
+import com.flyster67.flyplayer.data.Playlist
+import com.flyster67.flyplayer.data.PlaylistSortMode
+import com.flyster67.flyplayer.data.Lyrics
+import com.flyster67.flyplayer.data.QrCodec
+import com.flyster67.flyplayer.data.StatsStore
+import com.flyster67.flyplayer.data.Track
+import com.flyster67.flyplayer.data.isRtlText
+import com.flyster67.flyplayer.data.isRtlTrack
+import com.flyster67.flyplayer.data.matchesFilter
+import com.flyster67.flyplayer.data.sortTracks
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+private const val SWIPE_THRESHOLD_PX = 120f
+
+@Composable
+fun FlyTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(primary = Fly.Accent, background = Fly.Bg, surface = Fly.Card),
+        content = content,
+    )
+}
+
+private fun Context.has(permission: String) =
+    ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+private val audioPermission =
+    if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+
+/** What the shared glass modal is showing; null = none. */
+private sealed interface Modal {
+    data class Picker(val track: Track) : Modal
+    data object NewPlaylist : Modal
+    data class Rename(val playlist: Playlist) : Modal
+    data class Delete(val playlist: Playlist) : Modal
+    data class Share(val playlist: Playlist) : Modal
+    data object Import : Modal
+    data object Queue : Modal
+    data class Lyrics(val track: Track) : Modal
+    data object Stats : Modal
+    data class TagEditor(val track: Track) : Modal
+}
+
+@Composable
+fun FlyApp(vm: PlayerViewModel) {
+    val context = LocalContext.current
+    var hasAudio by remember { mutableStateOf(context.has(audioPermission)) }
+    var permanentlyDenied by rememberSaveable { mutableStateOf(false) }
+    var askedOnce by rememberSaveable { mutableStateOf(false) }
+    var denials by rememberSaveable { mutableIntStateOf(0) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        hasAudio = result[audioPermission] == true || context.has(audioPermission)
+        if (!hasAudio) {
+            denials++
+            // Android stops showing the dialog after the second denial; a single dismiss isn't permanent.
+            permanentlyDenied = denials >= 2 && !(context as Activity).shouldShowRequestPermissionRationale(audioPermission)
+        }
+        vm.refreshLibrary()
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            vm.addFolder(uri)
+        }
+    }
+    val requestPermissions = {
+        val wanted = buildList {
+            add(audioPermission)
+            if (Build.VERSION.SDK_INT >= 33) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        permissionLauncher.launch(wanted.toTypedArray())
+    }
+
+    LaunchedEffect(Unit) {
+        if (!askedOnce && !context.has(audioPermission)) {
+            askedOnce = true
+            requestPermissions()
+        } else if (!vm.libraryLoaded) {
+            vm.refreshLibrary()
+        }
+    }
+    // Returning from system Settings after granting access.
+    LifecycleResumeEffect(Unit) {
+        if (!hasAudio && context.has(audioPermission)) {
+            hasAudio = true
+            vm.refreshLibrary()
+        }
+        onPauseOrDispose { }
+    }
+
+    var sourceIndex by rememberSaveable { mutableIntStateOf(Source.YouTube.ordinal) }
+    val source = Source.entries[sourceIndex]
+    var query by rememberSaveable { mutableStateOf("") }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var modal by remember { mutableStateOf<Modal?>(null) }
+
+    BackHandler(enabled = expanded && modal == null) {
+        expanded = false
+    }
+
+    // Now-playing art: embedded bytes for local files, artwork URL for YouTube/SoundCloud.
+    val artBytes = vm.metadata.artworkData
+    val embeddedArt = remember(artBytes) { artBytes?.let { decodeArt(it)?.asImageBitmap() } }
+    val remoteArt = rememberArt(vm.metadata.artworkUri?.toString())
+    val art = embeddedArt ?: remoteArt
+    val ambient by animateColorAsState(ambientColor(art), label = "ambient")
+
+    val actions = LibraryActions(
+        onPick = { modal = Modal.Picker(it) },
+        onEdit = { modal = Modal.TagEditor(it) },
+        onNewPlaylist = { modal = Modal.NewPlaylist },
+        onRename = { modal = Modal.Rename(it) },
+        onDelete = { modal = Modal.Delete(it) },
+        onShare = { modal = Modal.Share(it) },
+        onImport = { modal = Modal.Import },
+        onChooseFolder = { folderPicker.launch(null) },
+        onGrant = { requestPermissions() },
+        onOpenSettings = {
+            context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)))
+        },
+    )
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            // Glass tint over the phone wallpaper (desktop "Transparent" background mode).
+            .background(Fly.Bg.a(Fly.OPACITY))
+            .drawBehind {
+                drawRect(
+                    Brush.radialGradient(
+                        listOf(ambient.a(0.16f * maxOf(Fly.OPACITY, 0.25f)), Color.Transparent),
+                        radius = size.maxDimension * 0.68f,
+                    )
+                )
+            }
+    ) {
+        BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            // Landscape, foldables and tablets get the desktop's side-by-side cards.
+            val wide = maxWidth >= 720.dp
+            val hideMain by animateFloatAsState(if (expanded && !wide) 0f else 1f, label = "main")
+            Column(
+                Modifier.fillMaxSize().graphicsLayer { alpha = hideMain }.padding(if (wide) 16.dp else 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                CardBar("FlyPlayer") {
+                    GlassButton(onClick = { modal = Modal.Queue }, modifier = Modifier.height(32.dp), contentDescription = "Queue") {
+                        Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Icon(QueueIcon, contentDescription = null, tint = Fly.Accent, modifier = Modifier.size(15.dp))
+                            Text("Queue", color = Color.White, fontSize = 12.sp)
+                            if (vm.upNextItems.isNotEmpty()) {
+                                Box(Modifier.clip(CircleShape).background(Fly.Accent).padding(horizontal = 5.dp, vertical = 1.dp)) {
+                                    Text("${vm.upNextItems.size}", color = Fly.PlayIcon, fontSize = 10.sp)
+                                }
+                            }
+                        }
+                    }
+                    GlassButton(onClick = { vm.loadStats(); modal = Modal.Stats }, modifier = Modifier.height(32.dp), contentDescription = "Stats") {
+                        Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Icon(StatsIcon, contentDescription = null, tint = Fly.Accent, modifier = Modifier.size(15.dp))
+                            Text("Stats", color = Color.White, fontSize = 12.sp)
+                        }
+                    }
+                }
+                SourceTabs(source, compact = !wide) { selected ->
+                    sourceIndex = selected.ordinal
+                    vm.onSourceSelected(selected, query)
+                }
+                if (wide) {
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        LibraryCard(vm, source, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(5f).fillMaxSize())
+                        Box(Modifier.weight(4f).fillMaxSize().glassCard(fillAlpha = maxOf(Fly.OPACITY * 0.50f, 0.12f))) {
+                            NowPlaying(vm, art, ambient, onAddToPlaylist = actions.onPick,
+                                onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onCollapse = null)
+                        }
+                    }
+                } else {
+                    LibraryCard(vm, source, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(1f).fillMaxWidth())
+                    if (vm.currentId != null) {
+                        MiniPlayer(vm, art, onExpand = { expanded = true })
+                    }
+                }
+            }
+
+            if (!wide) {
+                AnimatedVisibility(
+                    visible = expanded && vm.currentId != null,
+                    enter = slideInVertically { it },
+                    exit = slideOutVertically { it },
+                ) {
+                    Box(Modifier.fillMaxSize().padding(12.dp).glassCard(fillAlpha = maxOf(Fly.OPACITY * 0.50f, 0.12f))) {
+                        NowPlaying(vm, art, ambient, onAddToPlaylist = actions.onPick,
+                            onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onCollapse = { expanded = false })
+                    }
+                }
+            }
+        }
+
+        modal?.let { current ->
+            ModalHost(vm, current, onClose = { modal = null })
+        }
+        vm.portSummary?.let { summary ->
+            PortDoneModal(summary, onClose = { vm.portSummary = null })
+        }
+    }
+}
+
+private class LibraryActions(
+    val onPick: (Track) -> Unit,
+    val onEdit: (Track) -> Unit,
+    val onNewPlaylist: () -> Unit,
+    val onRename: (Playlist) -> Unit,
+    val onDelete: (Playlist) -> Unit,
+    val onShare: (Playlist) -> Unit,
+    val onImport: () -> Unit,
+    val onChooseFolder: () -> Unit,
+    val onGrant: () -> Unit,
+    val onOpenSettings: () -> Unit,
+)
+
+private data class TabSpec(val source: Source, val label: String, val icon: ImageVector)
+
+// Icon paths copied from the desktop app.slint tab list.
+private val tabs = listOf(
+    TabSpec(Source.YouTube, "YouTube", svgIcon("M10 15l5.19-3L10 9v6zm11.56-7.83c.13.47.22 1.1.28 1.9.07.8.1 1.49.1 2.09L22 12c0 2.19-.16 3.8-.44 4.83-.25.9-.83 1.48-1.73 1.73-.47.13-1.33.22-2.65.28-1.3.07-2.49.1-3.59.1L12 19c-4.19 0-6.8-.16-7.83-.44-.9-.25-1.48-.83-1.73-1.73-.13-.47-.22-1.1-.28-1.9-.07-.8-.1-1.49-.1-2.09L2 12c0-2.19.16-3.8.44-4.83.25-.9.83-1.48 1.73-1.73.47-.13 1.33-.22 2.65-.28 1.3-.07 2.49-.1 3.59-.1L12 5c4.19 0 6.8.16 7.83.44.9.25 1.48.83 1.73 1.73z")),
+    TabSpec(Source.SoundCloud, "SoundCloud", svgIcon("M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.690 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z")),
+    TabSpec(Source.Local, "Local", svgIcon("M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z")),
+    TabSpec(Source.Favorites, "Favorites", svgIcon("M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z")),
+    TabSpec(Source.Playlists, "Playlists", svgIcon("M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z")),
+)
+
+/**
+ * Desktop source-tabs capsule. Five labelled tabs don't fit a phone's width, so in compact mode
+ * the inactive tabs show only their icon and the active one adds its label.
+ */
+@Composable
+private fun SourceTabs(selected: Source, compact: Boolean, onSelect: (Source) -> Unit) {
+    val shape = RoundedCornerShape(13.dp)
+    Row(
+        Modifier
+            .then(if (compact) Modifier.fillMaxWidth() else Modifier)
+            .clip(shape)
+            .background(Fly.Card.a(Fly.OPACITY * 0.65f))
+            .border(1.dp, Fly.Border.a(0.12f), shape)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        tabs.forEach { tab ->
+            val active = tab.source == selected
+            val showLabel = active || !compact
+            val tabShape = RoundedCornerShape(10.dp)
+            Row(
+                Modifier
+                    .then(if (compact) Modifier.weight(if (active) 2.4f else 1f) else Modifier.widthIn(min = 88.dp))
+                    .heightIn(min = 40.dp)
+                    .clip(tabShape)
+                    .background(if (active) Fly.Border.a(0.16f) else Color.Transparent)
+                    .border(1.dp, if (active) Fly.Border.a(0.28f) else Color.Transparent, tabShape)
+                    .clickable(onClickLabel = tab.label) { onSelect(tab.source) }
+                    .semantics { contentDescription = tab.label }
+                    .padding(horizontal = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(tab.icon, contentDescription = null, tint = if (active) Fly.Accent else Fly.Border.a(0.65f), modifier = Modifier.size(if (compact) 16.dp else 13.dp))
+                if (showLabel) {
+                    Text(
+                        tab.label,
+                        color = if (active) Color.White else Fly.Border.a(0.72f),
+                        fontSize = 12.5.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Desktop left glass card: search row, optional bar, list, status footer. */
+@Composable
+private fun LibraryCard(
+    vm: PlayerViewModel,
+    source: Source,
+    query: String,
+    onQuery: (String) -> Unit,
+    hasAudio: Boolean,
+    permanentlyDenied: Boolean,
+    actions: LibraryActions,
+    modifier: Modifier,
+) {
+    val matches = { track: Track -> matchesFilter(track, query) }
+    val isOnline = source.online != null
+    Column(modifier.glassCard().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SearchRow(
+            query = query,
+            loading = isOnline && vm.onlineLoading,
+            online = isOnline,
+            onQuery = { text ->
+                onQuery(text)
+                if (text.isEmpty() && isOnline) {
+                    vm.search("")
+                }
+            },
+            onSubmit = {
+                if (isOnline) {
+                    vm.search(query)
+                }
+            },
+        )
+        when (source) {
+            Source.Playlists -> {
+                CardBar(if (vm.playlists.isEmpty()) "Playlists" else "Playlists (${vm.playlists.size})") {
+                    GlassButton(onClick = actions.onNewPlaylist, modifier = Modifier.height(32.dp)) {
+                        GlassText("+ New")
+                    }
+                    GlassButton(onClick = actions.onImport, modifier = Modifier.height(32.dp)) {
+                        GlassText("Import")
+                    }
+                }
+            }
+            Source.Local -> {
+                CardBar("Local") {
+                    GlassButton(onClick = actions.onChooseFolder, modifier = Modifier.height(32.dp)) {
+                        GlassText("Choose Folder", size = 12.sp)
+                    }
+                }
+            }
+            Source.Favorites -> {
+                CardBar("Favorites (${vm.favorites.size})") {
+                    GlassButton(onClick = { vm.shuffleFavorites() }, enabled = vm.favorites.isNotEmpty(), modifier = Modifier.height(32.dp)) {
+                        GlassText("Shuffle", color = Fly.Accent)
+                    }
+                }
+            }
+            else -> {
+                // No bar, as on desktop.
+            }
+        }
+
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when (source) {
+                Source.YouTube, Source.SoundCloud -> {
+                    TrackList(
+                        vm, vm.onlineTracks, actions,
+                        empty = if (vm.onlineLoading) null else if (query.isBlank()) "No recent tracks yet. Search to discover music." else "No tracks found.",
+                    )
+                }
+                Source.Local -> {
+                    if (!hasAudio && vm.library.isEmpty()) {
+                        PermissionNeeded(permanentlyDenied, actions)
+                    } else {
+                        TrackList(vm, vm.library.filter(matches), actions, empty = if (!vm.libraryLoaded) null else if (query.isNotBlank()) "No matching tracks." else "No local audio files found. Choose a folder to scan.")
+                    }
+                }
+                Source.Favorites -> {
+                    TrackList(vm, vm.favorites.filter(matches), actions, empty = if (query.isBlank()) "No favourites chosen yet." else "No matching tracks.")
+                }
+                Source.Playlists -> {
+                    PlaylistCards(vm, matches, actions)
+                }
+            }
+        }
+
+        Row(Modifier.fillMaxWidth().heightIn(min = 26.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                vm.status,
+                color = if (vm.statusIsError) Fly.Danger else Fly.Border.a(0.62f),
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (isOnline && vm.canLoadMore && !vm.onlineLoading) {
+                GlassButton(onClick = { vm.loadMore() }, modifier = Modifier.height(28.dp), shape = RoundedCornerShape(7.dp)) {
+                    GlassText("Load more", size = 11.sp)
+                }
+            }
+            if (isOnline && vm.showRetry) {
+                GlassButton(onClick = { vm.retrySearch() }, modifier = Modifier.height(28.dp), shape = RoundedCornerShape(7.dp)) {
+                    GlassText("Retry", color = Fly.Danger, size = 11.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CardBar(title: String, buttons: @Composable () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(title, color = Fly.Border.a(0.75f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        buttons()
+    }
+}
+
+@Composable
+private fun SearchRow(query: String, loading: Boolean, online: Boolean, onQuery: (String) -> Unit, onSubmit: () -> Unit) {
+    val focusManager = LocalFocusManager.current
+    var focused by remember { mutableStateOf(false) }
+    val submit = {
+        onSubmit()
+        focusManager.clearFocus()
+    }
+    Row(Modifier.fillMaxWidth().height(40.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val shape = RoundedCornerShape(11.dp)
+        Row(
+            Modifier
+                .weight(1f)
+                .fillMaxSize()
+                .clip(shape)
+                .background(Fly.Border.a(if (focused) 0.09f else 0.06f))
+                .border(1.dp, if (focused) Fly.Accent.a(0.70f) else Fly.Border.a(0.13f), shape)
+                .padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(SearchIcon, contentDescription = null, tint = Fly.Border.a(0.5f), modifier = Modifier.size(14.dp))
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (query.isEmpty()) {
+                    Text(if (online) "Search songs, artists, or paste URL..." else "Filter songs or artists...", color = Fly.Border.a(0.42f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQuery,
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 13.sp,
+                        textAlign = if (isRtlText(query)) TextAlign.Right else TextAlign.Left,
+                        textDirection = if (isRtlText(query)) TextDirection.Rtl else TextDirection.Ltr),
+                    cursorBrush = SolidColor(Fly.Accent),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { submit() }),
+                    modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
+                )
+            }
+            if (query.isNotEmpty()) {
+                GlassButton(onClick = { onQuery("") }, modifier = Modifier.size(22.dp), shape = CircleShape, contentDescription = "Clear search") {
+                    Icon(CloseIcon, contentDescription = null, tint = Fly.Border.a(0.75f), modifier = Modifier.size(11.dp))
+                }
+            }
+        }
+        if (online) {
+            GlassButton(onClick = submit, modifier = Modifier.width(78.dp).fillMaxSize(), active = true) {
+                Text(if (loading) "..." else "Search", color = Fly.Accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyText(text: String) {
+    Box(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
+        Text(text, color = Fly.Border.a(0.45f), fontSize = 13.sp, textAlign = TextAlign.Center)
+    }
+}
+
+@Composable
+private fun TrackList(vm: PlayerViewModel, tracks: List<Track>, actions: LibraryActions, empty: String?) {
+    if (tracks.isEmpty()) {
+        if (empty != null) {
+            EmptyText(empty)
+        }
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
+            TrackRow(
+                track = track,
+                isPlaying = vm.currentId == track.id,
+                isFavorite = vm.isFavorite(track),
+                onPlay = { vm.play(tracks, index) },
+                onLongPress = { actions.onPick(track) },
+                onFavorite = { vm.toggleFavorite(track) },
+                onQueue = { vm.queueNext(track) },
+                onEdit = if (track.isLocal) { { actions.onEdit(track) } } else null,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PermissionNeeded(permanentlyDenied: Boolean, actions: LibraryActions) {
+    Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("FlyPlayer needs access to your audio files to scan local music.", color = Fly.Border.a(0.62f), fontSize = 13.sp, textAlign = TextAlign.Center)
+        VSpace(14.dp)
+        GlassButton(onClick = if (permanentlyDenied) actions.onOpenSettings else actions.onGrant, modifier = Modifier.height(34.dp), active = true) {
+            GlassText(if (permanentlyDenied) "Open app settings" else "Allow access", color = Fly.Accent, size = 12.sp)
+        }
+        VSpace(8.dp)
+        GlassButton(onClick = actions.onChooseFolder, modifier = Modifier.height(34.dp)) {
+            GlassText("Choose Folder", size = 12.sp)
+        }
+    }
+}
+
+/** Desktop stacked collapsible playlist cards. */
+@Composable
+private fun PlaylistCards(vm: PlayerViewModel, matches: (Track) -> Boolean, actions: LibraryActions) {
+    if (vm.playlists.isEmpty()) {
+        EmptyText("No playlists created yet.")
+        return
+    }
+    var openIds by rememberSaveable { mutableStateOf(setOf<String>()) }
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(vm.playlists, key = { it.id }) { playlist ->
+            val open = playlist.id in openIds
+            val sort = vm.playlistSortModes[playlist.id] ?: PlaylistSortMode.Order
+            val shown = sortTracks(playlist.tracks, sort).filter(matches)
+            Column(
+                Modifier.fillMaxWidth().glassCard(radius = 12.dp, fillAlpha = maxOf(Fly.OPACITY * 0.65f, 0.18f)).padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClickLabel = if (open) "Collapse" else "Expand") {
+                                openIds = if (open) openIds - playlist.id else openIds + playlist.id
+                            }
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(if (open) "<" else ">", color = Fly.Accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text(playlist.name, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        Box(Modifier.width(34.dp).height(20.dp).clip(RoundedCornerShape(6.dp)).background(Fly.Border.a(0.08f)), contentAlignment = Alignment.Center) {
+                            Text("${playlist.tracks.size}", color = Fly.Border.a(0.75f), fontSize = 11.sp)
+                        }
+                    }
+                    val small = RoundedCornerShape(7.dp)
+                    GlassButton(onClick = { actions.onShare(playlist) }, modifier = Modifier.height(26.dp), shape = small) {
+                        Text("Share", color = Fly.Accent, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 7.dp))
+                    }
+                    GlassButton(onClick = { actions.onRename(playlist) }, modifier = Modifier.height(26.dp), shape = small) {
+                        Text("Rename", color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 7.dp))
+                    }
+                    GlassButton(onClick = { actions.onDelete(playlist) }, modifier = Modifier.height(26.dp), shape = small) {
+                        Text("Delete", color = Fly.Danger, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 7.dp))
+                    }
+                }
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GlassButton(onClick = { vm.shufflePlaylist(playlist) }, enabled = playlist.tracks.isNotEmpty(), modifier = Modifier.height(28.dp)) {
+                        GlassText("Shuffle", color = Fly.Accent)
+                    }
+                    GlassButton(onClick = { vm.cyclePlaylistSort(playlist) }, modifier = Modifier.height(28.dp)) {
+                        GlassText("Sort: ${sort.label}")
+                    }
+                    GlassButton(onClick = { vm.dedupPlaylist(playlist) }, modifier = Modifier.height(28.dp)) {
+                        GlassText("Dedup")
+                    }
+                }
+                if (open && shown.isEmpty()) {
+                    Box(Modifier.fillMaxWidth().height(44.dp), contentAlignment = Alignment.Center) {
+                        Text("No songs in this playlist yet.", color = Fly.Border.a(0.45f), fontSize = 12.sp)
+                    }
+                }
+                if (open) {
+                    shown.forEachIndexed { index, track ->
+                        if (sort == PlaylistSortMode.Order) {
+                            val originalIndex = playlist.tracks.indexOf(track)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                ReorderButtons(originalIndex, playlist.tracks.size) { to -> vm.movePlaylistTrack(playlist, originalIndex, to) }
+                            }
+                        }
+                        TrackRow(
+                            track = track,
+                            isPlaying = vm.currentId == track.id,
+                            isFavorite = vm.isFavorite(track),
+                            onPlay = { vm.play(shown, index) },
+                            onLongPress = { actions.onPick(track) },
+                            onFavorite = { vm.toggleFavorite(track) },
+                            onRemove = { vm.removeFromPlaylist(playlist, track) },
+                            height = 54.dp,
+                            onQueue = { vm.queueNext(track) },
+                            onEdit = if (track.isLocal) { { actions.onEdit(track) } } else null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberPositionMs(vm: PlayerViewModel): Long {
+    var position by remember { mutableLongStateOf(0L) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(vm.controller, lifecycle) {
+        // Only poll while visible; no wasted wakeups with the screen off.
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                position = vm.controller?.currentPosition ?: 0L
+                delay(500)
+            }
+        }
+    }
+    return position
+}
+
+/** One detector per element so horizontal skip and vertical expand/collapse don't fight. */
+private fun Modifier.swipe(
+    key: Any,
+    onLeft: () -> Unit,
+    onRight: () -> Unit,
+    onUp: () -> Unit = {},
+    onDown: () -> Unit = {},
+) = pointerInput(key) {
+    var dx = 0f
+    var dy = 0f
+    detectDragGestures(
+        onDragStart = {
+            dx = 0f
+            dy = 0f
+        },
+        onDragEnd = {
+            if (abs(dx) > abs(dy)) {
+                if (dx < -SWIPE_THRESHOLD_PX) {
+                    onLeft()
+                } else if (dx > SWIPE_THRESHOLD_PX) {
+                    onRight()
+                }
+            } else {
+                if (dy < -SWIPE_THRESHOLD_PX) {
+                    onUp()
+                } else if (dy > SWIPE_THRESHOLD_PX) {
+                    onDown()
+                }
+            }
+        },
+        onDrag = { change, amount ->
+            change.consume()
+            dx += amount.x
+            dy += amount.y
+        },
+    )
+}
+
+/** Phone-only compact bar in the desktop glass style; tap or swipe up opens the full now-playing card. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MiniPlayer(vm: PlayerViewModel, art: ImageBitmap?, onExpand: () -> Unit) {
+    val position = rememberPositionMs(vm)
+    Column(Modifier.fillMaxWidth().glassCard(fillAlpha = maxOf(Fly.OPACITY * 0.50f, 0.12f))) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 62.dp)
+                .combinedClickable(onClickLabel = "Open player", onClick = onExpand)
+                // Swipe left/right to skip, up to open the full player.
+                .swipe(vm, onLeft = { vm.next() }, onRight = { vm.previous() }, onUp = onExpand)
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ArtBox(art, 42.dp, 8.dp, 16.dp, 0.38f)
+            Column(Modifier.weight(1f).padding(start = 2.dp)) {
+                Text(vm.metadata.title?.toString().orEmpty(), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(vm.metadata.artist?.toString().orEmpty(), color = Fly.Border.a(0.66f), fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            PlayButton(vm, size = 42)
+            GlassButton(onClick = { vm.next() }, modifier = Modifier.size(38.dp), shape = CircleShape, contentDescription = "Next") {
+                Icon(NextIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+        }
+        // Hairline progress along the card's bottom edge.
+        Box(Modifier.fillMaxWidth().height(2.dp).background(Fly.Border.a(0.10f))) {
+            Box(Modifier.fillMaxWidth(if (vm.durationMs > 0) (position.toFloat() / vm.durationMs).coerceIn(0f, 1f) else 0f).height(2.dp).background(Fly.Accent))
+        }
+    }
+}
+
+/** Desktop "Frosted luminous" play button: white disc, dark glyph. */
+@Composable
+private fun PlayButton(vm: PlayerViewModel, size: Int) {
+    Box(
+        Modifier
+            .size(size.dp)
+            .clip(CircleShape)
+            .background(Fly.Border.a(0.92f))
+            .border(1.dp, Color.White, CircleShape)
+            .clickable(onClickLabel = if (vm.isPlaying) "Pause" else "Play") { vm.togglePlay() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            if (vm.isPlaying) PauseIcon else PlayIcon,
+            contentDescription = if (vm.isPlaying) "Pause" else "Play",
+            tint = Fly.PlayIcon,
+            modifier = Modifier.size((size * 0.41f).dp),
+        )
+    }
+}
+
+/** Desktop right glass card. [onCollapse] is null in the wide side-by-side layout. */
+@Composable
+private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, onAddToPlaylist: (Track) -> Unit,
+    onLyrics: (Track) -> Unit, onQueue: () -> Unit, onCollapse: (() -> Unit)?) {
+    val position = rememberPositionMs(vm)
+    var dragFraction by remember { mutableFloatStateOf(-1f) }
+    var volumeDrag by remember { mutableFloatStateOf(-1f) }
+    val duration = vm.durationMs
+    val hasTrack = vm.currentId != null
+    val current = vm.currentTrack()
+    val title = if (hasTrack) vm.metadata.title?.toString().orEmpty() else "Nothing playing"
+    val artist = if (hasTrack) vm.metadata.artist?.toString().orEmpty() else "Pick a track from the list"
+    val rtl = isRtlTrack(title, artist)
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 30.dp, end = 30.dp, top = 22.dp, bottom = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+    ) {
+        if (onCollapse != null) {
+            Box(Modifier.fillMaxWidth()) {
+                GlassButton(onClick = onCollapse, modifier = Modifier.size(32.dp), shape = RoundedCornerShape(9.dp), contentDescription = "Collapse player") {
+                    Icon(CollapseIcon, contentDescription = null, tint = Fly.Border.a(0.8f), modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        // Album art stage with the ambient glow behind it.
+        Box(
+            Modifier
+                .size(240.dp)
+                .drawBehind {
+                    drawCircle(Brush.radialGradient(listOf(ambient.a(0.32f), Color.Transparent), radius = size.minDimension * 0.72f))
+                }
+                .then(
+                    if (onCollapse != null) {
+                        // Swipe the art left/right to skip, down to collapse to the mini player.
+                        Modifier.swipe(vm, onLeft = { vm.next() }, onRight = { vm.previous() }, onDown = onCollapse)
+                    } else {
+                        Modifier.swipe(vm, onLeft = { vm.next() }, onRight = { vm.previous() })
+                    }
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            ArtBox(art, 216.dp, 20.dp, 54.dp, 0.28f)
+        }
+
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                textAlign = if (rtl) TextAlign.Right else TextAlign.Center, style = TextStyle(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                artist, color = Fly.Border.a(0.68f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                textAlign = if (isRtlText(artist)) TextAlign.Right else TextAlign.Center,
+                style = TextStyle(textDirection = if (isRtlText(artist)) TextDirection.Rtl else TextDirection.Ltr), modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            GlassButton(onClick = { vm.toggleShuffle() }, active = vm.shuffleEnabled, modifier = Modifier.size(38.dp), contentDescription = "Shuffle") {
+                Icon(ShuffleIcon, contentDescription = null, tint = if (vm.shuffleEnabled) Fly.Accent else Fly.Border.a(0.75f), modifier = Modifier.size(18.dp))
+            }
+            GlassButton(onClick = { current?.let(onLyrics) }, enabled = current != null, modifier = Modifier.height(32.dp), contentDescription = "Lyrics") {
+                GlassText("Lyrics")
+            }
+            GlassButton(onClick = onQueue, modifier = Modifier.height(32.dp), contentDescription = "Queue") {
+                GlassText("Queue")
+            }
+        }
+
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val shownFraction = if (dragFraction >= 0f) dragFraction else if (duration > 0) position.toFloat() / duration else 0f
+            HairlineSlider(
+                value = shownFraction,
+                onMove = { dragFraction = it },
+                // Seek on release, like desktop, so dragging doesn't spam the player.
+                onRelease = { fraction ->
+                    if (duration > 0) {
+                        vm.seekTo((fraction * duration).toLong())
+                    }
+                    dragFraction = -1f
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = "Seek",
+            )
+            Row(Modifier.fillMaxWidth()) {
+                Text(formatDuration((shownFraction * duration).toLong()), color = Fly.Border.a(0.55f), fontSize = 11.sp)
+                Spacer(Modifier.weight(1f))
+                Text(formatDuration(duration), color = Fly.Border.a(0.55f), fontSize = 11.sp)
+            }
+        }
+
+        Row(Modifier.height(56.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            val repeatOn = vm.repeatMode != Player.REPEAT_MODE_OFF
+            val repeatLabel = when (vm.repeatMode) {
+                Player.REPEAT_MODE_ONE -> {
+                    "Repeat one"
+                }
+                Player.REPEAT_MODE_ALL -> {
+                    "Repeat all"
+                }
+                else -> {
+                    "Repeat off"
+                }
+            }
+            GlassButton(onClick = { vm.cycleRepeat() }, modifier = Modifier.size(38.dp), active = repeatOn, shape = CircleShape, contentDescription = repeatLabel) {
+                Icon(RepeatIcon, contentDescription = null, tint = if (repeatOn) Fly.Accent else Fly.Border.a(0.75f), modifier = Modifier.size(16.dp))
+                if (vm.repeatMode == Player.REPEAT_MODE_ONE) {
+                    // Desktop "1" badge on the repeat button.
+                    Box(
+                        Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 4.dp).size(11.dp).clip(CircleShape)
+                            .background(Fly.Bg.a(0.92f)).border(1.dp, Fly.Accent, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("1", color = Fly.Accent, fontSize = 7.5.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+            GlassButton(onClick = { vm.previous() }, modifier = Modifier.size(42.dp), shape = CircleShape, contentDescription = "Previous") {
+                Icon(PrevIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+            PlayButton(vm, size = 54)
+            GlassButton(onClick = { vm.next() }, modifier = Modifier.size(42.dp), shape = CircleShape, contentDescription = "Next") {
+                Icon(NextIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+            val favorite = current != null && vm.isFavorite(current)
+            GlassButton(
+                onClick = { current?.let { vm.toggleFavorite(it) } },
+                modifier = Modifier.size(38.dp),
+                active = favorite,
+                enabled = current != null,
+                shape = CircleShape,
+            ) {
+                HeartIcon(favorite, 16.dp, 0.75f)
+            }
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(VolumeIcon, contentDescription = null, tint = Fly.Border.a(0.68f), modifier = Modifier.size(15.dp))
+            HairlineSlider(
+                value = if (volumeDrag >= 0f) volumeDrag else vm.volume,
+                onMove = { value ->
+                    volumeDrag = value
+                    vm.changeVolume(value)
+                },
+                onRelease = { value ->
+                    vm.changeVolume(value)
+                    volumeDrag = -1f
+                },
+                modifier = Modifier.width(128.dp),
+                label = "Volume",
+            )
+            GlassButton(onClick = { current?.let(onAddToPlaylist) }, modifier = Modifier.widthIn(min = 92.dp).height(30.dp), enabled = current != null, shape = RoundedCornerShape(9.dp)) {
+                GlassText("+ Playlist")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModalHost(vm: PlayerViewModel, modal: Modal, onClose: () -> Unit) {
+    when (modal) {
+        is Modal.Picker -> {
+            GlassModal(onDismiss = onClose, maxWidth = 300.dp) {
+                ModalTitle("Add to Playlist")
+                if (vm.playlists.isEmpty()) {
+                    Text("No playlists yet. Create one in Playlists tab.", color = Fly.Border.a(0.6f), fontSize = 12.sp)
+                }
+                LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(vm.playlists, key = { it.id }) { playlist ->
+                        GlassButton(
+                            onClick = {
+                                vm.addToPlaylist(playlist, modal.track)
+                                onClose()
+                            },
+                            modifier = Modifier.fillMaxWidth().height(34.dp),
+                        ) {
+                            Text(playlist.name, color = Color.White, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp))
+                        }
+                    }
+                }
+                GlassButton(onClick = onClose, modifier = Modifier.fillMaxWidth().height(30.dp)) {
+                    Text("Close", color = Fly.Border.a(0.8f), fontSize = 12.sp)
+                }
+            }
+        }
+        Modal.NewPlaylist -> {
+            NameModal("New Playlist", "", onClose) { name -> vm.createPlaylist(name) }
+        }
+        is Modal.Rename -> {
+            NameModal("Rename Playlist", modal.playlist.name, onClose) { name -> vm.renamePlaylist(modal.playlist, name) }
+        }
+        is Modal.Delete -> {
+            GlassModal(onDismiss = onClose) {
+                ModalTitle("Delete \"${modal.playlist.name}\"?")
+                Text("The songs stay where they are; only the playlist is removed.", color = Fly.Border.a(0.6f), fontSize = 12.sp)
+                ModalButtons("Cancel", onClose, "Delete", {
+                    vm.deletePlaylist(modal.playlist)
+                    onClose()
+                }, confirmColor = Fly.Danger)
+            }
+        }
+        is Modal.Share -> {
+            ShareModal(vm, modal.playlist, onClose)
+        }
+        Modal.Import -> {
+            ShareModal(vm, null, onClose)
+        }
+        Modal.Queue -> QueueModal(vm, onClose)
+        is Modal.Lyrics -> LyricsModal(vm, modal.track, onClose)
+        Modal.Stats -> StatsModal(vm, onClose)
+        is Modal.TagEditor -> TagEditorModal(vm, modal.track, onClose)
+    }
+}
+
+@Composable
+private fun ReorderButtons(index: Int, count: Int, onMove: (Int) -> Unit) {
+    GlassButton(onClick = { onMove(index - 1) }, enabled = index > 0, modifier = Modifier.size(30.dp), contentDescription = "Move up") {
+        Icon(ArrowUpIcon, contentDescription = null, tint = Fly.Accent, modifier = Modifier.size(14.dp))
+    }
+    GlassButton(onClick = { onMove(index + 1) }, enabled = index < count - 1, modifier = Modifier.size(30.dp), contentDescription = "Move down") {
+        Icon(ArrowDownIcon, contentDescription = null, tint = Fly.Accent, modifier = Modifier.size(14.dp))
+    }
+}
+
+@Composable
+private fun RtlLabel(text: String, rtl: Boolean = isRtlText(text), color: Color = Color.White) {
+    Text(text, color = color, fontSize = 13.sp,
+        textAlign = if (rtl) TextAlign.Right else TextAlign.Left,
+        style = TextStyle(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr),
+        modifier = Modifier.fillMaxWidth())
+}
+
+@Composable
+private fun QueueModal(vm: PlayerViewModel, onClose: () -> Unit) {
+    GlassModal(onDismiss = onClose, maxWidth = 420.dp) {
+        ModalTitle("Up Next (${vm.upNextItems.size})")
+        if (vm.upNextItems.isEmpty()) RtlLabel("Queue is empty.", color = Fly.Border.a(0.6f))
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 340.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            itemsIndexed(vm.upNextItems) { index, track ->
+                Column(Modifier.glassCard(radius = 10.dp).padding(8.dp)) {
+                    Column(Modifier.fillMaxWidth().clickable(onClickLabel = "Play queued track") { vm.playUpNextAt(index) }.padding(vertical = 6.dp)) {
+                        RtlLabel(track.title, isRtlTrack(track.title, track.artist))
+                        RtlLabel(track.artist, color = Fly.Border.a(0.6f))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                        ReorderButtons(index, vm.upNextItems.size) { vm.moveUpNext(index, it) }
+                        GlassButton(onClick = { vm.removeUpNext(index) }, modifier = Modifier.size(30.dp), contentDescription = "Remove from queue") {
+                            Icon(TrashIcon, contentDescription = null, tint = Fly.Danger, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                }
+            }
+        }
+        ModalButtons("Close", onClose, "Clear", { vm.clearUpNext() }, confirmEnabled = vm.upNextItems.isNotEmpty())
+    }
+}
+
+@Composable
+private fun LyricsModal(vm: PlayerViewModel, track: Track, onClose: () -> Unit) {
+    DisposableEffect(vm) { onDispose { vm.closeLyrics() } }
+    // Fetch again only when the open modal follows playback to another track.
+    val current = vm.currentTrack() ?: track
+    LaunchedEffect(current.id) {
+        if (current.id != track.id) vm.openLyrics(current)
+    }
+    val position = rememberPositionMs(vm)
+    val result = vm.lyricsResult
+    val active = result?.takeIf { it.synced }?.let { Lyrics.activeLineIndex(it.lines, position / 1000.0) } ?: -1
+    val listState = rememberLazyListState()
+    LaunchedEffect(result, active) {
+        if (active >= 0) listState.animateScrollToItem(active)
+    }
+    GlassModal(onDismiss = onClose, maxWidth = 420.dp) {
+        ModalTitle("Lyrics")
+        RtlLabel(current.title, isRtlTrack(current.title, current.artist))
+        RtlLabel(current.artist, color = Fly.Border.a(0.6f))
+        when {
+            vm.lyricsLoading -> RtlLabel("Loading lyrics...", color = Fly.Border.a(0.6f))
+            vm.lyricsError != null -> RtlLabel(vm.lyricsError.orEmpty(), color = Fly.Border.a(0.6f))
+            result != null -> {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), state = listState, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(result.lines) { index, line ->
+                        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                            .background(if (index == active) Fly.Accent.a(0.14f) else Color.Transparent).padding(8.dp)) {
+                            RtlLabel(line.text, line.isRtl, if (index == active) Fly.Accent else Fly.Border.a(0.75f))
+                        }
+                    }
+                }
+            }
+        }
+        GlassButton(onClick = onClose, modifier = Modifier.fillMaxWidth().height(30.dp)) { GlassText("Close") }
+    }
+}
+
+@Composable
+private fun StatsModal(vm: PlayerViewModel, onClose: () -> Unit) {
+    DisposableEffect(vm) { onDispose { vm.closeStats() } }
+    var confirmReset by remember { mutableStateOf(false) }
+    val summary = vm.wrappedSummary
+    GlassModal(onDismiss = onClose, maxWidth = 420.dp) {
+        ModalTitle("Mini-Wrapped")
+        if (summary == null) {
+            RtlLabel("Loading stats...", color = Fly.Border.a(0.6f))
+        } else {
+            Column(Modifier.fillMaxWidth().heightIn(max = 400.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                RtlLabel("Total Plays: ${summary.totalPlays}")
+                RtlLabel("Total Time: ${summary.formattedTime}")
+                ModalTitle("Top 10 Songs")
+                summary.topTracks.forEachIndexed { index, song ->
+                    Column {
+                        RtlLabel("${index + 1}. ${song.title}", isRtlTrack(song.title, song.artist), Fly.Accent)
+                        RtlLabel(song.artist, color = Fly.Border.a(0.7f))
+                        RtlLabel("${song.plays} plays · ${StatsStore.formatListeningTime(song.totalSeconds)}", color = Fly.Border.a(0.6f))
+                    }
+                }
+                ModalTitle("Top 10 Artists")
+                summary.topArtists.forEachIndexed { index, artist ->
+                    RtlLabel("${index + 1}. ${artist.name}", artist.isRtl, Fly.Accent)
+                    RtlLabel("${artist.plays} plays · ${StatsStore.formatListeningTime(artist.totalSeconds)}", color = Fly.Border.a(0.6f))
+                }
+            }
+        }
+        ModalButtons("Close", onClose, if (confirmReset) "Confirm Reset" else "Reset", {
+            if (confirmReset) {
+                vm.resetStats()
+                confirmReset = false
+            } else confirmReset = true
+        }, confirmColor = Fly.Danger, confirmEnabled = summary != null)
+    }
+}
+
+@Composable
+private fun TagEditorModal(vm: PlayerViewModel, track: Track, onClose: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var title by rememberSaveable(track.id) { mutableStateOf(track.title) }
+    var artist by rememberSaveable(track.id) { mutableStateOf(track.artist) }
+    var album by rememberSaveable(track.id) { mutableStateOf("") }
+    var cover by rememberSaveable(track.id) { mutableStateOf<String?>(null) }
+    var coverPath by remember(track.id) { mutableStateOf(track.artUrl) }
+    var busy by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) cover = uri.toString()
+    }
+    LaunchedEffect(track.id) {
+        try {
+            val tags = vm.readLazyEditableTags(track)
+            title = tags.title
+            artist = tags.artist
+            album = tags.album
+            coverPath = tags.coverPath.takeIf { it.isNotEmpty() }?.let { "file://$it" } ?: track.artUrl
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "Unable to read tags"
+        } finally { busy = false }
+    }
+    val submit: (Boolean) -> Unit = { reset ->
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                if (reset) vm.clearLocalMetadata(track) else vm.saveLocalMetadata(track, title, artist, album, cover?.let(Uri::parse))
+                onClose()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: "Unable to save tags"
+            } finally { busy = false }
+        }
+    }
+    GlassModal(onDismiss = { if (!busy) onClose() }, maxWidth = 420.dp) {
+        ModalTitle("Edit Local Track")
+        Column(Modifier.fillMaxWidth().heightIn(max = 380.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Title", color = Fly.Border.a(0.7f), fontSize = 12.sp)
+            GlassInput(title, { title = it }, Modifier.semantics { contentDescription = "Title" }, singleLine = true)
+            Text("Artist", color = Fly.Border.a(0.7f), fontSize = 12.sp)
+            GlassInput(artist, { artist = it }, Modifier.semantics { contentDescription = "Artist" }, singleLine = true)
+            Text("Album", color = Fly.Border.a(0.7f), fontSize = 12.sp)
+            GlassInput(album, { album = it }, Modifier.semantics { contentDescription = "Album" }, singleLine = true)
+            if (cover == null) ArtBox(rememberArt(coverPath), 64.dp, 8.dp, 24.dp, 0.4f)
+            GlassButton(onClick = { coverPicker.launch("image/*") }, enabled = !busy, modifier = Modifier.height(32.dp)) {
+                GlassText(if (cover == null) "Pick Cover" else "Pick Cover · selected")
+            }
+            if (error != null) RtlLabel(error.orEmpty(), color = Fly.Danger)
+        }
+        GlassButton(onClick = { submit(true) }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(30.dp)) {
+            GlassText("Reset", color = Fly.Danger)
+        }
+        ModalButtons("Cancel", { if (!busy) onClose() }, "Save", { submit(false) }, confirmEnabled = !busy)
+    }
+}
+
+@Composable
+private fun NameModal(title: String, initial: String, onClose: () -> Unit, onSave: (String) -> Unit) {
+    var name by rememberSaveable { mutableStateOf(initial) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        focus.requestFocus()
+    }
+    val save = {
+        onSave(name)
+        onClose()
+    }
+    GlassModal(onDismiss = onClose) {
+        ModalTitle(title)
+        GlassInput(name, { name = it }, Modifier.focusRequester(focus), singleLine = true, onDone = save)
+        ModalButtons("Cancel", onClose, "Save", save)
+    }
+}
+
+@Composable
+private fun GlassInput(value: String, onValue: (String) -> Unit, modifier: Modifier = Modifier, singleLine: Boolean, onDone: () -> Unit = {}, minHeight: Int = 34) {
+    val shape = RoundedCornerShape(9.dp)
+    BasicTextField(
+        value = value,
+        onValueChange = onValue,
+        singleLine = singleLine,
+        textStyle = TextStyle(color = Color.White, fontSize = 13.sp,
+            textAlign = if (isRtlText(value)) TextAlign.Right else TextAlign.Left,
+            textDirection = if (isRtlText(value)) TextDirection.Rtl else TextDirection.Ltr),
+        cursorBrush = SolidColor(Fly.Accent),
+        keyboardOptions = KeyboardOptions(imeAction = if (singleLine) ImeAction.Done else ImeAction.Default),
+        keyboardActions = KeyboardActions(onDone = { onDone() }),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = minHeight.dp)
+            .clip(shape)
+            .background(Fly.Border.a(0.08f))
+            .border(1.dp, Fly.Accent.a(0.6f), shape)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+    )
+}
+
+/**
+ * Desktop share/import modal. Share shows the GP1 code with Copy. Import takes a GP1 code,
+ * a Spotify / YouTube / SoundCloud playlist link, or playlist JSON.
+ */
+@Composable
+private fun ShareModal(vm: PlayerViewModel, playlist: Playlist?, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isImport = playlist == null
+    var text by rememberSaveable { mutableStateOf("") }
+    var status by rememberSaveable { mutableStateOf(if (isImport) "Paste a GP1: share code, playlist URL, or JSON" else "Creating share code...") }
+    var busy by remember { mutableStateOf(!isImport) }
+    val porting = vm.portProgress != null
+    var scanQr by remember { mutableStateOf(false) }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        scanQr = granted
+        if (!granted) status = "Camera access is needed to scan a QR code."
+    }
+    var qr by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(text, isImport) {
+        qr = if (!isImport && text.isNotEmpty() && text.length <= QrCodec.MAX_QR_CHARS) {
+            withContext(Dispatchers.Default) { QrCodec.encodeQrBitmap(text)?.asImageBitmap() }
+        } else null
+    }
+
+    if (playlist != null) {
+        LaunchedEffect(playlist.id) {
+            try {
+                text = vm.shareCode(playlist)
+                status = "Share this code with another FlyPlayer"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status = e.message ?: "Unable to create share code"
+            } finally { busy = false }
+        }
+    }
+
+    if (scanQr) {
+        QrScannerModal(onScanned = {
+            text = it
+            status = "QR code scanned. Ready to import."
+            scanQr = false
+        }, onClose = { scanQr = false })
+        return
+    }
+
+    // While a Spotify port runs, closing means cancelling it, like desktop Escape.
+    val dismiss = {
+        if (porting) {
+            vm.cancelPort()
+        } else {
+            onClose()
+        }
+    }
+    GlassModal(onDismiss = dismiss, maxWidth = 420.dp) {
+        ModalTitle(if (isImport) "Import Playlist" else "Share Playlist")
+        val progress = vm.portProgress
+        if (progress != null) {
+            Box(
+                Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(9.dp)).background(Fly.Border.a(0.06f)).border(1.dp, Fly.Border.a(0.12f), RoundedCornerShape(9.dp)),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(progress, color = Color.White, fontSize = 12.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 12.dp))
+            }
+            GlassButton(onClick = { vm.cancelPort() }, modifier = Modifier.fillMaxWidth().height(30.dp)) {
+                Text("Cancel", color = Fly.Border.a(0.75f), fontSize = 12.sp)
+            }
+            return@GlassModal
+        }
+        GlassInput(text, { text = it }, Modifier.heightIn(max = 160.dp), singleLine = false, minHeight = 96)
+        qr?.let { bitmap ->
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Image(bitmap, contentDescription = "Playlist QR code", modifier = Modifier.size(180.dp).background(Color.White))
+            }
+        }
+        if (isImport) {
+            GlassButton(onClick = {
+                if (context.has(Manifest.permission.CAMERA)) scanQr = true else cameraPermission.launch(Manifest.permission.CAMERA)
+            }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(32.dp), contentDescription = "Scan QR") {
+                GlassText("Scan QR", color = Fly.Accent)
+            }
+        }
+        if (status.isNotEmpty()) {
+            Text(status, color = Fly.Border.a(0.62f), fontSize = 11.5.sp, maxLines = 6, overflow = TextOverflow.Ellipsis)
+        }
+        ModalButtons(
+            cancel = if (isImport) "Cancel" else "Close",
+            onCancel = onClose,
+            confirm = if (isImport) "Extract & Import" else "Copy",
+            confirmEnabled = !busy && text.isNotBlank(),
+            onConfirm = {
+                if (isImport) {
+                    busy = true
+                    scope.launch {
+                        val message = vm.importText(text)
+                        busy = false
+                        if (message.isEmpty()) {
+                            onClose()
+                        } else {
+                            status = message
+                        }
+                    }
+                } else {
+                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                    clipboard.setPrimaryClip(ClipData.newPlainText("FlyPlayer playlist", text))
+                    status = "Copied to clipboard"
+                }
+            },
+        )
+    }
+}
+
+/** Desktop "Spotify import done" summary with the songs that couldn't be matched. */
+@Composable
+private fun PortDoneModal(summary: PortSummary, onClose: () -> Unit) {
+    GlassModal(onDismiss = onClose, maxWidth = 420.dp) {
+        ModalTitle("Spotify Import")
+        Text(summary.summary, color = Color.White, fontSize = 12.5.sp)
+        if (summary.note.isNotEmpty()) {
+            Text(summary.note, color = Fly.Border.a(0.6f), fontSize = 11.5.sp)
+        }
+        if (summary.failed.isNotEmpty()) {
+            Text("Not found:", color = Fly.Danger, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            LazyColumn(Modifier.heightIn(max = 220.dp)) {
+                items(summary.failed) { line ->
+                    Text(line, color = Fly.Border.a(0.7f), fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 2.dp))
+                }
+            }
+        }
+        GlassButton(onClick = onClose, modifier = Modifier.fillMaxWidth().height(30.dp), active = true) {
+            Text("Done", color = Fly.Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}

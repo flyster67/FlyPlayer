@@ -1,0 +1,196 @@
+package com.flyster67.flyplayer.playback
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import com.flyster67.flyplayer.MainActivity
+import com.flyster67.flyplayer.data.Online
+import com.flyster67.flyplayer.data.YouTubeRequests
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Owns the player so audio outlives the Activity. MediaSessionService runs itself as a
+ * mediaPlayback foreground service and posts the MediaStyle notification that One UI mirrors
+ * on the lock screen and Quick Panel; Bluetooth media buttons reach the same session.
+ */
+class PlaybackService : MediaSessionService() {
+
+    private var session: MediaSession? = null
+    private var consecutiveErrors = 0
+    private val retried403MediaIds = mutableSetOf<String>()
+    private val prewarmGeneration = AtomicLong(0L)
+    private val prewarmExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "stream-prewarmer").apply { isDaemon = true }
+    }
+
+    @OptIn(UnstableApi::class)
+    override fun onCreate() {
+        super.onCreate()
+        val http = ResolvingDataSource.Factory(
+            DefaultHttpDataSource.Factory().setUserAgent(Online.WEB_USER_AGENT).setAllowCrossProtocolRedirects(true),
+            YouTubeRequests,
+        )
+        val defaultSources = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))
+        // YouTube/SoundCloud items carry the page URL; the stream is looked up only when the song is about to play.
+        val sources = object : MediaSource.Factory by defaultSources {
+            override fun createMediaSource(mediaItem: MediaItem): MediaSource =
+                if (Online.needsResolving(mediaItem.localConfiguration?.uri)) {
+                    ResolvingMediaSource(mediaItem, defaultSources) { Online.resolve(it) }
+                } else {
+                    defaultSources.createMediaSource(mediaItem)
+                }
+        }
+        val player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(sources)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                    .build(),
+                // ExoPlayer requests focus, ducks for navigation prompts and pauses for calls/other media.
+                true,
+            )
+            // Pause when headphones unplug or Bluetooth earbuds disconnect (ACTION_AUDIO_BECOMING_NOISY).
+            .setHandleAudioBecomingNoisy(true)
+            // Holds a Wi-Fi lock too, so online streams keep buffering with the screen off.
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build()
+        player.addListener(playerListener(player))
+
+        val openApp = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        session = MediaSession.Builder(this, player)
+            .setSessionActivity(openApp)
+            .setCallback(RestoreUriCallback)
+            .build()
+    }
+
+    /** Handles 403 stream recovery, skipping broken tracks, and next-track pre-warming. */
+    @OptIn(UnstableApi::class)
+    private fun playerListener(player: Player) = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            val currentItem = player.currentMediaItem
+            val mediaKey = currentItem?.mediaId?.ifBlank { null }
+                ?: currentItem?.localConfiguration?.uri?.toString()
+            if (currentItem != null && mediaKey != null && isHttp403(error) && retried403MediaIds.add(mediaKey)) {
+                val pageUrl = currentItem.requestMetadata.mediaUri?.toString()
+                    ?: currentItem.localConfiguration?.uri?.toString()
+                    ?: mediaKey
+                Online.invalidateStream(pageUrl)
+                Online.markPreferFallback(pageUrl)
+                player.seekTo(player.currentMediaItemIndex, C.TIME_UNSET)
+                player.prepare()
+                player.play()
+                return
+            }
+
+            // Skip broken tracks; give up after every item failed once.
+            consecutiveErrors++
+            if (consecutiveErrors < player.mediaItemCount && player.hasNextMediaItem()) {
+                player.seekToNextMediaItem()
+                player.prepare()
+                player.play()
+            }
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                consecutiveErrors = 0
+                retried403MediaIds.clear()
+            }
+            scheduleNextPrewarm(player)
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying) {
+                consecutiveErrors = 0
+                player.currentMediaItem?.mediaId?.let { retried403MediaIds.remove(it) }
+                scheduleNextPrewarm(player)
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun isHttp403(error: Throwable?): Boolean {
+        var cause: Throwable? = error
+        while (cause != null) {
+            if (cause is HttpDataSource.InvalidResponseCodeException && cause.responseCode == 403) {
+                return true
+            }
+            cause = cause.cause
+        }
+        return false
+    }
+
+    private fun scheduleNextPrewarm(player: Player) {
+        val nextIndex = player.nextMediaItemIndex
+        if (nextIndex == C.INDEX_UNSET || nextIndex !in 0 until player.mediaItemCount) return
+        val nextItem = player.getMediaItemAt(nextIndex)
+        val nextUri = nextItem.requestMetadata.mediaUri ?: nextItem.localConfiguration?.uri
+        if (!Online.needsResolving(nextUri)) return
+        val pageUrl = nextUri.toString()
+        val generation = prewarmGeneration.incrementAndGet()
+        prewarmExecutor.execute {
+            if (prewarmGeneration.get() == generation) {
+                Online.prewarm(pageUrl)
+            }
+        }
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val player = session?.player
+        if (player == null || !player.playWhenReady || player.mediaItemCount == 0 ||
+            player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE
+        ) {
+            // Nothing playing: don't linger as a service after the user swipes the app away.
+            stopSelf()
+        }
+    }
+
+    override fun onDestroy() {
+        prewarmGeneration.incrementAndGet()
+        prewarmExecutor.shutdownNow()
+        session?.run {
+            player.release()
+            release()
+        }
+        session = null
+        super.onDestroy()
+    }
+
+    /** Media3 strips MediaItem URIs crossing the controller boundary; Track.toMediaItem keeps a copy in requestMetadata. */
+    private object RestoreUriCallback : MediaSession.Callback {
+        override fun onAddMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: MutableList<MediaItem>,
+        ): ListenableFuture<MutableList<MediaItem>> = Futures.immediateFuture(
+            mediaItems.map { it.buildUpon().setUri(it.requestMetadata.mediaUri ?: Uri.parse(it.mediaId)).build() }.toMutableList()
+        )
+    }
+}

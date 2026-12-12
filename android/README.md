@@ -4,18 +4,22 @@ The FlyPlayer Android APK port was contributed by [@idanknafo](https://github.co
 
 ## Downloads
 
-| APK | Approximate size | Use |
-| --- | ---: | --- |
-| [FlyPlayer.apk](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer.apk) | 2.70 MiB | Size-optimized release; recommended for normal use. |
-| [FlyPlayer-backup.apk](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-backup.apk) | 18.04 MiB | Unoptimized fallback if search or playback fails, or the app closes unexpectedly. |
+| APK | Use |
+| --- | --- |
+| [FlyPlayer-android.apk](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-android.apk) | Signed release APK for Android 8.0+ (API 26+). |
 
-Prebuilt APKs are hosted on GitHub Releases rather than tracked in git. The backup APK is the same app without size optimizations; it is larger and a little slower, and can be installed over the optimized release.
+Prebuilt APKs are hosted on GitHub Releases rather than tracked in git.
 
 ## Features
 
 - Search and play YouTube and SoundCloud tracks, or paste a track link directly into the search box.
-- Browse local music and add another folder with **Choose Folder**.
-- Save Favorites and manage playlists. Import Spotify, YouTube, or SoundCloud playlist links, desktop `GP1:` share codes, or playlist JSON.
+- Browse local music, add folders with **Choose Folder**, and edit local track Title/Artist/Album/Cover metadata.
+- Save Favorites and manage playlists: reorder tracks, sort (`Order`/`Title`/`Artist`/`Time`), prevent duplicates, and live-filter Local, Favorites, and Playlists.
+- Import Spotify, YouTube, or SoundCloud playlist links, desktop `GP1:` share codes, QR codes (via CameraX **Scan QR**), or playlist JSON; share playlists via `GP1:` text or QR code.
+- **Fisher-Yates Shuffle** in Now Playing and one-tap Shuffle on Favorites and Playlist cards, plus an ephemeral **Up-Next Queue** (`Queue` action & sheet).
+- **Synced Lyrics** powered by LRCLIB with live `[mm:ss.xx]` highlighting, auto-scroll, and per-line RTL alignment.
+- **Mini-Wrapped Listening Stats** (Total Plays, Total Time, Top 10 Songs/Artists, 2-click Reset).
+- Automatic Hebrew/Arabic RTL detection in Search, track rows, Now Playing, Lyrics, and Stats.
 - Use lock-screen controls and album art, Quick Panel media controls, and automatic pause when headphones or earbuds disconnect.
 - Swipe the mini player to skip tracks or open the full player; playback continues when the phone rotates.
 - See your home-screen wallpaper through the glass interface.
@@ -24,14 +28,12 @@ Prebuilt APKs are hosted on GitHub Releases rather than tracked in git. The back
 
 These steps follow [INSTALL.txt](INSTALL.txt).
 
-1. Download **FlyPlayer.apk** using the link above.
+1. Download **FlyPlayer-android.apk** using the link above.
 2. If Auto Blocker is on, turn it off: **Settings → Security and privacy → Auto Blocker → Off**.
-3. Open **My Files** and tap **FlyPlayer.apk**. You can install over an older FlyPlayer installation; Favorites and playlists are kept.
+3. Open **My Files** and tap **FlyPlayer-android.apk**. You can install over an older FlyPlayer installation; Favorites and playlists are kept.
 4. If prompted, allow **Install unknown apps** for My Files, then tap **Install**.
 5. Turn **Auto Blocker back on**. FlyPlayer keeps working.
-6. Open FlyPlayer and allow **Music and audio** and **Notifications**.
-
-If search or playback fails, or the app closes on its own, download **FlyPlayer-backup.apk** and repeat the installation steps over the existing app.
+6. Open FlyPlayer and allow **Music and audio** and **Notifications** (and **Camera** when scanning a QR code).
 
 ## Test checklist
 

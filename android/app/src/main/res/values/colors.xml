@@ -1,0 +1,4 @@
+<resources>
+    <!-- Desktop FlyPlayer default theme (linux/config.config). -->
+    <color name="fly_bg">#0E111A</color>
+</resources>

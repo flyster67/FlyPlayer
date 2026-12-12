@@ -29,7 +29,7 @@ See [GitHub Releases](https://github.com/flyster67/FlyPlayer/releases).
 
 - **Windows 10/11 (64-bit), manual download:** Download [FlyPlayer-windows-x86_64.zip](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-windows-x86_64.zip), extract it, and double-click `flyplayer.exe`.
 - **Linux (x86_64, Wayland/X11):** Download [FlyPlayer-linux-x86_64.tar.gz](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-linux-x86_64.tar.gz), extract it, and run `./install.sh` (installs binary to `~/.local/bin`, `.desktop` entry, icon, and default `config.config` if missing), or build from source below.
-- **Android APK:** Download [FlyPlayer.apk](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer.apk); see the [Android guide](android/README.md) for installation, the fallback APK, and screenshots.
+- **Android APK:** Download [FlyPlayer-android.apk](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-android.apk); see the [Android guide](android/README.md) for installation, features, and screenshots.
 
 ### Windows Quick Install (1-Line PowerShell)
 

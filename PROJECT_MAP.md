@@ -1,6 +1,6 @@
 # FlyPlayer — Project Map
 
-> **Last verified:** 2026-12-12 · **FlyPlayer v1.1.2** · Paths, symbols, and callbacks checked against disk.
+> **Last verified:** 2026-12-12 · **FlyPlayer v1.2.0** · Paths, symbols, and callbacks checked against disk.
 
 ---
 
@@ -11,8 +11,8 @@
 | **Active codebase** | `linux_rust/` | Rust + Slint + vendored `miniaudio.h` + on-demand `ffmpeg`. Single binary. |
 | **Build output** | `linux/flyplayer` | Release binary copied from `linux_rust/target/release/flyplayer` |
 | **Symlink** | `linux/flyplayer-linux` | Created by `make all` |
-| **Release CI** | `.github/workflows/release.yml` | Manual dispatch or `v*` tags; builds Windows (`FlyPlayer-windows-x86_64.zip`) and Linux (`FlyPlayer-linux-x86_64.tar.gz`) and publishes both on `v*` tags. |
-| **Android release** | `android/` | APK port by [@idanknafo](https://github.com/idanknafo); prebuilt APKs hosted on [GitHub Releases](https://github.com/flyster67/FlyPlayer/releases), excluded from git. |
+| **Release CI** | `.github/workflows/release.yml` | Manual dispatch or `v*` tags; builds Windows (`FlyPlayer-windows-x86_64.zip`), Linux (`FlyPlayer-linux-x86_64.tar.gz`), and Android (`FlyPlayer-android.apk`), and publishes all 3 on `v*` tags. |
+| **Android port** | `android/` | Kotlin + Compose + Media3 APK port (originally contributed by [@idanknafo](https://github.com/idanknafo)); built in CI (`build-android`) and attached to [GitHub Releases](https://github.com/flyster67/FlyPlayer/releases). |
 | **Vendored patch** | `linux_rust/vendor/softbuffer/` | `Cargo.toml` → `[patch.crates-io] softbuffer = { path = "vendor/softbuffer" }` |
 | **Argb8888 patch file** | `linux_rust/vendor/softbuffer/src/backends/wayland/buffer.rs` | Lines 102, 142: `wl_shm::Format::Argb8888` (not `Xrgb8888`) — enables per-pixel alpha for Wayland transparency |
 | **Legacy backup** | `linux_baseline/` | **DO NOT EDIT.** Qt6/C++ reference. No build targets. |
@@ -74,7 +74,7 @@
 | `scripts/update.ps1` | Windows updater for an existing installation. | `-WaitPid`, `-InstallDir`, `-Relaunch` | Downloads and stages the latest release, replaces app files, preserves existing `config.config`, updates `version.txt`, and optionally relaunches. |
 | `scripts/Update-FlyPlayer.bat` | Windows manual update entry point. | Double-click from the installation folder | Runs adjacent `update.ps1` with `-Relaunch`. |
 | `scripts/update.sh` | Linux source-checkout updater. | `./scripts/update.sh` | Runs `git pull --ff-only` and `make -B -C linux` from the repository root. |
-| `android/` | Android APK release documentation and images. | `INSTALL.txt` (Samsung Galaxy steps and checklist), `README.md` (downloads, features, installation, checklist), `screenshots/` (Favorites, Playlists, Now Playing) | APKs live on GitHub Releases: size-optimized `FlyPlayer.apk` (~2.70 MiB), unoptimized `FlyPlayer-backup.apk` (~18.04 MiB) for search/playback failures. `.gitignore` excludes Android build outputs, APKs, local properties, and signing keys; Android screenshots are explicitly included. |
+| `android/` | Kotlin + Jetpack Compose + Media3 1.5.1 + NewPipeExtractor v0.27.1 + ZXing + CameraX Android port (`versionCode 2`, `1.2.0`). | `data/` (`Online.kt`, `RtlText.kt`, `ShareCode.kt`, `ImportText.kt`, `QrCodec.kt`, `Lyrics.kt`, `Stats.kt`, `Library.kt`, `SpotifyPort.kt`), `playback/` (`PlaybackService.kt`, `PlaybackQueue.kt`, `ResolvingMediaSource.kt`), `ui/` (`FlyApp.kt`, `Glass.kt`, `PlayerViewModel.kt`, `QrScannerModal.kt`), `test/` (`ParityUnitTest.kt`, `ScreenshotTest.kt`, `OnlineLiveTest.kt`) | Direct InnerTube search/`ANDROID_VR`→`IOS` player + NewPipe fallback, 403 single-retry recovery, pre-warm, Fisher-Yates shuffle, Up-Next queue, LRCLIB synced lyrics, `GP1:` + QR encode/CameraX scan, Mini-Wrapped `stats.json`, lazy local metadata overrides, and RTL support. `.gitignore` excludes build outputs/APKs/keystores; `android/screenshots/` tracked. |
 | `measure_runs.py` | RAM benchmark harness. | `run_single()`, `main()` | Spawns binary, samples `/proc/{pid}/status` (VmRSS/VmHWM) every 1s for 10s, 3 runs, reports medians. |
 
 ---
@@ -292,6 +292,10 @@ It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.c
 > **When any file, schema, or callback changes**, update this `PROJECT_MAP.md` in the same session.
 > Keep it ≤ 350 lines.
 > Re-verify metrics only when build/runtime behavior changes.
+
+### Release v1.2.0 — 2026-12-12
+
+- **Android Full Desktop Parity & Automated CI:** Upgraded `android/` in place (originally contributed by [@idanknafo](https://github.com/idanknafo)): fast InnerTube search + `ANDROID_VR`→`IOS` `/player` stream resolution + 403 recovery + next-track pre-warm, Hebrew/Arabic RTL alignment, Fisher-Yates shuffle, Up-Next queue, LRCLIB synced lyrics, `GP1:` QR code generation & CameraX scanning, Mini-Wrapped `stats.json`, playlist reorder/sort/dedup, live filtering, lazy local metadata editor, refreshed launcher icons, and `build-android` job in `.github/workflows/release.yml` outputting `FlyPlayer-android.apk`.
 
 ### Release v1.1.1 — 2026-12-12
 
