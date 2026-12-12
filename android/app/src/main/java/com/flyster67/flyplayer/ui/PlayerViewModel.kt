@@ -409,6 +409,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun savePlaylists() = store.savePlaylists(playlists.map { it.copy(tracks = originalTracks(it.tracks)) })
 
+    @OptIn(UnstableApi::class)
     private fun refreshLocalMetadata() {
         library = applyLocalMetadata(library).sortedBy { it.title.lowercase() }
         val updatedFavorites = applyLocalMetadata(favorites)
