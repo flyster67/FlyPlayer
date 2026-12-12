@@ -277,6 +277,45 @@ impl Storage {
         Ok(favorites_changed || playlists_changed)
     }
 
+    /// Updates cached title, artist, and art_url for every favorite and playlist entry matching `path`.
+    pub fn update_local_track_metadata(
+        &mut self,
+        path: &str,
+        title: &str,
+        artist: &str,
+        art_url: &str,
+    ) -> io::Result<bool> {
+        let mut favorites_changed = false;
+        for track in &mut self.favorites {
+            if track.url == path || track.id == path {
+                track.title = title.into();
+                track.artist = artist.into();
+                track.art_url = art_url.into();
+                favorites_changed = true;
+            }
+        }
+
+        let mut playlists_changed = false;
+        for playlist in &mut self.playlists {
+            for track in &mut playlist.tracks {
+                if track.url == path || track.id == path {
+                    track.title = title.into();
+                    track.artist = artist.into();
+                    track.art_url = art_url.into();
+                    playlists_changed = true;
+                }
+            }
+        }
+
+        if favorites_changed {
+            self.save_favorites()?;
+        }
+        if playlists_changed {
+            self.save_playlists()?;
+        }
+        Ok(favorites_changed || playlists_changed)
+    }
+
     /// Removes every local favorite and playlist entry matching `path`.
     #[allow(dead_code)]
     pub fn remove_local_track_path(&mut self, path: &str) -> io::Result<bool> {
@@ -651,6 +690,48 @@ mod tests {
         assert_eq!(reloaded.playlists()[0].tracks.len(), 2);
         assert_eq!(reloaded.playlists()[0].tracks[0].id, "2");
         assert_eq!(reloaded.playlists()[0].tracks[1].id, "1");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn updates_local_metadata_in_favorites_and_playlists() {
+        let dir = temp_dir("update-metadata");
+        let mut storage = Storage::new_in_dir(dir.clone());
+        let path = "/music/song.mp3";
+        let song = track(path, path);
+
+        storage.add_favorite(&song).unwrap();
+        let index = storage.create_playlist("Mix").unwrap();
+        storage.add_track_to_playlist(index, &song).unwrap();
+
+        assert!(storage
+            .update_local_track_metadata(
+                path,
+                "Updated Title",
+                "Updated Artist",
+                "local-art:///music/song.mp3"
+            )
+            .unwrap());
+
+        assert_eq!(storage.favorites()[0].title, "Updated Title");
+        assert_eq!(storage.favorites()[0].artist, "Updated Artist");
+        assert_eq!(storage.favorites()[0].art_url, "local-art:///music/song.mp3");
+        assert_eq!(storage.playlists()[0].tracks[0].title, "Updated Title");
+        assert_eq!(storage.playlists()[0].tracks[0].artist, "Updated Artist");
+        assert_eq!(
+            storage.playlists()[0].tracks[0].art_url,
+            "local-art:///music/song.mp3"
+        );
+
+        let mut reloaded = Storage::new_in_dir(dir.clone());
+        assert_eq!(reloaded.favorites()[0].title, "Updated Title");
+        assert_eq!(reloaded.favorites()[0].artist, "Updated Artist");
+        assert_eq!(reloaded.playlists()[0].tracks[0].title, "Updated Title");
+        assert_eq!(reloaded.playlists()[0].tracks[0].artist, "Updated Artist");
+        assert!(!reloaded
+            .update_local_track_metadata("/missing.mp3", "Title", "Artist", "")
+            .unwrap());
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -82,6 +82,10 @@ impl ArtLruCache {
             },
         ));
     }
+
+    fn remove(&mut self, url: &str) {
+        self.entries.retain(|(k, _)| k != url);
+    }
 }
 
 pub struct ArtManager {
@@ -228,6 +232,29 @@ impl ArtManager {
 
     pub fn request_cover(&self, url: &str) {
         self.enqueue(url, true);
+    }
+
+    pub fn invalidate(&self, url: &str) {
+        let key = url.trim();
+        if key.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.remove(key);
+        }
+        if let Ok(mut guard) = self.in_flight.lock() {
+            let owned = key.to_string();
+            guard.remove(&(owned.clone(), false));
+            guard.remove(&(owned, true));
+        }
+        let (thumb_path, cover_path) = cache_paths(&self.cache_dir, key);
+        for path in [thumb_path, cover_path] {
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("Failed to remove cached art {}: {err}", path.display());
+                }
+            }
+        }
     }
 
     fn enqueue(&self, url: &str, include_cover: bool) {
@@ -596,5 +623,55 @@ mod tests {
         assert!(cached.cover_rgba.is_empty());
         assert_eq!((cached.cover_w, cached.cover_h), (0, 0));
         assert_eq!(cached.ambient_rgb, (1, 2, 3));
+    }
+
+    #[test]
+    fn invalidate_evicts_memory_lru_and_disk_pngs() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("flyplayer_art_invalidate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let manager = ArtManager::with_cache_dir(tmp_dir.clone(), Arc::new(|_| {}));
+        let url = "local-art:///tmp/song.mp3";
+        let thumb = RgbaImage::new(THUMB_SIZE, THUMB_SIZE);
+        let cover = RgbaImage::new(COVER_SIZE, COVER_SIZE);
+        save_to_disk(&tmp_dir, url, &thumb, &cover);
+
+        let art = ArtResult {
+            url: url.to_string(),
+            thumb_rgba: vec![1; (THUMB_SIZE * THUMB_SIZE * 4) as usize],
+            thumb_w: THUMB_SIZE,
+            thumb_h: THUMB_SIZE,
+            cover_rgba: Vec::new(),
+            cover_w: 0,
+            cover_h: 0,
+            ambient_rgb: (10, 20, 30),
+        };
+        if let Ok(mut guard) = manager.cache.lock() {
+            guard.insert(url.to_string(), &art);
+        }
+        if let Ok(mut guard) = manager.in_flight.lock() {
+            guard.insert((url.to_string(), false));
+            guard.insert((url.to_string(), true));
+        }
+
+        let (thumb_path, cover_path) = cache_paths(&tmp_dir, url);
+        assert!(thumb_path.exists());
+        assert!(cover_path.exists());
+        assert!(manager.get_cached(url).is_some());
+
+        manager.invalidate(&format!("  {url}  "));
+
+        assert!(manager.get_cached(url).is_none());
+        assert!(!thumb_path.exists());
+        assert!(!cover_path.exists());
+        if let Ok(guard) = manager.in_flight.lock() {
+            assert!(!guard.contains(&(url.to_string(), false)));
+            assert!(!guard.contains(&(url.to_string(), true)));
+        }
+
+        // Calling invalidate again when files are already absent should be a no-op.
+        manager.invalidate(url);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

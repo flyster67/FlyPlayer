@@ -9,6 +9,7 @@ mod config;
 mod discord_rpc;
 mod download;
 mod local;
+mod local_tag_write;
 mod local_tags;
 mod lyrics;
 mod mp4_extract;
@@ -19,6 +20,7 @@ mod remote;
 mod search;
 mod smtc;
 mod spotify_port;
+mod stats;
 mod storage;
 mod tiktok;
 mod types;
@@ -102,6 +104,108 @@ struct AppState {
     lyrics_synced: bool,
     lyrics_gen: Arc<AtomicU64>,
     saved_full_size: Option<slint::LogicalSize>,
+    play_tracker: stats::ActivePlayTracker,
+    stats_tracks_model: Rc<VecModel<StatsTrackItem>>,
+    stats_artists_model: Rc<VecModel<StatsArtistItem>>,
+    tag_editor_path: Option<PathBuf>,
+    tag_editor_cover_path: Option<PathBuf>,
+}
+
+fn format_plays_label(plays: u64) -> String {
+    if plays == 1 {
+        "1 play".to_string()
+    } else {
+        format!("{plays} plays")
+    }
+}
+
+fn populate_stats_modal(state: &AppState, ui: &AppWindow) {
+    let summary = stats::load_wrapped_summary(&stats::default_stats_path());
+    ui.set_stats_total_plays(summary.total_plays.to_string().into());
+    ui.set_stats_total_time(summary.formatted_time.into());
+    let track_items: Vec<StatsTrackItem> = summary
+        .top_tracks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| StatsTrackItem {
+            rank: format!("{}.", idx + 1).into(),
+            title: item.title.into(),
+            artist: item.artist.into(),
+            plays_str: format_plays_label(item.plays).into(),
+            is_rtl: item.is_rtl,
+        })
+        .collect();
+    let artist_items: Vec<StatsArtistItem> = summary
+        .top_artists
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| StatsArtistItem {
+            rank: format!("{}.", idx + 1).into(),
+            name: item.name.into(),
+            plays_str: format_plays_label(item.plays).into(),
+            is_rtl: item.is_rtl,
+        })
+        .collect();
+    state.stats_tracks_model.set_vec(track_items);
+    state.stats_artists_model.set_vec(artist_items);
+}
+
+fn clear_stats_modal(state: &AppState, ui: &AppWindow) {
+    ui.set_show_stats_modal(false);
+    ui.set_stats_confirm_reset(false);
+    state.stats_tracks_model.set_vec(Vec::new());
+    state.stats_artists_model.set_vec(Vec::new());
+    trim_allocator();
+}
+
+fn decode_tag_editor_preview(bytes: &[u8]) -> Option<Image> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(144, 144).to_rgba8();
+    drop(img);
+    let image = rgba_to_slint_image(thumb.as_raw(), thumb.width(), thumb.height());
+    drop(thumb);
+    trim_allocator();
+    Some(image)
+}
+
+fn apply_refreshed_local_metadata(
+    state: &mut AppState,
+    ui: &AppWindow,
+    target_str: &str,
+    refreshed: &Track,
+) {
+    let update_entry = |entry: &mut Track| {
+        if entry.url == target_str || entry.id == target_str {
+            entry.title.clone_from(&refreshed.title);
+            entry.artist.clone_from(&refreshed.artist);
+            entry.art_url.clone_from(&refreshed.art_url);
+        }
+    };
+    for entry in &mut state.local_tracks {
+        update_entry(entry);
+    }
+    for entry in &mut state.queue {
+        update_entry(entry);
+    }
+    if let Some(cur) = state.current_track.as_mut() {
+        if cur.url == target_str || cur.id == target_str {
+            cur.title.clone_from(&refreshed.title);
+            cur.artist.clone_from(&refreshed.artist);
+            cur.art_url.clone_from(&refreshed.art_url);
+            ui.set_current_title(if cur.title.is_empty() {
+                "Unknown Title".into()
+            } else {
+                cur.title.as_str().into()
+            });
+            ui.set_current_artist(if cur.artist.is_empty() {
+                "Unknown Artist".into()
+            } else {
+                cur.artist.as_str().into()
+            });
+            ui.set_current_is_rtl(search::is_rtl_track(&cur.title, &cur.artist));
+            sync_external_media_state(state);
+        }
+    }
 }
 
 fn rgba_to_slint_image(rgba: &[u8], w: u32, h: u32) -> Image {
@@ -967,6 +1071,9 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         state.cache.record_play(&track);
         let _ = state.cache.save();
     }
+    state
+        .play_tracker
+        .start_track(&track, &stats::default_stats_path());
 
     let cached_stream = state.cache.get_fresh_resolved_stream(&track);
     state.audio.play_with_cached(
@@ -1356,6 +1463,12 @@ fn main() {
                     match upd {
                         AudioUpdate::Position(pos) => {
                             update_playback_position(&ui, pos);
+                            let is_playing = state.audio.is_playing;
+                            state.play_tracker.on_position(
+                                pos,
+                                is_playing,
+                                &stats::default_stats_path(),
+                            );
                             if let Ok(mut st) = state.remote_status.lock() {
                                 st.position = pos;
                             }
@@ -1376,6 +1489,7 @@ fn main() {
                             }
                         }
                         AudioUpdate::Duration(dur) => {
+                            state.play_tracker.set_duration(dur);
                             ui.set_duration_sec(dur.max(1.0) as f32);
                             ui.set_duration_str(format_duration(dur as i32).into());
                             if let Some(track) = state.current_track.as_mut() {
@@ -1389,6 +1503,7 @@ fn main() {
                         }
                         AudioUpdate::Paused => sync_external_media_state(&state),
                         AudioUpdate::TrackFinished => {
+                            state.play_tracker.on_finished(&stats::default_stats_path());
                             let mode = state.audio.repeat_mode;
                             let queue_len = state.queue.len();
                             let current = state
@@ -1492,12 +1607,16 @@ fn main() {
     let track_model = Rc::new(VecModel::default());
     let up_next_model = Rc::new(VecModel::default());
     let lyrics_model = Rc::new(VecModel::default());
+    let stats_tracks_model = Rc::new(VecModel::default());
+    let stats_artists_model = Rc::new(VecModel::default());
     let settings_local_folders_model = Rc::new(VecModel::default());
     let playlist_model = Rc::new(VecModel::default());
     let playlist_cards_model = Rc::new(VecModel::default());
     ui.set_tracks(ModelRc::from(track_model.clone()));
     ui.set_up_next_tracks(ModelRc::from(up_next_model.clone()));
     ui.set_lyrics_lines(ModelRc::from(lyrics_model.clone()));
+    ui.set_stats_top_tracks(ModelRc::from(stats_tracks_model.clone()));
+    ui.set_stats_top_artists(ModelRc::from(stats_artists_model.clone()));
     ui.set_cfg_local_folders(ModelRc::from(settings_local_folders_model.clone()));
     ui.set_playlist_names(ModelRc::from(playlist_model.clone()));
     ui.set_playlist_cards(ModelRc::from(playlist_cards_model.clone()));
@@ -1578,6 +1697,11 @@ fn main() {
         lyrics_synced: false,
         lyrics_gen: Arc::new(AtomicU64::new(0)),
         saved_full_size: None,
+        play_tracker: stats::ActivePlayTracker::new(),
+        stats_tracks_model,
+        stats_artists_model,
+        tag_editor_path: None,
+        tag_editor_cover_path: None,
     }));
 
     GLOBAL_STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
@@ -1640,6 +1764,7 @@ fn main() {
                     cancel.store(true, Ordering::SeqCst);
                 }
                 flush_dirty_volume(&mut s);
+                s.play_tracker.flush_remaining(&stats::default_stats_path());
                 let _ = s.cache.save();
                 s.discord_rpc.shutdown();
                 s.remote_server.shutdown();
@@ -1662,6 +1787,7 @@ fn main() {
                     cancel.store(true, Ordering::SeqCst);
                 }
                 flush_dirty_volume(&mut s);
+                s.play_tracker.flush_remaining(&stats::default_stats_path());
                 let _ = s.cache.save();
                 s.discord_rpc.shutdown();
                 s.remote_server.shutdown();
@@ -3581,6 +3707,288 @@ fn main() {
         });
         EventResult::Propagate
     });
+
+    // Listening Stats (Mini-Wrapped) modal
+    {
+        let weak = ui.as_weak();
+        ui.on_open_stats_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                if ui.get_show_stats_modal() {
+                    clear_stats_modal(&s, &ui);
+                } else {
+                    populate_stats_modal(&s, &ui);
+                    ui.set_stats_confirm_reset(false);
+                    ui.set_show_stats_modal(true);
+                }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_close_stats_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                clear_stats_modal(&rc.borrow(), &ui);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_reset_stats(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_stats_confirm_reset() {
+                ui.set_stats_confirm_reset(true);
+                return;
+            }
+            if let Err(err) = stats::reset_stats(&stats::default_stats_path()) {
+                set_status(&ui, &format!("Failed to reset stats: {err}"), true);
+            }
+            with_global_state(|rc| {
+                populate_stats_modal(&rc.borrow(), &ui);
+            });
+            ui.set_stats_confirm_reset(false);
+            trim_allocator();
+        });
+    }
+
+    // Local Metadata & Cover Art Editor modal
+    {
+        let weak = ui.as_weak();
+        ui.on_open_tag_editor(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            if idx < 0 {
+                return;
+            }
+            let mut track = None;
+            with_global_state(|rc| {
+                track = rc.borrow().queue.get(idx as usize).cloned();
+            });
+            let Some(track) = track else { return };
+            if !track.source.eq_ignore_ascii_case("Local") {
+                return;
+            }
+            let path = PathBuf::from(&track.url);
+            if !local_tag_write::is_supported_tag_ext(&path) {
+                set_status(
+                    &ui,
+                    "Metadata editing is not supported for this file format.",
+                    true,
+                );
+                return;
+            }
+            let tags = local_tag_write::read_editable_tags(&path);
+            let title = if tags.title.trim().is_empty() {
+                track.title.clone()
+            } else {
+                tags.title
+            };
+            let artist = if tags.artist.trim().is_empty() {
+                track.artist.clone()
+            } else {
+                tags.artist
+            };
+            let preview = if tags.has_cover {
+                local_tags::extract_cover_bytes(&path)
+                    .and_then(|bytes| decode_tag_editor_preview(&bytes))
+            } else {
+                None
+            };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                s.tag_editor_path = Some(path.clone());
+                s.tag_editor_cover_path = None;
+            });
+            ui.set_tag_editor_path(track.url.into());
+            ui.set_tag_editor_title(title.into());
+            ui.set_tag_editor_artist(artist.into());
+            ui.set_tag_editor_album(tags.album.into());
+            ui.set_tag_editor_cover_path("".into());
+            ui.set_tag_editor_saving(false);
+            ui.set_tag_editor_status("".into());
+            if let Some(img) = preview {
+                ui.set_tag_editor_cover_image(img);
+                ui.set_tag_editor_has_cover(true);
+            } else {
+                ui.set_tag_editor_cover_image(Image::default());
+                ui.set_tag_editor_has_cover(false);
+            }
+            ui.set_show_tag_editor_modal(true);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_tag_editor_choose_cover(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_tag_editor_saving() {
+                return;
+            }
+            let mut start_dir_opt = None;
+            with_global_state(|rc| {
+                start_dir_opt = rc
+                    .borrow()
+                    .tag_editor_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .filter(|p| p.is_dir())
+                    .map(Path::to_path_buf);
+            });
+            let start_dir = start_dir_opt
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let Some(chosen) = local::pick_image_dialog(&start_dir) else {
+                return;
+            };
+            let preview = std::fs::read(&chosen)
+                .ok()
+                .and_then(|bytes| decode_tag_editor_preview(&bytes));
+            let Some(img) = preview else {
+                ui.set_tag_editor_status("Selected file is not a valid image.".into());
+                return;
+            };
+            with_global_state(|rc| {
+                rc.borrow_mut().tag_editor_cover_path = Some(chosen.clone());
+            });
+            ui.set_tag_editor_cover_image(img);
+            ui.set_tag_editor_has_cover(true);
+            ui.set_tag_editor_cover_path(chosen.to_string_lossy().as_ref().into());
+            ui.set_tag_editor_status("".into());
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_close_tag_editor(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_tag_editor_saving() {
+                return;
+            }
+            ui.set_show_tag_editor_modal(false);
+            ui.set_tag_editor_saving(false);
+            ui.set_tag_editor_cover_image(Image::default());
+            ui.set_tag_editor_has_cover(false);
+            ui.set_tag_editor_cover_path("".into());
+            ui.set_tag_editor_status("".into());
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                s.tag_editor_path = None;
+                s.tag_editor_cover_path = None;
+            });
+            trim_allocator();
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_save_tag_editor(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_tag_editor_saving() {
+                return;
+            }
+            let mut path = None;
+            let mut cover = None;
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                path = s.tag_editor_path.clone();
+                cover = s.tag_editor_cover_path.clone();
+            });
+            let Some(path) = path else {
+                ui.set_tag_editor_status("No local track selected.".into());
+                return;
+            };
+            let target_str = path.to_string_lossy().to_string();
+            let mut is_loaded_or_playing = false;
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                is_loaded_or_playing = s.audio.current_url == target_str
+                    && (s.audio.is_playing
+                        || s.current_track
+                            .as_ref()
+                            .is_some_and(|t| t.url == target_str));
+            });
+            if is_loaded_or_playing {
+                ui.set_tag_editor_status(
+                    "Stop playback of this track before editing its metadata.".into(),
+                );
+                return;
+            }
+
+            let title = ui.get_tag_editor_title().to_string();
+            let artist = ui.get_tag_editor_artist().to_string();
+            let album = ui.get_tag_editor_album().to_string();
+            ui.set_tag_editor_saving(true);
+            ui.set_tag_editor_status("".into());
+
+            let weak_cb = ui.as_weak();
+            let _ = std::thread::Builder::new()
+                .name("tag-writer".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let result = local_tag_write::write_local_metadata(
+                        &path,
+                        &title,
+                        &artist,
+                        &album,
+                        cover.as_deref(),
+                    );
+                    trim_allocator();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = weak_cb.upgrade() else { return };
+                        match result {
+                            Err(msg) => {
+                                ui.set_tag_editor_saving(false);
+                                ui.set_tag_editor_status(msg.into());
+                            }
+                            Ok(()) => {
+                                let refreshed = local::track_from_local_path(&path);
+                                let target_str = path.to_string_lossy().to_string();
+                                let art_url = format!("local-art://{target_str}");
+                                with_global_state(|rc| {
+                                    let mut s = rc.borrow_mut();
+                                    s.art.invalidate(&art_url);
+                                    s.art_cache.remove(&art_url);
+                                    apply_refreshed_local_metadata(
+                                        &mut s,
+                                        &ui,
+                                        &target_str,
+                                        &refreshed,
+                                    );
+                                    if let Err(err) = s.storage.update_local_track_metadata(
+                                        &target_str,
+                                        &refreshed.title,
+                                        &refreshed.artist,
+                                        &refreshed.art_url,
+                                    ) {
+                                        eprintln!("Failed to update stored metadata: {err}");
+                                    }
+                                    let q = ui.get_search_query().to_string();
+                                    refresh_view_for_source(&mut s, &ui, &q);
+                                    refresh_playlist_cards(&mut s, &ui, &q);
+                                    if !refreshed.art_url.is_empty() {
+                                        s.art.request(&refreshed.art_url);
+                                        if s.current_track
+                                            .as_ref()
+                                            .is_some_and(|t| t.url == target_str)
+                                        {
+                                            s.art.request_cover(&refreshed.art_url);
+                                        }
+                                    }
+                                    s.tag_editor_path = None;
+                                    s.tag_editor_cover_path = None;
+                                });
+                                ui.set_show_tag_editor_modal(false);
+                                ui.set_tag_editor_cover_image(Image::default());
+                                ui.set_tag_editor_has_cover(false);
+                                ui.set_tag_editor_cover_path("".into());
+                                ui.set_tag_editor_saving(false);
+                                ui.set_tag_editor_status("".into());
+                                set_status(&ui, "Metadata saved.", false);
+                                trim_allocator();
+                            }
+                        }
+                    });
+                });
+        });
+    }
 
     let startup_trim_timer = Rc::new(Timer::default());
     startup_trim_timer.start(TimerMode::SingleShot, Duration::from_millis(400), || {

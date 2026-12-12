@@ -15,7 +15,8 @@
 - Fast direct YouTube InnerTube search (~400–650 ms) with automatic `ytInitialData` HTML and `yt-dlp` fallbacks, normalized query caching, and optimized `yt-dlp` flags.
 - Automatic Hebrew/RTL detection and right-to-left alignment in the search bar, track rows, and lyrics.
 - **Shuffle** for Favorites & Playlists: transport bar toggle, `S` keyboard shortcut, and one-click Shuffle buttons on Favorites and every Playlist card, using a zero-crate Fisher-Yates index order that preserves visible list order and works with Repeat One / Repeat All.
-- Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), multiple Local folders, zero-crate ID3v2/FLAC/MP4 tag & lazy cover art parsing, live client-side filtering (Local/Favorites/Playlists), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, and file deletion.
+- Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), multiple Local folders, zero-crate ID3v2/FLAC/MP4 tag & lazy cover art parsing, live client-side filtering (Local/Favorites/Playlists), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, **Local Metadata & Cover Art Editor** (`ffmpeg`-backed atomic tag/cover editing for MP3/FLAC/M4A/MP4/OGG/OPUS), and file deletion.
+- **Local Listening Stats (Mini-Wrapped):** Zero-timer playback tracking with atomic `stats.json` persistence, Top 10 Artists & Top 10 Songs with RTL alignment, and 2-click reset.
 - Automatic TikTok sound import to persistent MP3 storage, inline rename, and a fallback resolver for download-disabled links.
 - Stackable, collapsible playlists with manual track reordering, sort modes (`Order`/`Title`/`Artist`/`Time`), and duplicate prevention; `GP1:` sharing with built-in QR code generation (`<= 1,500` chars) and path-free local fingerprint matching; zero-auth Spotify playlist and album porting.
 - `FluidSlider` with 70ms click-jump easing, 1:1 live drag, and an optional **Center-Out** progress fill style in Settings.

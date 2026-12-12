@@ -14,6 +14,7 @@ const MAX_ITEMS: usize = 16 * 1024;
 pub struct LocalTags {
     pub title: Option<String>,
     pub artist: Option<String>,
+    pub album: Option<String>,
     pub has_cover: bool,
 }
 
@@ -391,6 +392,8 @@ fn scan_id3<R: Read + Seek>(
                     Some(&mut parsed.tags.title)
                 } else if (id == b"TPE1" || id == b"TP1") && parsed.tags.artist.is_none() {
                     Some(&mut parsed.tags.artist)
+                } else if (id == b"TALB" || id == b"TAL") && parsed.tags.album.is_none() {
+                    Some(&mut parsed.tags.album)
                 } else {
                     None
                 };
@@ -538,6 +541,11 @@ fn vorbis_comments<R: Read + Seek>(
             && parsed.tags.title.is_none()
         {
             Some((&mut parsed.tags.title, 6))
+        } else if count >= 6
+            && prefix[..6].eq_ignore_ascii_case(b"ALBUM=")
+            && parsed.tags.album.is_none()
+        {
+            Some((&mut parsed.tags.album, 6))
         } else if count == 7
             && prefix.eq_ignore_ascii_case(b"ARTIST=")
             && parsed.tags.artist.is_none()
@@ -613,7 +621,7 @@ fn scan_mp4<R: Read + Seek>(
                     let _ = mp4_item(input, box_end, kind, parsed, true);
                 }
             }
-            (4, b"\xA9nam" | b"\xA9ART" | b"aART") if !want_cover => {
+            (4, b"\xA9nam" | b"\xA9ART" | b"\xA9alb" | b"aART") if !want_cover => {
                 let _ = mp4_item(input, box_end, kind, parsed, false);
             }
             _ => {}
@@ -648,6 +656,7 @@ fn mp4_item<R: Read + Seek>(
                 let target = match &kind {
                     b"\xA9nam" => &mut parsed.tags.title,
                     b"\xA9ART" => &mut parsed.tags.artist,
+                    b"\xA9alb" => &mut parsed.tags.album,
                     b"aART" => &mut parsed.album_artist,
                     _ => return None,
                 };
@@ -824,6 +833,7 @@ mod tests {
             frame(3, b"TIT2", b"\x03Song title\0\0", 0),
             frame(3, b"APIC", &picture(3, 1, 3, PNG), 0),
             frame(3, b"TPE1", &artist, 0),
+            frame(3, b"TALB", b"\x03Album title\0\0", 0),
         ];
         let file = Fixture::new("MP3", &id3(3, 0, &frames));
         assert_eq!(
@@ -831,6 +841,7 @@ mod tests {
             LocalTags {
                 title: Some("Song title".into()),
                 artist: Some("Björk 🎵".into()),
+                album: Some("Album title".into()),
                 has_cover: true,
             }
         );
@@ -851,6 +862,7 @@ mod tests {
                 &[
                     frame(2, b"TT2", b"\0Caf\xE9\0", 0),
                     frame(2, b"TP1", &artist, 0),
+                    frame(2, b"TAL", b"\0Album\xE9\0", 0),
                     frame(2, b"PIC", &picture(2, 0, 3, JPEG), 0),
                 ],
             ),
@@ -858,6 +870,7 @@ mod tests {
         let tags = read_local_tags(&file.0);
         assert_eq!(tags.title.as_deref(), Some("Café"));
         assert_eq!(tags.artist.as_deref(), Some("演奏者"));
+        assert_eq!(tags.album.as_deref(), Some("Albumé"));
         assert!(tags.has_cover);
         assert_eq!(extract_cover_bytes(&file.0).as_deref(), Some(JPEG));
     }
@@ -875,6 +888,7 @@ mod tests {
                 &[
                     frame(4, b"TIT2", title.as_bytes(), 0),
                     frame(4, b"TPE1", &unsynchronize(&text), 2),
+                    frame(4, b"TALB", b"\x03Album title", 0),
                     frame(4, b"APIC", &unsynchronize(&picture(4, 0, 3, JPEG)), 2),
                 ],
             ),
@@ -882,6 +896,7 @@ mod tests {
         let tags = read_local_tags(&file.0);
         assert_eq!(tags.title.as_deref(), Some(&title[1..]));
         assert_eq!(tags.artist.as_deref(), Some("Aÿá"));
+        assert_eq!(tags.album.as_deref(), Some("Album title"));
         assert!(tags.has_cover);
         assert_eq!(extract_cover_bytes(&file.0).as_deref(), Some(JPEG));
     }
@@ -954,7 +969,7 @@ mod tests {
             flac_block(
                 4,
                 false,
-                &comments(&["album=ignored", "tItLe=Flac song\0", "ArTiSt=Artist"]),
+                &comments(&["aLbUm=Flac album\0", "tItLe=Flac song\0", "ArTiSt=Artist"]),
             ),
             flac_block(6, true, &flac_picture_bytes(3, PNG)),
             b"audio bytes".to_vec(),
@@ -966,6 +981,7 @@ mod tests {
             LocalTags {
                 title: Some("Flac song".into()),
                 artist: Some("Artist".into()),
+                album: Some("Flac album".into()),
                 has_cover: true,
             }
         );
@@ -1022,6 +1038,7 @@ mod tests {
             item(b"\xA9nam", 1, "MP4 title 🎵\0".as_bytes()),
             item(b"covr", 14, PNG),
             item(b"\xA9ART", 1, b"Track artist"),
+            item(b"\xA9alb", 1, b"MP4 album\0"),
         ]);
         let bytes = [
             atom(b"ftyp", b"M4A \0\0\0\0"),
@@ -1036,6 +1053,7 @@ mod tests {
                 LocalTags {
                     title: Some("MP4 title 🎵".into()),
                     artist: Some("Track artist".into()),
+                    album: Some("MP4 album".into()),
                     has_cover: true,
                 }
             );
@@ -1175,6 +1193,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn album_reads_are_capped_and_following_text_remains_accessible() {
+        let long = "x".repeat(MAX_TEXT * 2);
+        let fixtures = [
+            (
+                Format::Id3,
+                id3(
+                    3,
+                    0,
+                    &[
+                        frame(3, b"TALB", format!("\x03{long}").as_bytes(), 0),
+                        frame(3, b"TALB", b"\x03Duplicate", 0),
+                        frame(3, b"TIT2", b"\x03After album", 0),
+                    ],
+                ),
+                MAX_TEXT - 1,
+            ),
+            (
+                Format::Flac,
+                [
+                    b"fLaC".to_vec(),
+                    flac_block(
+                        4,
+                        true,
+                        &comments(&[
+                            &format!("ALBUM={long}"),
+                            "ALBUM=Duplicate",
+                            "TITLE=After album",
+                        ]),
+                    ),
+                ]
+                .concat(),
+                MAX_TEXT,
+            ),
+            (
+                Format::Mp4,
+                mp4(&[
+                    item(b"\xA9alb", 1, long.as_bytes()),
+                    item(b"\xA9alb", 1, b"Duplicate"),
+                    item(b"\xA9nam", 1, b"After album"),
+                ]),
+                MAX_TEXT,
+            ),
+        ];
+        for (format, bytes, expected_len) in fixtures {
+            let file = Fixture::new("bin", &bytes);
+            let mut input = guarded(&file, vec![]);
+            let tags = scan(&mut input, format, false).tags;
+            assert_eq!(tags.album.unwrap(), "x".repeat(expected_len));
+            assert_eq!(tags.title.as_deref(), Some("After album"));
+            assert!(input.reader.max_read <= MAX_TEXT);
+            assert!(input.reader.bytes_read < MAX_TEXT + 256);
+        }
+    }
+
     // Actual files plus an instrumented Read/Seek implementation prove that a
     // scan never touches a picture body or media payload, even briefly.
     struct GuardedFile {
@@ -1299,6 +1372,7 @@ mod tests {
                     0,
                     &[
                         frame(3, b"TIT2", b"\x03Title", 0),
+                        frame(3, b"TALB", b"\x03Album", 0),
                         frame(3, b"APIC", &picture(3, 0, 3, PNG), 0),
                     ],
                 ),
@@ -1307,14 +1381,18 @@ mod tests {
                 "flac",
                 [
                     b"fLaC".to_vec(),
-                    flac_block(4, false, &comments(&["TITLE=Title"])),
+                    flac_block(4, false, &comments(&["TITLE=Title", "ALBUM=Album"])),
                     flac_block(6, true, &flac_picture_bytes(3, PNG)),
                 ]
                 .concat(),
             ),
             (
                 "m4a",
-                mp4(&[item(b"\xA9nam", 1, b"Title"), item(b"covr", 14, PNG)]),
+                mp4(&[
+                    item(b"\xA9nam", 1, b"Title"),
+                    item(b"\xA9alb", 1, b"Album"),
+                    item(b"covr", 14, PNG),
+                ]),
             ),
         ];
         for (ext, bytes) in fixtures {

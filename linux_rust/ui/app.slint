@@ -30,6 +30,21 @@ export struct LyricLineItem {
     is-rtl: bool,
 }
 
+export struct StatsTrackItem {
+    rank: string,
+    title: string,
+    artist: string,
+    plays-str: string,
+    is-rtl: bool,
+}
+
+export struct StatsArtistItem {
+    rank: string,
+    name: string,
+    plays-str: string,
+    is-rtl: bool,
+}
+
 export global Theme {
     in-out property <float> opacity: 0.72;
     in-out property <int> bg-mode: 0; // 0:Transparent, 1:Wallpaper, 2:Color
@@ -82,6 +97,7 @@ component TrackRow inherits Rectangle {
     in property <bool> is-selected-row: false;
     in property <bool> show-remove: false;
     in property <bool> allow-rename: false;
+    in property <bool> allow-edit-tags: false;
     in property <bool> allow-delete: false;
     in property <bool> mp4-extract-busy: false;
     in property <bool> show-save-local: false;
@@ -95,6 +111,7 @@ component TrackRow inherits Rectangle {
     callback fav-clicked();
     callback remove-clicked();
     callback rename-track-clicked();
+    callback edit-tags-clicked();
     callback delete-track-clicked();
     callback extract-mp3-clicked();
     callback queue-clicked();
@@ -306,6 +323,23 @@ component TrackRow inherits Rectangle {
                     accessible-label: "Move down";
                     clicked => { root.move-down-clicked(); }
                     Text { text: "↓"; color: parent.has-hover && root.can-move-down ? Theme.accent-color : Theme.border-color.with-alpha(root.can-move-down ? 0.85 : 0.25); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+
+            if root.allow-edit-tags && root.track.can-rename : TouchArea {
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Edit metadata";
+                clicked => { root.edit-tags-clicked(); }
+                Path {
+                    width: 13px; height: 13px;
+                    x: 5px; y: 5px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: parent.has-hover ? Theme.accent-color : Theme.border-color.with-alpha(0.55);
+                    commands: "M21.41 11.58l-9-9C12.05 2.22 11.55 2 11 2H4c-1.1 0-2 .9-2 2v7c0 .55.22 1.05.59 1.42l9 9c.36.36.86.58 1.41.58.55 0 1.05-.22 1.41-.59l7-7c.37-.36.59-.86.59-1.41 0-.55-.23-1.06-.59-1.42zM5.5 7C4.67 7 4 6.33 4 5.5S4.67 4 5.5 4 7 4.67 7 5.5 6.33 7 5.5 7z";
                 }
             }
 
@@ -523,6 +557,26 @@ export component AppWindow inherits Window {
     in-out property <bool> updater-checking: false;
     in-out property <bool> updater-has-update: false;
 
+    // Listening stats modal state
+    in-out property <bool> show-stats-modal: false;
+    in-out property <string> stats-total-plays: "0";
+    in-out property <string> stats-total-time: "0m";
+    in-out property <[StatsTrackItem]> stats-top-tracks: [];
+    in-out property <[StatsArtistItem]> stats-top-artists: [];
+    in-out property <bool> stats-confirm-reset: false;
+
+    // Local tag editor modal state
+    in-out property <bool> show-tag-editor-modal: false;
+    in-out property <string> tag-editor-path: "";
+    in-out property <string> tag-editor-title: "";
+    in-out property <string> tag-editor-artist: "";
+    in-out property <string> tag-editor-album: "";
+    in-out property <bool> tag-editor-has-cover: false;
+    in-out property <image> tag-editor-cover-image;
+    in-out property <string> tag-editor-cover-path: "";
+    in-out property <bool> tag-editor-saving: false;
+    in-out property <string> tag-editor-status: "";
+
     changed cfg-slider-center-out => { Theme.slider-center-out = root.cfg-slider-center-out; }
 
     // Callbacks
@@ -545,6 +599,13 @@ export component AppWindow inherits Window {
     callback queue-track(int);
     callback save-track-to-local(int);
     callback save-current-to-local();
+    callback open-stats-modal();
+    callback close-stats-modal();
+    callback reset-stats();
+    callback open-tag-editor(int);
+    callback tag-editor-choose-cover();
+    callback save-tag-editor();
+    callback close-tag-editor();
     callback toggle-queue-overlay();
     callback close-queue-overlay();
     callback up-next-move(int, int);
@@ -635,7 +696,8 @@ export component AppWindow inherits Window {
     private property <bool> shortcuts-blocked: root.show-playlist-picker || root.show-name-modal
         || root.show-share-modal || root.show-settings-modal || root.show-tiktok-modal
         || root.show-delete-modal || root.show-spotify-done-modal
-        || root.show-queue-overlay || root.show-lyrics-drawer;
+        || root.show-queue-overlay || root.show-lyrics-drawer
+        || root.show-stats-modal || root.show-tag-editor-modal;
 
     forward-focus: key-handler;
 
@@ -667,6 +729,12 @@ export component AppWindow inherits Window {
                 }
                 if (root.show-settings-modal) {
                     root.cancel-settings();
+                }
+                if (root.show-stats-modal) {
+                    root.close-stats-modal();
+                }
+                if (root.show-tag-editor-modal && !root.tag-editor-saving) {
+                    root.close-tag-editor();
                 }
                 key-handler.focus();
                 return accept;
@@ -898,6 +966,18 @@ export component AppWindow inherits Window {
                                 stroke-width: 1.8px;
                                 fill: transparent;
                                 commands: "M9 12a4 4 0 1 0 4 4V4a5 5 0 0 0 5 5";
+                            }
+                        }
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            active: root.show-stats-modal;
+                            accessible-label: "Listening stats";
+                            clicked => { root.open-stats-modal(); }
+                            Path {
+                                width: 16px; height: 16px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                fill: root.show-stats-modal ? Theme.accent-color : Theme.border-color.with-alpha(0.8);
+                                commands: "M4 18h4V10H4v8zm6 0h4V4h-4v14zm6 0h4v-6h-4v6z";
                             }
                         }
                         GlassButton {
@@ -1193,6 +1273,7 @@ export component AppWindow inherits Window {
                                         is-selected-row: idx == root.selected-index;
                                         show-remove: false;
                                         allow-rename: true;
+                                        allow-edit-tags: root.active-source == 2;
                                         allow-delete: root.active-source == 2;
                                         mp4-extract-busy: root.mp4-extracting;
                                         show-save-local: root.active-source < 2 || root.active-source == 3;
@@ -1210,6 +1291,7 @@ export component AppWindow inherits Window {
                                         }
                                         fav-clicked => { root.track-fav-toggled(idx); }
                                         rename-track-clicked => { root.open-rename-track(idx); }
+                                        edit-tags-clicked => { root.open-tag-editor(idx); }
                                         delete-track-clicked => { root.open-delete-track(idx); }
                                         extract-mp3-clicked => { root.extract-mp3(idx); }
                                         queue-clicked => { root.queue-track(idx); }
@@ -3157,6 +3239,481 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "Delete";
                                     color: #FB7185;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // LISTENING STATS (MINI-WRAPPED) MODAL
+            // =================================================================
+            if !root.mini-mode && root.show-stats-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.38);
+
+                TouchArea { clicked => { root.close-stats-modal(); } }
+
+                Rectangle {
+                    width: 480px;
+                    height: min(560px, parent.height - 28px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.90));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Listening Stats";
+                            color: #FFFFFF;
+                            font-size: 15px;
+                            font-weight: 700;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 62px;
+                                border-radius: 12px;
+                                background: Theme.border-color.with-alpha(0.08);
+                                border-width: 1px;
+                                border-color: Theme.border-color.with-alpha(0.14);
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 2px;
+                                    alignment: center;
+                                    Text {
+                                        text: "Total Plays";
+                                        color: Theme.border-color.with-alpha(0.62);
+                                        font-size: 11px;
+                                    }
+                                    Text {
+                                        text: root.stats-total-plays;
+                                        color: Theme.accent-color;
+                                        font-size: 18px;
+                                        font-weight: 700;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 62px;
+                                border-radius: 12px;
+                                background: Theme.border-color.with-alpha(0.08);
+                                border-width: 1px;
+                                border-color: Theme.border-color.with-alpha(0.14);
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 2px;
+                                    alignment: center;
+                                    Text {
+                                        text: "Listening Time";
+                                        color: Theme.border-color.with-alpha(0.62);
+                                        font-size: 11px;
+                                    }
+                                    Text {
+                                        text: root.stats-total-time;
+                                        color: #FFFFFF;
+                                        font-size: 18px;
+                                        font-weight: 700;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.stats-total-plays == "0" : Rectangle {
+                            vertical-stretch: 1;
+                            Text {
+                                text: "No listening history yet. Play a track for at least 30 seconds to start tracking.";
+                                color: Theme.border-color.with-alpha(0.60);
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: parent.width - 24px;
+                                x: 12px;
+                            }
+                        }
+
+                        if root.stats-total-plays != "0" : Flickable {
+                            vertical-stretch: 1;
+                            content-height: stats-body.preferred-height;
+
+                            stats-body := VerticalLayout {
+                                width: parent.width;
+                                spacing: 12px;
+
+                                if root.stats-top-artists.length > 0 : VerticalLayout {
+                                    spacing: 5px;
+                                    Text {
+                                        text: "Top Artists";
+                                        color: Theme.border-color.with-alpha(0.72);
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                    }
+                                    for artist in root.stats-top-artists : Rectangle {
+                                        height: 30px;
+                                        border-radius: 8px;
+                                        background: Theme.border-color.with-alpha(0.06);
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 8px;
+                                            Text {
+                                                width: 22px;
+                                                text: artist.rank;
+                                                color: Theme.accent-color;
+                                                font-size: 11.5px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: artist.name;
+                                                horizontal-alignment: artist.is-rtl ? right : left;
+                                                color: #FFFFFF;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: artist.plays-str;
+                                                color: Theme.border-color.with-alpha(0.65);
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.stats-top-tracks.length > 0 : VerticalLayout {
+                                    spacing: 5px;
+                                    Text {
+                                        text: "Top Songs";
+                                        color: Theme.border-color.with-alpha(0.72);
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                    }
+                                    for item in root.stats-top-tracks : Rectangle {
+                                        height: 40px;
+                                        border-radius: 8px;
+                                        background: Theme.border-color.with-alpha(0.06);
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 8px;
+                                            Text {
+                                                width: 22px;
+                                                text: item.rank;
+                                                color: Theme.accent-color;
+                                                font-size: 11.5px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 1px;
+                                                Text {
+                                                    text: item.title;
+                                                    horizontal-alignment: item.is-rtl ? right : left;
+                                                    color: #FFFFFF;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: item.artist;
+                                                    horizontal-alignment: item.is-rtl ? right : left;
+                                                    color: Theme.border-color.with-alpha(0.62);
+                                                    font-size: 10.5px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            Text {
+                                                text: item.plays-str;
+                                                color: Theme.border-color.with-alpha(0.65);
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GlassButton {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                active: root.stats-confirm-reset;
+                                clicked => { root.reset-stats(); }
+                                Text {
+                                    text: root.stats-confirm-reset ? "Confirm Reset?" : "Reset Stats";
+                                    color: root.stats-confirm-reset ? #FB7185 : Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    font-weight: root.stats-confirm-reset ? 600 : 400;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            GlassButton {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                active: true;
+                                clicked => { root.close-stats-modal(); }
+                                Text {
+                                    text: "Close";
+                                    color: #FFFFFF;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // LOCAL TAG EDITOR MODAL
+            // =================================================================
+            if !root.mini-mode && root.show-tag-editor-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.38);
+
+                TouchArea {
+                    clicked => {
+                        if (!root.tag-editor-saving) {
+                            root.close-tag-editor();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 440px;
+                    height: 390px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.90));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Edit Metadata";
+                            color: #FFFFFF;
+                            font-size: 15px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: root.tag-editor-path;
+                            color: Theme.border-color.with-alpha(0.55);
+                            font-size: 10.5px;
+                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Rectangle {
+                                width: 72px;
+                                height: 72px;
+                                border-radius: 10px;
+                                clip: true;
+                                background: Theme.border-color.with-alpha(0.08);
+                                border-width: 1px;
+                                border-color: Theme.border-color.with-alpha(0.16);
+
+                                if root.tag-editor-has-cover : Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: root.tag-editor-cover-image;
+                                    image-fit: cover;
+                                }
+                                if !root.tag-editor-has-cover : Path {
+                                    width: 26px; height: 26px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                    fill: Theme.border-color.with-alpha(0.40);
+                                    commands: "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z";
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 6px;
+
+                                GlassButton {
+                                    width: 140px;
+                                    height: 30px;
+                                    enabled: !root.tag-editor-saving;
+                                    clicked => { root.tag-editor-choose-cover(); }
+                                    Text {
+                                        text: "Choose Image...";
+                                        color: root.tag-editor-saving ? Theme.border-color.with-alpha(0.35) : #FFFFFF;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                if root.tag-editor-cover-path != "" : Text {
+                                    text: root.tag-editor-cover-path;
+                                    color: Theme.border-color.with-alpha(0.62);
+                                    font-size: 10.5px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 30px;
+                                Text {
+                                    width: 54px;
+                                    text: "Title";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 8px;
+                                    background: Theme.border-color.with-alpha(0.08);
+                                    border-width: 1px;
+                                    border-color: Theme.border-color.with-alpha(0.16);
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text <=> root.tag-editor-title;
+                                        color: #FFFFFF;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        enabled: !root.tag-editor-saving;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 30px;
+                                Text {
+                                    width: 54px;
+                                    text: "Artist";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 8px;
+                                    background: Theme.border-color.with-alpha(0.08);
+                                    border-width: 1px;
+                                    border-color: Theme.border-color.with-alpha(0.16);
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text <=> root.tag-editor-artist;
+                                        color: #FFFFFF;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        enabled: !root.tag-editor-saving;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 30px;
+                                Text {
+                                    width: 54px;
+                                    text: "Album";
+                                    color: Theme.border-color.with-alpha(0.75);
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 8px;
+                                    background: Theme.border-color.with-alpha(0.08);
+                                    border-width: 1px;
+                                    border-color: Theme.border-color.with-alpha(0.16);
+                                    TextInput {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text <=> root.tag-editor-album;
+                                        color: #FFFFFF;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        enabled: !root.tag-editor-saving;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.tag-editor-status != "" : Text {
+                            text: root.tag-editor-status;
+                            color: #FB7185;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GlassButton {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                enabled: !root.tag-editor-saving;
+                                clicked => { root.close-tag-editor(); }
+                                Text {
+                                    text: "Cancel";
+                                    color: root.tag-editor-saving ? Theme.border-color.with-alpha(0.35) : Theme.border-color.with-alpha(0.78);
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            GlassButton {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                active: true;
+                                enabled: !root.tag-editor-saving;
+                                clicked => { root.save-tag-editor(); }
+                                Text {
+                                    text: root.tag-editor-saving ? "Saving..." : "Save";
+                                    color: #FFFFFF;
                                     font-size: 12px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
