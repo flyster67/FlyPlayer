@@ -8,14 +8,17 @@
 
 ## Key Features
 
-- True Wayland `Argb8888` transparency with Transparent / Wallpaper / Color modes and a live in-app Settings modal.
-- YouTube, YouTube Music & SoundCloud progressive streaming via `yt-dlp --lazy-playlist`, an instant startup track cache, and background stream pre-warming.
+- True Wayland `Argb8888` transparency with Transparent / Wallpaper / Color modes, a live in-app Settings modal, and a **Mini / Compact Glass Mode** (`M` shortcut).
+- YouTube, YouTube Music & SoundCloud progressive streaming via `yt-dlp --lazy-playlist`, an instant startup track cache, and single-slot next-track stream pre-warming.
+- Ephemeral **Play Next / Up-Next Queue** (`Q` shortcut) and one-click **Save to Local** offline downloader (`yt-dlp` + optional `ffmpeg` atomic staging).
+- Zero-passive-RAM **Synced Lyrics Drawer** (`L` shortcut, powered by LRCLIB with `[mm:ss.xx]` auto-scroll and per-line RTL support).
 - Fast direct YouTube InnerTube search (~400–650 ms) with automatic `ytInitialData` HTML and `yt-dlp` fallbacks, normalized query caching, and optimized `yt-dlp` flags.
-- Automatic Hebrew/RTL detection and right-to-left alignment in the search bar and track rows.
+- Automatic Hebrew/RTL detection and right-to-left alignment in the search bar, track rows, and lyrics.
 - **Shuffle** for Favorites & Playlists: transport bar toggle, `S` keyboard shortcut, and one-click Shuffle buttons on Favorites and every Playlist card, using a zero-crate Fisher-Yates index order that preserves visible list order and works with Repeat One / Repeat All.
-- Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, and file deletion.
+- Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), multiple Local folders, zero-crate ID3v2/FLAC/MP4 tag & lazy cover art parsing, live client-side filtering (Local/Favorites/Playlists), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, and file deletion.
 - Automatic TikTok sound import to persistent MP3 storage, inline rename, and a fallback resolver for download-disabled links.
-- Stackable, collapsible playlists; `GP1:` sharing that matches local files by size and fingerprint without exposing paths; zero-auth Spotify playlist and album porting with scored YouTube → SoundCloud matching.
+- Stackable, collapsible playlists with manual track reordering, sort modes (`Order`/`Title`/`Artist`/`Time`), and duplicate prevention; `GP1:` sharing with built-in QR code generation (`<= 1,500` chars) and path-free local fingerprint matching; zero-auth Spotify playlist and album porting.
+- `FluidSlider` with 70ms click-jump easing, 1:1 live drag, and an optional **Center-Out** progress fill style in Settings.
 - Linux Discord Rich Presence without an additional RPC crate, with live progress timestamps, privacy toggles, and clickable YouTube/SoundCloud links.
 
 ## Downloads (Windows, Linux & Android)
@@ -55,7 +58,7 @@ The active implementation is in `linux_rust/`; `linux/Makefile` builds and copie
 
 ## Configuration & Discord RPC Setup
 
-Edit [linux/config.config](linux/config.config) for opacity, background mode, wallpaper, theme colors, frosted grain, startup prefetch count, TikTok storage/resolver, and Discord settings. Settings provides live theme previews. Set `discord_rpc = false` to disable presence or `discord_rpc_show_song = false` to hide track details.
+Edit [linux/config.config](linux/config.config) for opacity, background mode, wallpaper, theme colors, frosted grain, startup prefetch count, `local_folders` / `local_folder`, `slider_center_out`, TikTok storage/resolver, and Discord settings. Settings provides live theme previews. Set `discord_rpc = false` to disable presence or `discord_rpc_show_song = false` to hide track details.
 
 Discord Rich Presence works out of the box with FlyPlayer's built-in Application ID (`1578586205388284147`); keep desktop Discord running. Creating a custom Discord Developer Portal application and overriding the ID is optional:
 
@@ -68,10 +71,11 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | Private_Dirty | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
-| FlyPlayer v1.0.6 (Rust + Slint, clean XDG) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
+| FlyPlayer v1.0.7 (Rust + Slint, clean XDG) | 59,228 kB (57.84 MiB) | — | 0.00% | 211 passed | 2026-12-12 |
+| FlyPlayer v1.0.6 (Rust + Slint, clean XDG, Dec 9) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
 | FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% | — | — |
 
-FlyPlayer v1.0.6 clean-XDG RSS (55,036 kB / 53.75 MB, 0.00% idle CPU) and 139 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-09; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback and cache state.
+FlyPlayer v1.0.7 clean-XDG RSS (59,228 kB / 57.84 MiB — 500 kB lower than freshly rebuilt v1.0.6 on the same system — 0.00% idle CPU) and 211 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-12; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback and cache state.
 
 ## Contributors
 
