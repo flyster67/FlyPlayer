@@ -20,7 +20,14 @@ export struct PlaylistCardItem {
     name: string,
     count: int,
     expanded: bool,
+    sort-label: string,
+    can-reorder: bool,
     tracks: [TrackItem],
+}
+
+export struct LyricLineItem {
+    text: string,
+    is-rtl: bool,
 }
 
 export global Theme {
@@ -35,12 +42,14 @@ export global Theme {
     in-out property <color> ambient-color: #38BDF8;
     in-out property <float> grain-alpha: 0.04;
     in-out property <image> grain-image;
+    in-out property <bool> slider-center-out: false;
 }
 
 component GlassButton inherits Rectangle {
     in property <bool> active: false;
     in property <bool> enabled: true;
     callback clicked();
+    accessible-role: button;
 
     background: !enabled ? Theme.border-color.with-alpha(0.03)
               : touch.pressed ? Theme.border-color.with-alpha(0.20)
@@ -53,7 +62,6 @@ component GlassButton inherits Rectangle {
                 : touch.has-hover ? Theme.border-color.with-alpha(0.22)
                 : Theme.border-color.with-alpha(0.11);
     animate background { duration: 120ms; }
-    animate border-color { duration: 120ms; }
 
     touch := TouchArea {
         enabled: root.enabled;
@@ -65,6 +73,7 @@ component GlassButton inherits Rectangle {
 component FluidSlider inherits FluidSliderBase {
     fill-color: Theme.accent-color;
     glass-color: Theme.border-color;
+    center-out: Theme.slider-center-out;
 }
 
 component TrackRow inherits Rectangle {
@@ -75,6 +84,11 @@ component TrackRow inherits Rectangle {
     in property <bool> allow-rename: false;
     in property <bool> allow-delete: false;
     in property <bool> mp4-extract-busy: false;
+    in property <bool> show-save-local: false;
+    in property <bool> save-local-busy: false;
+    in property <bool> show-reorder: false;
+    in property <bool> can-move-up: false;
+    in property <bool> can-move-down: false;
     callback row-clicked();
     callback row-double-clicked();
     callback row-right-clicked();
@@ -83,6 +97,10 @@ component TrackRow inherits Rectangle {
     callback rename-track-clicked();
     callback delete-track-clicked();
     callback extract-mp3-clicked();
+    callback queue-clicked();
+    callback save-local-clicked();
+    callback move-up-clicked();
+    callback move-down-clicked();
 
     height: 58px;
 
@@ -125,7 +143,7 @@ component TrackRow inherits Rectangle {
         HorizontalLayout {
             padding-left: 10px;
             padding-right: 10px;
-            spacing: 10px;
+            spacing: 6px;
 
             Rectangle {
                 width: 42px;
@@ -230,6 +248,64 @@ component TrackRow inherits Rectangle {
                     font-size: 11px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                }
+            }
+
+            TouchArea {
+                width: 24px; height: 24px;
+                y: (parent.height - self.height) / 2;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Play next";
+                clicked => { root.queue-clicked(); }
+                Path {
+                    width: 14px; height: 14px;
+                    x: 5px; y: 5px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: parent.has-hover ? Theme.accent-color : Theme.border-color.with-alpha(0.65);
+                    commands: "M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-3v4h-4v2h4v4h2v-4h4v-2h-4v-4z";
+                }
+            }
+
+            if root.show-save-local && !root.track.can-rename : TouchArea {
+                width: 24px; height: 24px;
+                y: (parent.height - self.height) / 2;
+                mouse-cursor: root.save-local-busy ? default : pointer;
+                enabled: !root.save-local-busy;
+                accessible-role: button;
+                accessible-label: root.save-local-busy ? "Saving to local library" : "Save to local library";
+                clicked => { root.save-local-clicked(); }
+                Path {
+                    width: 14px; height: 14px;
+                    x: 5px; y: 5px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: parent.has-hover ? Theme.accent-color : Theme.accent-color.with-alpha(root.save-local-busy ? 0.35 : 0.8);
+                    commands: "M11 3h2v9l3-3 1.4 1.4L12 15.8l-5.4-5.4L8 9l3 3V3zM5 17h2v3h10v-3h2v5H5z";
+                }
+            }
+
+            if root.show-reorder : VerticalLayout {
+                width: 20px;
+                height: 40px;
+                y: (parent.height - self.height) / 2;
+                spacing: 2px;
+                TouchArea {
+                    height: 19px;
+                    mouse-cursor: root.can-move-up ? pointer : default;
+                    enabled: root.can-move-up;
+                    accessible-role: button;
+                    accessible-label: "Move up";
+                    clicked => { root.move-up-clicked(); }
+                    Text { text: "↑"; color: parent.has-hover && root.can-move-up ? Theme.accent-color : Theme.border-color.with-alpha(root.can-move-up ? 0.85 : 0.25); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                TouchArea {
+                    height: 19px;
+                    mouse-cursor: root.can-move-down ? pointer : default;
+                    enabled: root.can-move-down;
+                    accessible-role: button;
+                    accessible-label: "Move down";
+                    clicked => { root.move-down-clicked(); }
+                    Text { text: "↓"; color: parent.has-hover && root.can-move-down ? Theme.accent-color : Theme.border-color.with-alpha(root.can-move-down ? 0.85 : 0.25); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                 }
             }
 
@@ -351,10 +427,11 @@ export component AppWindow inherits Window {
     background: transparent;
     preferred-width: 1020px;
     preferred-height: 660px;
-    min-width: 820px;
-    min-height: 540px;
+    min-width: root.mini-mode ? 380px : 820px;
+    min-height: root.mini-mode ? 84px : 540px;
 
     // App state properties
+    in-out property <bool> mini-mode: false;
     in-out property <int> active-source: 0; // 0:YT, 1:SC, 2:Local, 3:Fav, 4:Playlists
     in-out property <string> search-query: "";
     in-out property <bool> search-is-rtl: false;
@@ -375,6 +452,9 @@ export component AppWindow inherits Window {
     in-out property <bool> current-has-art: false;
     in-out property <image> current-art;
     in-out property <bool> current-is-fav: false;
+    in-out property <bool> current-is-rtl: false;
+    in-out property <bool> current-can-save-local: false;
+    in-out property <bool> saving-to-local: false;
     in-out property <bool> is-playing: false;
     in-out property <string> repeat-label: "Off";
     in-out property <bool> shuffle-enabled: false;
@@ -384,6 +464,18 @@ export component AppWindow inherits Window {
     in-out property <string> duration-str: "0:00";
     in-out property <float> volume: 100.0;
     in-out property <bool> seek-dragging: false;
+
+    // Queue and lyrics state
+    in-out property <bool> show-queue-overlay: false;
+    in-out property <[TrackItem]> up-next-tracks: [];
+    in-out property <int> up-next-count: 0;
+    in-out property <bool> show-lyrics-drawer: false;
+    in-out property <[LyricLineItem]> lyrics-lines: [];
+    in-out property <int> lyrics-active-index: -1;
+    in-out property <string> lyrics-status: "";
+    in-out property <bool> lyrics-loading: false;
+    in-out property <bool> lyrics-synced: false;
+    in-out property <length> lyrics-scroll-y: 0px;
 
     // Playlists state
     in-out property <[string]> playlist-names: [];
@@ -424,16 +516,21 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-discord-rpc-show-song: true;
     in-out property <string> cfg-discord-client-id: "";
     in-out property <int> cfg-discord-rpc-status: 0;
-    in-out property <string> updater-current-version: "v1.0.3";
+    in-out property <bool> cfg-slider-center-out: false;
+    in-out property <[string]> cfg-local-folders: [];
+    in-out property <string> updater-current-version: "v1.0.7";
     in-out property <string> updater-status-text: "";
     in-out property <bool> updater-checking: false;
     in-out property <bool> updater-has-update: false;
+
+    changed cfg-slider-center-out => { Theme.slider-center-out = root.cfg-slider-center-out; }
 
     // Callbacks
     callback drag-window();
     callback minimize-window();
     callback maximize-window();
     callback close-window();
+    callback toggle-mini-mode();
 
     callback source-selected(int);
     callback search-changed(string);
@@ -445,11 +542,26 @@ export component AppWindow inherits Window {
     callback track-activated(int);
     callback track-fav-toggled(int);
     callback extract-mp3(int);
+    callback queue-track(int);
+    callback save-track-to-local(int);
+    callback save-current-to-local();
+    callback toggle-queue-overlay();
+    callback close-queue-overlay();
+    callback up-next-move(int, int);
+    callback up-next-remove(int);
+    callback up-next-clear();
+    callback up-next-activate(int);
+    callback toggle-lyrics();
+    callback close-lyrics();
 
     callback playlist-toggle-expanded(int);
     callback playlist-track-activated(int, int);
     callback playlist-track-fav-toggled(int, int);
     callback playlist-track-remove(int, int);
+    callback playlist-queue-track(int, int);
+    callback playlist-save-track-to-local(int, int);
+    callback playlist-track-move(int, int, int);
+    callback playlist-cycle-sort(int);
 
     callback play-pause();
     callback prev-track();
@@ -471,6 +583,7 @@ export component AppWindow inherits Window {
     callback share-playlist(int);
     callback copy-share-code(string);
     callback import-playlist(string);
+    callback close-share-modal();
     callback cancel-spotify-port();
     callback key-shortcut(string);
 
@@ -481,6 +594,8 @@ export component AppWindow inherits Window {
     callback browse-wallpaper();
     callback check-updates();
     callback apply-update();
+    callback settings-add-local-folder();
+    callback settings-remove-local-folder(int);
 
     callback open-rename-track(int);
     callback rename-local-track(int, string);
@@ -505,6 +620,9 @@ export component AppWindow inherits Window {
     in-out property <bool> share-is-import: false;
     in-out property <string> share-text: "";
     in-out property <string> share-status: "";
+    in-out property <bool> share-has-qr: false;
+    in-out property <image> share-qr-image;
+    in-out property <string> share-qr-note: "";
 
     // TikTok sound import modal state
     in-out property <bool> show-tiktok-modal: false;
@@ -514,12 +632,43 @@ export component AppWindow inherits Window {
     in-out property <string> tiktok-ready-title: "";
     in-out property <bool> tiktok-already-in-library: false;
 
+    private property <bool> shortcuts-blocked: root.show-playlist-picker || root.show-name-modal
+        || root.show-share-modal || root.show-settings-modal || root.show-tiktok-modal
+        || root.show-delete-modal || root.show-spotify-done-modal
+        || root.show-queue-overlay || root.show-lyrics-drawer;
+
     forward-focus: key-handler;
 
     key-handler := FocusScope {
         capture-key-pressed(event) => {
-            if (event.text == Key.Escape && root.show-settings-modal) {
-                root.cancel-settings();
+            if (event.text == Key.Escape) {
+                root.show-spotify-done-modal = false;
+                root.show-playlist-picker = false;
+                root.show-name-modal = false;
+                if (root.show-share-modal) {
+                    if (root.spotify-porting) {
+                        root.cancel-spotify-port();
+                    } else {
+                        root.close-share-modal();
+                    }
+                }
+                if (root.show-queue-overlay) {
+                    root.close-queue-overlay();
+                }
+                if (root.show-lyrics-drawer) {
+                    root.close-lyrics();
+                }
+                root.show-delete-modal = false;
+                if (root.show-tiktok-modal) {
+                    if (root.tiktok-modal-state == 1) {
+                        root.tiktok-cancel-extract();
+                    }
+                    root.show-tiktok-modal = false;
+                }
+                if (root.show-settings-modal) {
+                    root.cancel-settings();
+                }
+                key-handler.focus();
                 return accept;
             }
             reject
@@ -538,17 +687,29 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if ((event.text == "r" || event.text == "R")
-                && !root.show-playlist-picker && !root.show-name-modal && !root.show-share-modal && !root.show-settings-modal && !root.show-tiktok-modal && !root.show-delete-modal && !root.show-spotify-done-modal) {
+                && !root.shortcuts-blocked) {
                 root.cycle-repeat();
                 return accept;
             }
             if ((event.text == "s" || event.text == "S")
-                && !root.show-playlist-picker && !root.show-name-modal && !root.show-share-modal && !root.show-settings-modal && !root.show-tiktok-modal && !root.show-delete-modal && !root.show-spotify-done-modal) {
+                && !root.shortcuts-blocked) {
                 root.toggle-shuffle();
                 return accept;
             }
+            if ((event.text == "q" || event.text == "Q") && !root.shortcuts-blocked && !root.mini-mode) {
+                root.toggle-queue-overlay();
+                return accept;
+            }
+            if ((event.text == "l" || event.text == "L") && !root.shortcuts-blocked && !root.mini-mode) {
+                root.toggle-lyrics();
+                return accept;
+            }
+            if ((event.text == "m" || event.text == "M") && !root.shortcuts-blocked) {
+                root.toggle-mini-mode();
+                return accept;
+            }
             if (event.text == Key.Return) {
-                if (!root.show-playlist-picker && !root.show-name-modal && !root.show-share-modal && !root.show-settings-modal && !root.show-tiktok-modal && !root.show-delete-modal && !root.show-spotify-done-modal) {
+                if (!root.shortcuts-blocked) {
                     if (root.active-source == 4) {
                         if (root.selected-playlist-index >= 0 && root.selected-playlist-track-index >= 0) {
                             root.playlist-track-activated(root.selected-playlist-index, root.selected-playlist-track-index);
@@ -560,27 +721,6 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if (event.text == Key.Escape) {
-                root.show-spotify-done-modal = false;
-                root.show-playlist-picker = false;
-                root.show-name-modal = false;
-                if (root.show-share-modal && root.spotify-porting) {
-                    root.cancel-spotify-port();
-                } else {
-                    root.show-share-modal = false;
-                }
-                root.show-delete-modal = false;
-                if (root.show-tiktok-modal) {
-                    if (root.tiktok-modal-state == 1) {
-                        root.tiktok-cancel-extract();
-                    }
-                    root.show-tiktok-modal = false;
-                }
-                if (root.show-settings-modal) {
-                    root.cancel-settings();
-                }
-                return accept;
-            }
             reject
         }
 
@@ -588,7 +728,7 @@ export component AppWindow inherits Window {
         Rectangle {
             width: 100%;
             height: 100%;
-            border-radius: 20px;
+            border-radius: root.mini-mode ? 18px : 20px;
             clip: true;
             background: transparent;
 
@@ -614,10 +754,9 @@ export component AppWindow inherits Window {
             }
 
             // Frosted micro-grain optical texture
-            Image {
+            if Theme.grain-alpha > 0.001 : Image {
                 width: 100%;
                 height: 100%;
-                visible: Theme.grain-alpha > 0.001;
                 source: Theme.grain-image;
                 horizontal-tiling: repeat;
                 vertical-tiling: repeat;
@@ -628,7 +767,7 @@ export component AppWindow inherits Window {
             Rectangle {
                 width: 100%;
                 height: 100%;
-                border-radius: 20px;
+                border-radius: root.mini-mode ? 18px : 20px;
                 border-width: 1px;
                 border-color: @linear-gradient(135deg,
                     Theme.border-color.with-alpha(0.30) 0%,
@@ -636,7 +775,7 @@ export component AppWindow inherits Window {
                     Theme.border-color.with-alpha(0.16) 100%);
             }
 
-            VerticalLayout {
+            if !root.mini-mode : VerticalLayout {
                 padding: 16px;
                 spacing: 12px;
 
@@ -667,7 +806,7 @@ export component AppWindow inherits Window {
                                 { name: "Playlists", icon: "M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z" },
                             ] : Rectangle {
                                 height: 32px;
-                                min-width: 88px;
+                                min-width: root.active-source == 2 && root.width < 940px ? 76px : 88px;
                                 border-radius: 10px;
                                 background: root.active-source == idx ? Theme.border-color.with-alpha(0.16)
                                           : tab-touch.has-hover ? Theme.border-color.with-alpha(0.08)
@@ -677,8 +816,8 @@ export component AppWindow inherits Window {
                                 animate background { duration: 120ms; }
 
                                 HorizontalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 12px;
+                                    padding-left: root.active-source == 2 && root.width < 940px ? 8px : 12px;
+                                    padding-right: root.active-source == 2 && root.width < 940px ? 8px : 12px;
                                     spacing: 6px;
                                     alignment: center;
 
@@ -694,8 +833,9 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: tab.name;
                                         color: root.active-source == idx ? #FFFFFF : Theme.border-color.with-alpha(0.72);
-                                        font-size: 12.5px;
+                                        font-size: root.active-source == 2 && root.width < 940px ? 11.5px : 12.5px;
                                         font-weight: root.active-source == idx ? 600 : 500;
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                 }
@@ -722,7 +862,7 @@ export component AppWindow inherits Window {
                     }
 
                     if root.active-source == 2 : GlassButton {
-                        width: 112px;
+                        width: root.width < 940px ? 88px : 112px;
                         height: 32px;
                         clicked => { root.browse-local(); }
                         Text {
@@ -758,6 +898,19 @@ export component AppWindow inherits Window {
                                 stroke-width: 1.8px;
                                 fill: transparent;
                                 commands: "M9 12a4 4 0 1 0 4 4V4a5 5 0 0 0 5 5";
+                            }
+                        }
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            accessible-label: "Mini mode";
+                            clicked => { root.toggle-mini-mode(); }
+                            Path {
+                                width: 15px; height: 15px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                fill: Theme.border-color.with-alpha(0.8);
+                                commands: "M3 4h18v16H3V4zm2 2v12h14V6H5zm7 6h6v5h-6v-5z";
                             }
                         }
                         GlassButton {
@@ -876,7 +1029,10 @@ export component AppWindow inherits Window {
                                             clip: true;
 
                                             if root.search-query == "" : Text {
-                                                text: "Search songs, artists, or paste URL...";
+                                                text: root.active-source == 2 ? "Filter local library (title or artist)..."
+                                                    : root.active-source == 3 ? "Filter favorites (title or artist)..."
+                                                    : root.active-source == 4 ? "Filter playlists & tracks..."
+                                                    : "Search songs, artists, or paste URL...";
                                                 color: Theme.border-color.with-alpha(0.42);
                                                 font-size: 13px;
                                                 vertical-alignment: center;
@@ -896,7 +1052,9 @@ export component AppWindow inherits Window {
                                                 height: parent.height;
                                                 edited => { root.search-changed(self.text); }
                                                 accepted => {
-                                                    root.search-submitted(self.text);
+                                                    if (root.active-source < 2) {
+                                                        root.search-submitted(self.text);
+                                                    }
                                                     key-handler.focus();
                                                 }
                                             }
@@ -929,7 +1087,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                GlassButton {
+                                if root.active-source < 2 : GlassButton {
                                     width: 78px;
                                     active: true;
                                     clicked => {
@@ -1037,6 +1195,8 @@ export component AppWindow inherits Window {
                                         allow-rename: true;
                                         allow-delete: root.active-source == 2;
                                         mp4-extract-busy: root.mp4-extracting;
+                                        show-save-local: root.active-source < 2 || root.active-source == 3;
+                                        save-local-busy: root.saving-to-local;
                                         row-clicked => { root.selected-index = idx; }
                                         row-double-clicked => {
                                             root.selected-index = idx;
@@ -1052,6 +1212,8 @@ export component AppWindow inherits Window {
                                         rename-track-clicked => { root.open-rename-track(idx); }
                                         delete-track-clicked => { root.open-delete-track(idx); }
                                         extract-mp3-clicked => { root.extract-mp3(idx); }
+                                        queue-clicked => { root.queue-track(idx); }
+                                        save-local-clicked => { root.save-track-to-local(idx); }
                                     }
                                 }
 
@@ -1148,6 +1310,22 @@ export component AppWindow inherits Window {
                                                     }
 
                                                     GlassButton {
+                                                        width: 64px; height: 26px; border-radius: 7px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        accessible-label: "Cycle playlist sort";
+                                                        clicked => { root.playlist-cycle-sort(pidx); }
+                                                        Text {
+                                                            x: 4px;
+                                                            width: parent.width - 8px;
+                                                            text: pl.sort-label;
+                                                            color: Theme.accent-color;
+                                                            font-size: 10.5px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+                                                    GlassButton {
                                                         width: 28px; height: 26px; border-radius: 7px;
                                                         y: (parent.height - self.height) / 2;
                                                         enabled: pl.count > 0;
@@ -1208,6 +1386,11 @@ export component AppWindow inherits Window {
                                                         is-selected-row: pidx == root.selected-playlist-index && tidx == root.selected-playlist-track-index;
                                                         show-remove: true;
                                                         mp4-extract-busy: false;
+                                                        show-save-local: true;
+                                                        save-local-busy: root.saving-to-local;
+                                                        show-reorder: pl.can-reorder;
+                                                        can-move-up: tidx > 0;
+                                                        can-move-down: tidx < pl.tracks.length - 1;
                                                         row-clicked => {
                                                             root.selected-playlist-index = pidx;
                                                             root.selected-playlist-track-index = tidx;
@@ -1226,6 +1409,10 @@ export component AppWindow inherits Window {
                                                         }
                                                         fav-clicked => { root.playlist-track-fav-toggled(pidx, tidx); }
                                                         remove-clicked => { root.playlist-track-remove(pidx, tidx); }
+                                                        queue-clicked => { root.playlist-queue-track(pidx, tidx); }
+                                                        save-local-clicked => { root.playlist-save-track-to-local(pidx, tidx); }
+                                                        move-up-clicked => { root.playlist-track-move(pidx, tidx, -1); }
+                                                        move-down-clicked => { root.playlist-track-move(pidx, tidx, 1); }
                                                     }
                                                 }
                                             }
@@ -1290,26 +1477,26 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             padding-left: 30px;
                             padding-right: 30px;
-                            padding-top: 22px;
-                            padding-bottom: 20px;
-                            spacing: 12px;
+                            padding-top: root.height < 584px ? 14px : 22px;
+                            padding-bottom: root.height < 584px ? 14px : 20px;
+                            spacing: root.height < 584px ? 8px : 12px;
                             alignment: center;
 
                             // Album Art Stage with dynamic ambient glow
-                            Rectangle {
-                                height: 240px;
+                            art-stage := Rectangle {
+                                height: min(240px, max(108px, root.height - 416px));
 
                                 Rectangle {
-                                    width: 240px;
-                                    height: 240px;
+                                    width: art-stage.height;
+                                    height: art-stage.height;
                                     x: (parent.width - self.width) / 2;
                                     y: 0;
                                     background: @radial-gradient(circle, Theme.ambient-color.with-alpha(0.32) 0%, transparent 72%);
                                 }
 
                                 Rectangle {
-                                    width: 216px;
-                                    height: 216px;
+                                    width: max(48px, art-stage.height - 24px);
+                                    height: self.width;
                                     x: (parent.width - self.width) / 2;
                                     y: 12px;
                                     border-radius: 20px;
@@ -1343,14 +1530,14 @@ export component AppWindow inherits Window {
                                     color: #FFFFFF;
                                     font-size: 18px;
                                     font-weight: 700;
-                                    horizontal-alignment: center;
+                                    horizontal-alignment: root.current-is-rtl ? right : center;
                                     overflow: elide;
                                 }
                                 Text {
                                     text: root.current-artist;
                                     color: Theme.border-color.with-alpha(0.68);
                                     font-size: 13px;
-                                    horizontal-alignment: center;
+                                    horizontal-alignment: root.current-is-rtl ? right : center;
                                     overflow: elide;
                                 }
                             }
@@ -1512,9 +1699,9 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Volume + Add to Playlist Row
+                            // Volume
                             HorizontalLayout {
-                                height: 32px;
+                                height: 22px;
                                 spacing: 10px;
                                 alignment: center;
 
@@ -1534,9 +1721,16 @@ export component AppWindow inherits Window {
                                     moved(v) => { root.volume-changed(v); }
                                     released(v) => { root.volume-changed(v); }
                                 }
+                            }
+
+                            // Secondary actions
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 6px;
+                                alignment: center;
 
                                 GlassButton {
-                                    width: 92px; height: 30px; border-radius: 9px;
+                                    width: 78px; height: 30px; border-radius: 9px;
                                     clicked => {
                                         root.picker-playlist-index = -1;
                                         root.picker-track-index = -1;
@@ -1551,6 +1745,280 @@ export component AppWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                 }
+                                GlassButton {
+                                    width: root.up-next-count > 0 ? 84px : 58px;
+                                    height: 30px; border-radius: 9px;
+                                    active: root.show-queue-overlay;
+                                    clicked => { root.toggle-queue-overlay(); }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        Text {
+                                            text: "Queue";
+                                            color: root.show-queue-overlay ? Theme.accent-color : #FFFFFF;
+                                            font-size: 11.5px;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.up-next-count > 0 : Rectangle {
+                                            width: 22px; height: 18px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 6px;
+                                            background: Theme.accent-color.with-alpha(0.20);
+                                            Text { text: root.up-next-count; color: Theme.accent-color; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+                                GlassButton {
+                                    width: 52px; height: 30px; border-radius: 9px;
+                                    active: root.show-lyrics-drawer;
+                                    clicked => { root.toggle-lyrics(); }
+                                    Text { text: "Lyrics"; color: root.show-lyrics-drawer ? Theme.accent-color : #FFFFFF; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                if root.current-can-save-local : GlassButton {
+                                    width: 30px; height: 30px; border-radius: 9px;
+                                    enabled: !root.saving-to-local;
+                                    accessible-label: root.saving-to-local ? "Saving to local library" : "Save to local library";
+                                    clicked => { root.save-current-to-local(); }
+                                    Path {
+                                        width: 15px; height: 15px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                        fill: Theme.accent-color.with-alpha(root.saving-to-local ? 0.35 : 0.9);
+                                        commands: "M11 3h2v9l3-3 1.4 1.4L12 15.8l-5.4-5.4L8 9l3 3V3zM5 17h2v3h10v-3h2v5H5z";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Queue panel is created only while open.
+            if !root.mini-mode && root.show-queue-overlay : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.25);
+
+                TouchArea { clicked => { root.close-queue-overlay(); } }
+
+                Rectangle {
+                    width: min(480px, parent.width - 32px);
+                    height: parent.height - 32px;
+                    x: parent.width - self.width - 16px;
+                    y: 16px;
+                    border-radius: 16px;
+                    clip: true;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.90));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Up Next (" + root.up-next-count + ")";
+                                color: #FFFFFF;
+                                font-size: 15px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            GlassButton {
+                                width: 54px;
+                                enabled: root.up-next-tracks.length > 0;
+                                clicked => { root.up-next-clear(); }
+                                Text { text: "Clear"; color: #FB7185; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            GlassButton {
+                                width: 54px;
+                                clicked => { root.close-queue-overlay(); }
+                                Text { text: "Close"; color: Theme.border-color.with-alpha(0.8); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+
+                            Flickable {
+                                width: 100%; height: 100%;
+                                content-height: queue-body.preferred-height;
+                                queue-body := VerticalLayout {
+                                    width: parent.width;
+                                    spacing: 4px;
+                                    alignment: start;
+                                    for track[idx] in root.up-next-tracks : Rectangle {
+                                        height: 58px;
+                                        border-radius: 10px;
+                                        background: queue-row-touch.has-hover ? Theme.border-color.with-alpha(0.08) : transparent;
+
+                                        queue-row-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            double-clicked => { root.up-next-activate(idx); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding: 6px;
+                                            spacing: 6px;
+
+                                            Rectangle {
+                                                width: 38px; height: 38px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 8px;
+                                                clip: true;
+                                                background: Theme.border-color.with-alpha(0.08);
+                                                if track.has-art : Image {
+                                                    width: 100%; height: 100%;
+                                                    source: track.art;
+                                                    image-fit: cover;
+                                                }
+                                                if !track.has-art : Text {
+                                                    text: "♪";
+                                                    color: Theme.border-color.with-alpha(0.5);
+                                                    font-size: 20px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text { text: track.title; horizontal-alignment: track.is-rtl ? right : left; color: #FFFFFF; font-size: 12.5px; font-weight: 600; overflow: elide; }
+                                                Text { text: track.artist; horizontal-alignment: track.is-rtl ? right : left; color: Theme.border-color.with-alpha(0.65); font-size: 11px; overflow: elide; }
+                                            }
+                                            TouchArea {
+                                                width: 24px; height: 24px;
+                                                y: (parent.height - self.height) / 2;
+                                                mouse-cursor: idx > 0 ? pointer : default;
+                                                enabled: idx > 0;
+                                                accessible-role: button;
+                                                accessible-label: "Move up";
+                                                clicked => { root.up-next-move(idx, -1); }
+                                                Text { text: "↑"; color: parent.has-hover && idx > 0 ? Theme.accent-color : Theme.border-color.with-alpha(idx > 0 ? 0.85 : 0.25); font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            TouchArea {
+                                                width: 24px; height: 24px;
+                                                y: (parent.height - self.height) / 2;
+                                                mouse-cursor: idx < root.up-next-tracks.length - 1 ? pointer : default;
+                                                enabled: idx < root.up-next-tracks.length - 1;
+                                                accessible-role: button;
+                                                accessible-label: "Move down";
+                                                clicked => { root.up-next-move(idx, 1); }
+                                                Text { text: "↓"; color: parent.has-hover && idx < root.up-next-tracks.length - 1 ? Theme.accent-color : Theme.border-color.with-alpha(idx < root.up-next-tracks.length - 1 ? 0.85 : 0.25); font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                            TouchArea {
+                                                width: 24px; height: 24px;
+                                                y: (parent.height - self.height) / 2;
+                                                mouse-cursor: pointer;
+                                                accessible-role: button;
+                                                accessible-label: "Remove from queue";
+                                                clicked => { root.up-next-remove(idx); }
+                                                Text { text: "×"; color: parent.has-hover ? #FB7185 : Theme.border-color.with-alpha(0.75); font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.up-next-tracks.length == 0 : Text {
+                                width: 100%; height: 100%;
+                                text: "Your queue is empty. Add a track with Play Next.";
+                                color: Theme.border-color.with-alpha(0.55);
+                                font-size: 13px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Lyrics drawer is created only while open.
+            if !root.mini-mode && root.show-lyrics-drawer : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.25);
+
+                TouchArea { clicked => { root.close-lyrics(); } }
+
+                Rectangle {
+                    width: min(420px, parent.width - 32px);
+                    height: parent.height - 32px;
+                    x: parent.width - self.width - 16px;
+                    y: 16px;
+                    border-radius: 16px;
+                    clip: true;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.90));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.lyrics-synced ? "Lyrics · Synced" : "Lyrics";
+                                color: #FFFFFF;
+                                font-size: 15px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            GlassButton {
+                                width: 54px;
+                                clicked => { root.close-lyrics(); }
+                                Text { text: "Close"; color: Theme.border-color.with-alpha(0.8); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+
+                        Text {
+                            text: root.current-title;
+                            horizontal-alignment: root.current-is-rtl ? right : left;
+                            color: Theme.border-color.with-alpha(0.7);
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+
+                        if root.lyrics-loading || root.lyrics-status != "" : Text {
+                            text: root.lyrics-loading ? "Loading lyrics..." : root.lyrics-status;
+                            color: Theme.border-color.with-alpha(0.65);
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+
+                        Flickable {
+                            vertical-stretch: 1;
+                            content-y <=> root.lyrics-scroll-y;
+                            content-height: lyrics-body.preferred-height;
+
+                            lyrics-body := VerticalLayout {
+                                width: parent.width;
+                                alignment: start;
+                                padding-top: 12px;
+                                padding-bottom: 24px;
+                                padding-right: 8px;
+                                spacing: 16px;
+
+                                for line[idx] in root.lyrics-lines : Text {
+                                    text: line.text;
+                                    color: idx == root.lyrics-active-index ? Theme.accent-color : Theme.border-color.with-alpha(0.76);
+                                    font-weight: idx == root.lyrics-active-index ? 700 : 400;
+                                    font-size: 16px;
+                                    horizontal-alignment: line.is-rtl ? right : center;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
                     }
@@ -1560,7 +2028,7 @@ export component AppWindow inherits Window {
             // =================================================================
             // Lightweight Glass Overlay: Playlist Picker Modal
             // =================================================================
-            if root.show-playlist-picker : Rectangle {
+            if !root.mini-mode && root.show-playlist-picker : Rectangle {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.35);
 
@@ -1623,7 +2091,7 @@ export component AppWindow inherits Window {
             // =================================================================
             // Lightweight Glass Overlay: New / Rename Playlist Modal
             // =================================================================
-            if root.show-name-modal : Rectangle {
+            if !root.mini-mode && root.show-name-modal : Rectangle {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.35);
 
@@ -1721,21 +2189,23 @@ export component AppWindow inherits Window {
             // =================================================================
             // Lightweight Glass Overlay: Share / Import Playlist Modal
             // =================================================================
-            if root.show-share-modal : Rectangle {
+            if !root.mini-mode && root.show-share-modal : Rectangle {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.35);
 
                 TouchArea {
                     clicked => {
                         if (!root.share-is-import || !root.spotify-porting) {
-                            root.show-share-modal = false;
+                            root.close-share-modal();
                         }
                     }
                 }
 
                 Rectangle {
                     width: 420px;
-                    height: root.share-is-import && root.spotify-porting ? 176px : 240px;
+                    height: root.share-is-import && root.spotify-porting ? 176px
+                        : !root.share-is-import && root.share-has-qr ? min(480px, parent.height - 32px)
+                        : !root.share-is-import && root.share-qr-note != "" ? 280px : 240px;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
                     border-radius: 16px;
@@ -1754,6 +2224,33 @@ export component AppWindow inherits Window {
                             color: #FFFFFF;
                             font-size: 14px;
                             font-weight: 600;
+                        }
+
+                        if !root.share-is-import : VerticalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            if root.share-has-qr : Rectangle {
+                                width: 176px; height: 176px;
+                                x: (parent.width - self.width) / 2;
+                                background: #FFFFFF;
+                                border-radius: 10px;
+                                Image {
+                                    x: 8px; y: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height - 16px;
+                                    source: root.share-qr-image;
+                                    image-fit: contain;
+                                    image-rendering: pixelated;
+                                }
+                            }
+                            if root.share-qr-note != "" : Text {
+                                text: root.share-qr-note;
+                                color: Theme.border-color.with-alpha(0.72);
+                                font-size: 11.5px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
                         }
 
                         if root.share-is-import && root.spotify-porting : Rectangle {
@@ -1822,7 +2319,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             GlassButton {
                                 horizontal-stretch: 1; height: 30px;
-                                clicked => { root.show-share-modal = false; }
+                                clicked => { root.close-share-modal(); }
                                 Text {
                                     text: root.share-is-import ? "Cancel" : "Close";
                                     color: Theme.border-color.with-alpha(0.75);
@@ -1857,7 +2354,7 @@ export component AppWindow inherits Window {
             // =================================================================
             // Lightweight Glass Overlay: Spotify Port Completion
             // =================================================================
-            if root.show-spotify-done-modal : Rectangle {
+            if !root.mini-mode && root.show-spotify-done-modal : Rectangle {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.35);
 
@@ -1941,7 +2438,7 @@ export component AppWindow inherits Window {
             // =================================================================
             // Lightweight Glass Overlay: In-App Settings Modal
             // =================================================================
-            if root.show-settings-modal : Rectangle {
+            if !root.mini-mode && root.show-settings-modal : Rectangle {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.38);
 
@@ -1961,7 +2458,7 @@ export component AppWindow inherits Window {
 
                     VerticalLayout {
                         padding: 16px;
-                        spacing: parent.height < 564px ? 2px : 6px;
+                        spacing: 10px;
 
                         Text {
                             text: "Settings";
@@ -1970,308 +2467,404 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                         }
 
-                        // Opacity
-                        HorizontalLayout {
-                            height: 26px;
-                            spacing: 10px;
-                            Text {
-                                width: 96px;
-                                text: "Glass Opacity";
-                                color: Theme.border-color.with-alpha(0.75);
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                            FluidSlider {
-                                horizontal-stretch: 1;
-                                y: (parent.height - self.height) / 2;
-                                value <=> root.cfg-opacity;
-                                maximum: 1.0;
-                                moved(v) => { Theme.opacity = v; }
-                                released(v) => { Theme.opacity = v; }
-                            }
-                            Text {
-                                width: 38px;
-                                text: Math.floor(Math.round(root.cfg-opacity * 100) / 100) + "."
-                                    + (Math.mod(Math.round(root.cfg-opacity * 100), 100) < 10 ? "0" : "")
-                                    + Math.mod(Math.round(root.cfg-opacity * 100), 100);
-                                color: #FFFFFF;
-                                font-size: 12px;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
-                            }
-                        }
+                        Flickable {
+                            vertical-stretch: 1;
+                            content-height: settings-body.preferred-height;
 
-                        // Background Mode pills
-                        HorizontalLayout {
-                            height: 30px;
-                            spacing: 10px;
-                            Text {
-                                width: 96px;
-                                text: "Background";
-                                color: Theme.border-color.with-alpha(0.75);
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                            HorizontalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 6px;
-                                for mode[midx] in ["Transparent", "Wallpaper", "Color"] : GlassButton {
-                                    horizontal-stretch: 1;
-                                    height: 28px;
-                                    border-radius: 8px;
-                                    active: root.cfg-bg-mode == midx;
-                                    clicked => {
-                                        root.cfg-bg-mode = midx;
-                                        root.preview-settings();
-                                    }
-                                    Text {
-                                        text: mode;
-                                        color: root.cfg-bg-mode == midx ? Theme.accent-color : #FFFFFF;
-                                        font-size: 11.5px;
-                                        font-weight: root.cfg-bg-mode == midx ? 600 : 400;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Wallpaper Path + Browse
-                        HorizontalLayout {
-                            height: 30px;
-                            spacing: 8px;
-                            Text {
-                                width: 96px;
-                                text: "Wallpaper";
-                                color: Theme.border-color.with-alpha(0.75);
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                height: 28px;
-                                border-radius: 8px;
-                                background: Theme.border-color.with-alpha(0.08);
-                                border-width: 1px;
-                                border-color: Theme.border-color.with-alpha(0.16);
-                                clip: true;
-
-                                TextInput {
-                                    x: 8px;
-                                    width: parent.width - 16px;
-                                    height: parent.height;
-                                    text <=> root.cfg-wallpaper-path;
-                                    color: #FFFFFF;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    single-line: true;
-                                    edited => { root.preview-settings(); }
-                                }
-                            }
-                            GlassButton {
-                                width: 66px; height: 28px; border-radius: 8px;
-                                clicked => { root.browse-wallpaper(); }
-                                Text { text: "Browse"; color: #FFFFFF; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
-                            }
-                        }
-
-                        // Palette Hex Inputs
-                        ColorHexRow { label: "Bg Color"; preview: root.cfg-bg-preview; hex <=> root.cfg-bg-hex; edited => { root.preview-settings(); } }
-                        ColorHexRow { label: "Card Color"; preview: root.cfg-card-preview; hex <=> root.cfg-card-hex; edited => { root.preview-settings(); } }
-                        ColorHexRow { label: "Border Color"; preview: root.cfg-border-preview; hex <=> root.cfg-border-hex; edited => { root.preview-settings(); } }
-                        ColorHexRow { label: "Accent Color"; preview: root.cfg-accent-preview; hex <=> root.cfg-accent-hex; edited => { root.preview-settings(); } }
-
-                        // Frosted Grain
-                        HorizontalLayout {
-                            height: 26px;
-                            spacing: 10px;
-                            Text {
-                                width: 96px;
-                                text: "Frosted Grain";
-                                color: Theme.border-color.with-alpha(0.75);
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                            FluidSlider {
-                                horizontal-stretch: 1;
-                                y: (parent.height - self.height) / 2;
-                                value <=> root.cfg-frosted-grain;
-                                maximum: 0.25;
-                                moved(v) => { Theme.grain-alpha = v; }
-                                released(v) => { Theme.grain-alpha = v; }
-                            }
-                            Text {
-                                width: 38px;
-                                text: Math.floor(Math.round(root.cfg-frosted-grain * 100) / 100) + "."
-                                    + (Math.mod(Math.round(root.cfg-frosted-grain * 100), 100) < 10 ? "0" : "")
-                                    + Math.mod(Math.round(root.cfg-frosted-grain * 100), 100);
-                                color: #FFFFFF;
-                                font-size: 12px;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        // Startup Prefetch Count Stepper
-                        HorizontalLayout {
-                            height: 28px;
-                            spacing: 8px;
-                            Text {
-                                width: 96px;
-                                text: "Prefetch Tracks";
-                                color: Theme.border-color.with-alpha(0.75);
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                            GlassButton {
-                                width: 30px; height: 26px; border-radius: 7px;
-                                enabled: root.cfg-prefetch-count > 0;
-                                clicked => { root.cfg-prefetch-count = max(0, root.cfg-prefetch-count - 1); }
-                                Text { text: "-"; color: #FFFFFF; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-                            }
-                            Text {
-                                width: 28px;
-                                text: root.cfg-prefetch-count;
-                                color: #FFFFFF;
-                                font-size: 13px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                            GlassButton {
-                                width: 30px; height: 26px; border-radius: 7px;
-                                enabled: root.cfg-prefetch-count < 10;
-                                clicked => { root.cfg-prefetch-count = min(10, root.cfg-prefetch-count + 1); }
-                                Text { text: "+"; color: #FFFFFF; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                        }
-
-                        // Discord Rich Presence
-                        VerticalLayout {
-                            spacing: 4px;
-
-                            Text {
-                                height: 16px;
-                                text: "Discord Rich Presence";
-                                color: #FFFFFF;
-                                font-size: 12px;
-                                font-weight: 600;
-                            }
-                            HorizontalLayout {
-                                height: 24px;
-                                spacing: 6px;
-                                CheckBox {
-                                    horizontal-stretch: 1;
-                                    height: 24px;
-                                    text: "Enable Discord RPC";
-                                    checked <=> root.cfg-discord-rpc;
-                                }
-                                Rectangle {
-                                    width: 6px; height: 6px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 3px;
-                                    background: root.cfg-discord-rpc-status == 2 ? #4ADE80
-                                              : root.cfg-discord-rpc-status == 1 ? #FBBF24
-                                              : Theme.border-color.with-alpha(0.4);
-                                }
-                                Text {
-                                    width: 80px;
-                                    text: root.cfg-discord-rpc-status == 2 ? "Connected"
-                                        : root.cfg-discord-rpc-status == 1 ? "Waiting"
-                                        : "Off";
-                                    color: Theme.border-color.with-alpha(0.75);
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            CheckBox {
-                                height: 24px;
-                                text: "Show Playing Song";
-                                checked <=> root.cfg-discord-rpc-show-song;
-                                enabled: root.cfg-discord-rpc;
-                                opacity: root.cfg-discord-rpc ? 1.0 : 0.45;
-                            }
-                            HorizontalLayout {
-                                height: 28px;
+                            settings-body := VerticalLayout {
+                                width: parent.width;
                                 spacing: 8px;
-                                Text {
-                                    width: 96px;
-                                    text: "Discord App ID";
-                                    color: Theme.border-color.with-alpha(0.75);
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 8px;
-                                    clip: true;
-                                    background: Theme.border-color.with-alpha(0.08);
-                                    border-width: 1px;
-                                    border-color: Theme.border-color.with-alpha(0.16);
-                                    TextInput {
-                                        x: 8px;
-                                        width: parent.width - 16px;
-                                        height: parent.height;
-                                        text <=> root.cfg-discord-client-id;
-                                        color: #FFFFFF;
+                                padding-right: 4px;
+                                alignment: start;
+
+                                // Opacity
+                                HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 10px;
+                                    Text {
+                                        width: 96px;
+                                        text: "Glass Opacity";
+                                        color: Theme.border-color.with-alpha(0.75);
                                         font-size: 12px;
                                         vertical-alignment: center;
-                                        single-line: true;
                                     }
-                                }
-                            }
-                        }
-
-                        Rectangle { vertical-stretch: 1; }
-
-                        // Updates
-                        VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                height: 28px;
-                                spacing: 8px;
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: "Updates " + root.updater-current-version;
-                                    color: #FFFFFF;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                GlassButton {
-                                    width: 132px; height: 28px; border-radius: 8px;
-                                    enabled: !root.updater-checking;
-                                    clicked => { root.check-updates(); }
+                                    FluidSlider {
+                                        horizontal-stretch: 1;
+                                        y: (parent.height - self.height) / 2;
+                                        value <=> root.cfg-opacity;
+                                        maximum: 1.0;
+                                        moved(v) => { Theme.opacity = v; }
+                                        released(v) => { Theme.opacity = v; }
+                                    }
                                     Text {
-                                        text: "Check for Updates";
-                                        color: Theme.border-color.with-alpha(root.updater-checking ? 0.4 : 1.0);
-                                        font-size: 11.5px;
-                                        horizontal-alignment: center;
+                                        width: 38px;
+                                        text: Math.floor(Math.round(root.cfg-opacity * 100) / 100) + "."
+                                            + (Math.mod(Math.round(root.cfg-opacity * 100), 100) < 10 ? "0" : "")
+                                            + Math.mod(Math.round(root.cfg-opacity * 100), 100);
+                                        color: #FFFFFF;
+                                        font-size: 12px;
+                                        horizontal-alignment: right;
                                         vertical-alignment: center;
                                     }
                                 }
-                                if root.updater-has-update : GlassButton {
-                                    width: 130px; height: 28px; border-radius: 8px;
-                                    active: true;
-                                    clicked => { root.apply-update(); }
+
+                                // Background Mode pills
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 10px;
                                     Text {
-                                        text: "Update & Restart";
-                                        color: Theme.accent-color;
+                                        width: 96px;
+                                        text: "Background";
+                                        color: Theme.border-color.with-alpha(0.75);
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        for mode[midx] in ["Transparent", "Wallpaper", "Color"] : GlassButton {
+                                            horizontal-stretch: 1;
+                                            height: 28px;
+                                            border-radius: 8px;
+                                            active: root.cfg-bg-mode == midx;
+                                            clicked => {
+                                                root.cfg-bg-mode = midx;
+                                                root.preview-settings();
+                                            }
+                                            Text {
+                                                text: mode;
+                                                color: root.cfg-bg-mode == midx ? Theme.accent-color : #FFFFFF;
+                                                font-size: 11.5px;
+                                                font-weight: root.cfg-bg-mode == midx ? 600 : 400;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Wallpaper Path + Browse
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 8px;
+                                    Text {
+                                        width: 96px;
+                                        text: "Wallpaper";
+                                        color: Theme.border-color.with-alpha(0.75);
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        border-radius: 8px;
+                                        background: Theme.border-color.with-alpha(0.08);
+                                        border-width: 1px;
+                                        border-color: Theme.border-color.with-alpha(0.16);
+                                        clip: true;
+
+                                        TextInput {
+                                            x: 8px;
+                                            width: parent.width - 16px;
+                                            height: parent.height;
+                                            text <=> root.cfg-wallpaper-path;
+                                            color: #FFFFFF;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                            edited => { root.preview-settings(); }
+                                        }
+                                    }
+                                    GlassButton {
+                                        width: 66px; height: 28px; border-radius: 8px;
+                                        clicked => { root.browse-wallpaper(); }
+                                        Text { text: "Browse"; color: #FFFFFF; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+
+                                // Palette Hex Inputs
+                                ColorHexRow { label: "Bg Color"; preview: root.cfg-bg-preview; hex <=> root.cfg-bg-hex; edited => { root.preview-settings(); } }
+                                ColorHexRow { label: "Card Color"; preview: root.cfg-card-preview; hex <=> root.cfg-card-hex; edited => { root.preview-settings(); } }
+                                ColorHexRow { label: "Border Color"; preview: root.cfg-border-preview; hex <=> root.cfg-border-hex; edited => { root.preview-settings(); } }
+                                ColorHexRow { label: "Accent Color"; preview: root.cfg-accent-preview; hex <=> root.cfg-accent-hex; edited => { root.preview-settings(); } }
+
+                                // Frosted Grain
+                                HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 10px;
+                                    Text {
+                                        width: 96px;
+                                        text: "Frosted Grain";
+                                        color: Theme.border-color.with-alpha(0.75);
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                    FluidSlider {
+                                        horizontal-stretch: 1;
+                                        y: (parent.height - self.height) / 2;
+                                        value <=> root.cfg-frosted-grain;
+                                        maximum: 0.25;
+                                        moved(v) => { Theme.grain-alpha = v; }
+                                        released(v) => { Theme.grain-alpha = v; }
+                                    }
+                                    Text {
+                                        width: 38px;
+                                        text: Math.floor(Math.round(root.cfg-frosted-grain * 100) / 100) + "."
+                                            + (Math.mod(Math.round(root.cfg-frosted-grain * 100), 100) < 10 ? "0" : "")
+                                            + Math.mod(Math.round(root.cfg-frosted-grain * 100), 100);
+                                        color: #FFFFFF;
+                                        font-size: 12px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                // Slider style previews immediately across the app.
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 10px;
+                                    Text {
+                                        width: 96px;
+                                        text: "Slider Style";
+                                        color: Theme.border-color.with-alpha(0.75);
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                    for style[idx] in ["Classic", "Center-Out"] : GlassButton {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        border-radius: 8px;
+                                        active: root.cfg-slider-center-out == (idx == 1);
+                                        clicked => {
+                                            root.cfg-slider-center-out = idx == 1;
+                                            Theme.slider-center-out = root.cfg-slider-center-out;
+                                        }
+                                        Text {
+                                            text: style;
+                                            color: root.cfg-slider-center-out == (idx == 1) ? Theme.accent-color : #FFFFFF;
+                                            font-size: 11.5px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // Local folders
+                                VerticalLayout {
+                                    spacing: 6px;
+
+                                    HorizontalLayout {
+                                        height: 28px;
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: "Local Folders";
+                                            color: #FFFFFF;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        GlassButton {
+                                            width: 100px;
+                                            clicked => { root.settings-add-local-folder(); }
+                                            Text { text: "+ Add Folder"; color: Theme.accent-color; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                    }
+
+                                    if root.cfg-local-folders.length == 0 : Text {
+                                        text: "Add folders to include in your local library.";
+                                        color: Theme.border-color.with-alpha(0.55);
                                         font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    for folder[idx] in root.cfg-local-folders : Rectangle {
+                                        height: 32px;
+                                        border-radius: 8px;
+                                        background: Theme.border-color.with-alpha(0.06);
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 4px;
+                                            spacing: 6px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: folder;
+                                                color: Theme.border-color.with-alpha(0.8);
+                                                font-size: 11.5px;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                            GlassButton {
+                                                width: 24px; height: 24px; border-radius: 6px;
+                                                y: (parent.height - self.height) / 2;
+                                                accessible-label: "Remove local folder";
+                                                clicked => { root.settings-remove-local-folder(idx); }
+                                                Text { text: "×"; color: #FB7185; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Startup Prefetch Count Stepper
+                                HorizontalLayout {
+                                    height: 28px;
+                                    spacing: 8px;
+                                    Text {
+                                        width: 96px;
+                                        text: "Prefetch Tracks";
+                                        color: Theme.border-color.with-alpha(0.75);
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                    GlassButton {
+                                        width: 30px; height: 26px; border-radius: 7px;
+                                        enabled: root.cfg-prefetch-count > 0;
+                                        clicked => { root.cfg-prefetch-count = max(0, root.cfg-prefetch-count - 1); }
+                                        Text { text: "-"; color: #FFFFFF; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    Text {
+                                        width: 28px;
+                                        text: root.cfg-prefetch-count;
+                                        color: #FFFFFF;
+                                        font-size: 13px;
                                         font-weight: 600;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
+                                    GlassButton {
+                                        width: 30px; height: 26px; border-radius: 7px;
+                                        enabled: root.cfg-prefetch-count < 10;
+                                        clicked => { root.cfg-prefetch-count = min(10, root.cfg-prefetch-count + 1); }
+                                        Text { text: "+"; color: #FFFFFF; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
                                 }
-                            }
-                            Text {
-                                height: 16px;
-                                text: root.updater-status-text;
-                                color: Theme.border-color.with-alpha(0.75);
-                                font-size: 11px;
-                                overflow: elide;
+
+                                // Discord Rich Presence
+                                VerticalLayout {
+                                    spacing: 4px;
+
+                                    Text {
+                                        height: 16px;
+                                        text: "Discord Rich Presence";
+                                        color: #FFFFFF;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                    HorizontalLayout {
+                                        height: 24px;
+                                        spacing: 6px;
+                                        CheckBox {
+                                            horizontal-stretch: 1;
+                                            height: 24px;
+                                            text: "Enable Discord RPC";
+                                            checked <=> root.cfg-discord-rpc;
+                                        }
+                                        Rectangle {
+                                            width: 6px; height: 6px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 3px;
+                                            background: root.cfg-discord-rpc-status == 2 ? #4ADE80
+                                                      : root.cfg-discord-rpc-status == 1 ? #FBBF24
+                                                      : Theme.border-color.with-alpha(0.4);
+                                        }
+                                        Text {
+                                            width: 80px;
+                                            text: root.cfg-discord-rpc-status == 2 ? "Connected"
+                                                : root.cfg-discord-rpc-status == 1 ? "Waiting"
+                                                : "Off";
+                                            color: Theme.border-color.with-alpha(0.75);
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    CheckBox {
+                                        height: 24px;
+                                        text: "Show Playing Song";
+                                        checked <=> root.cfg-discord-rpc-show-song;
+                                        enabled: root.cfg-discord-rpc;
+                                        opacity: root.cfg-discord-rpc ? 1.0 : 0.45;
+                                    }
+                                    HorizontalLayout {
+                                        height: 28px;
+                                        spacing: 8px;
+                                        Text {
+                                            width: 96px;
+                                            text: "Discord App ID";
+                                            color: Theme.border-color.with-alpha(0.75);
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: 8px;
+                                            clip: true;
+                                            background: Theme.border-color.with-alpha(0.08);
+                                            border-width: 1px;
+                                            border-color: Theme.border-color.with-alpha(0.16);
+                                            TextInput {
+                                                x: 8px;
+                                                width: parent.width - 16px;
+                                                height: parent.height;
+                                                text <=> root.cfg-discord-client-id;
+                                                color: #FFFFFF;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                single-line: true;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Updates
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        height: 28px;
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: "Updates " + root.updater-current-version;
+                                            color: #FFFFFF;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        GlassButton {
+                                            width: 132px; height: 28px; border-radius: 8px;
+                                            enabled: !root.updater-checking;
+                                            clicked => { root.check-updates(); }
+                                            Text {
+                                                text: "Check for Updates";
+                                                color: Theme.border-color.with-alpha(root.updater-checking ? 0.4 : 1.0);
+                                                font-size: 11.5px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        if root.updater-has-update : GlassButton {
+                                            width: 130px; height: 28px; border-radius: 8px;
+                                            active: true;
+                                            clicked => { root.apply-update(); }
+                                            Text {
+                                                text: "Update & Restart";
+                                                color: Theme.accent-color;
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        height: 16px;
+                                        text: root.updater-status-text;
+                                        color: Theme.border-color.with-alpha(0.75);
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
                             }
                         }
 
@@ -2296,7 +2889,7 @@ export component AppWindow inherits Window {
             // =================================================================
             // Lightweight Glass Overlay: TikTok Sound Import Modal
             // =================================================================
-            if root.show-tiktok-modal : Rectangle {
+            if !root.mini-mode && root.show-tiktok-modal : Rectangle {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.35);
 
@@ -2494,7 +3087,7 @@ export component AppWindow inherits Window {
             }
 
             // Lightweight Glass Overlay: Confirm Local Track Deletion
-            if root.show-delete-modal : Rectangle {
+            if !root.mini-mode && root.show-delete-modal : Rectangle {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.35);
 
@@ -2574,6 +3167,178 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+            // Compact mini pill shares the unified glass shell.
+            if root.mini-mode : Rectangle {
+                width: 100%;
+                height: 100%;
+                background: transparent;
+
+                TouchArea {
+                    pointer-event(ev) => {
+                        if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                            root.drag-window();
+                        }
+                    }
+                }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 6px;
+
+                Rectangle {
+                    width: 48px; height: 48px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 12px;
+                    clip: true;
+                    background: Theme.border-color.with-alpha(0.08);
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.16);
+
+                    if root.current-has-art : Image {
+                        width: 100%; height: 100%;
+                        source: root.current-art;
+                        image-fit: cover;
+                    }
+                    if !root.current-has-art : Path {
+                        width: 22px; height: 22px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                        fill: Theme.border-color.with-alpha(0.45);
+                        commands: "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z";
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 3px;
+                    Text {
+                        text: root.current-title;
+                        horizontal-alignment: root.current-is-rtl ? right : left;
+                        color: #FFFFFF;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.current-artist;
+                        horizontal-alignment: root.current-is-rtl ? right : left;
+                        color: Theme.border-color.with-alpha(0.65);
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+
+                TouchArea {
+                    width: 26px; height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Previous track";
+                    clicked => { root.prev-track(); }
+                    Path {
+                        width: 15px; height: 15px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                        fill: parent.has-hover ? Theme.accent-color : #FFFFFF;
+                        commands: "M6 6h2v12H6zm3.5 6l8.5 6V6z";
+                    }
+                }
+                TouchArea {
+                    width: 34px; height: 34px;
+                    y: (parent.height - self.height) / 2;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: root.is-playing ? "Pause" : "Play";
+                    clicked => { root.play-pause(); }
+                    Rectangle {
+                        width: 100%; height: 100%;
+                        border-radius: 17px;
+                        background: parent.pressed ? Theme.border-color.with-alpha(0.22)
+                                  : parent.has-hover ? Theme.border-color.with-alpha(0.15)
+                                  : Theme.border-color.with-alpha(0.10);
+                        border-width: 1px;
+                        border-color: Theme.accent-color.with-alpha(0.55);
+                    }
+                    Path {
+                        width: 18px; height: 18px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                        fill: Theme.accent-color;
+                        commands: root.is-playing
+                            ? "M6 19h4V5H6v14zm8-14v14h4V5h-4z"
+                            : "M8 5v14l11-7z";
+                    }
+                }
+                TouchArea {
+                    width: 26px; height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Next track";
+                    clicked => { root.next-track(); }
+                    Path {
+                        width: 15px; height: 15px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                        fill: parent.has-hover ? Theme.accent-color : #FFFFFF;
+                        commands: "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z";
+                    }
+                }
+                TouchArea {
+                    width: 24px; height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Expand player";
+                    clicked => { root.toggle-mini-mode(); }
+                    Path {
+                        width: 13px; height: 13px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                        fill: parent.has-hover ? Theme.accent-color : Theme.border-color.with-alpha(0.8);
+                        commands: "M4 4h7v2H6v5H4V4zm9 0h7v7h-2V6h-5V4zM4 13h2v5h5v2H4v-7zm14 0h2v7h-7v-2h5v-5z";
+                    }
+                }
+                TouchArea {
+                    width: 24px; height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Close player";
+                    clicked => { root.close-window(); }
+                    Path {
+                        width: 12px; height: 12px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                        fill: parent.has-hover ? #FB7185 : Theme.border-color.with-alpha(0.8);
+                        commands: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
+                    }
+                }
+            }
+
+            Rectangle {
+                x: 16px;
+                y: parent.height - 3.5px;
+                width: parent.width - 32px;
+                height: 2.5px;
+                border-radius: 1.25px;
+                background: Theme.border-color.with-alpha(0.12);
+                Rectangle {
+                    height: 100%;
+                    width: parent.width * (root.duration-sec > 0 ? clamp(root.position-sec / root.duration-sec, 0.0, 1.0) : 0.0);
+                    border-radius: 1.25px;
+                    background: Theme.accent-color;
+                }
+            }
         }
+    }
     }
 }
