@@ -363,26 +363,28 @@ class LocalMetadataStore(private val dir: File) {
         )
     }
 
-    fun importCoverImage(context: Context, trackId: String, sourceUri: Uri): String? = try {
-        if (!coversDir.exists() && !coversDir.mkdirs()) return null
-        val fileName = MessageDigest.getInstance("SHA-256")
-            .digest(trackId.toByteArray(Charsets.UTF_8))
-            .joinToString("") { it.toUByte().toString(16).padStart(2, '0') } + ".img"
-        val destination = File(coversDir, fileName)
-        context.contentResolver.openInputStream(sourceUri)?.use { source ->
-            val atomic = AtomicFile(destination)
-            val output = atomic.startWrite()
-            try {
-                source.copyTo(output)
-                atomic.finishWrite(output)
-                destination.absolutePath
-            } catch (e: Exception) {
-                atomic.failWrite(output)
-                throw e
+    fun importCoverImage(context: Context, trackId: String, sourceUri: Uri): String? {
+        return try {
+            if (!coversDir.exists() && !coversDir.mkdirs()) return null
+            val fileName = MessageDigest.getInstance("SHA-256")
+                .digest(trackId.toByteArray(Charsets.UTF_8))
+                .joinToString("") { it.toUByte().toString(16).padStart(2, '0') } + ".img"
+            val destination = File(coversDir, fileName)
+            context.contentResolver.openInputStream(sourceUri)?.use { source ->
+                val atomic = AtomicFile(destination)
+                val output = atomic.startWrite()
+                try {
+                    source.copyTo(output)
+                    atomic.finishWrite(output)
+                    destination.absolutePath
+                } catch (e: Exception) {
+                    atomic.failWrite(output)
+                    throw e
+                }
             }
+        } catch (_: Exception) {
+            null
         }
-    } catch (_: Exception) {
-        null
     }
 
     private fun writeAll(overrides: Map<String, LocalMetadataOverride>) {
