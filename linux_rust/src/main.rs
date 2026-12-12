@@ -1,6 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod art;
+mod audio_engine;
+mod audio_ffmpeg;
+mod audio_miniaudio;
 mod cache;
 mod config;
 mod discord_rpc;
@@ -10,7 +13,6 @@ mod local_tags;
 mod lyrics;
 mod mp4_extract;
 mod mpris;
-mod mpv_ffi;
 mod playlist_share;
 mod qr;
 mod remote;
@@ -38,9 +40,9 @@ use slint::{
 use slint::winit_030::WinitWindowAccessor;
 
 use crate::art::{ArtManager, ArtResult};
+use crate::audio_engine::{AudioEngine, AudioUpdate};
 use crate::cache::TrackCache;
 use crate::config::{parse_hex_rgb, AppConfig, BackgroundMode, ConfigWatcher};
-use crate::mpv_ffi::{AudioEngine, MpvUpdate};
 use crate::playlist_share::ExtractedPlaylist;
 use crate::search::{SearchEvent, SearchManager};
 use crate::storage::{AddTrackStatus, Storage};
@@ -1342,9 +1344,9 @@ fn main() {
     let mut loaded_wallpaper_path = String::new();
     apply_theme(&ui, &config, None, &mut loaded_wallpaper_path);
 
-    let weak_mpv = ui.as_weak();
+    let weak_audio = ui.as_weak();
     let mut audio = AudioEngine::new(move || {
-        let weak = weak_mpv.clone();
+        let weak = weak_audio.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
@@ -1352,7 +1354,7 @@ fn main() {
                 let updates = state.audio.drain_events();
                 for upd in updates {
                     match upd {
-                        MpvUpdate::Position(pos) => {
+                        AudioUpdate::Position(pos) => {
                             update_playback_position(&ui, pos);
                             if let Ok(mut st) = state.remote_status.lock() {
                                 st.position = pos;
@@ -1373,7 +1375,7 @@ fn main() {
                                 }
                             }
                         }
-                        MpvUpdate::Duration(dur) => {
+                        AudioUpdate::Duration(dur) => {
                             ui.set_duration_sec(dur.max(1.0) as f32);
                             ui.set_duration_str(format_duration(dur as i32).into());
                             if let Some(track) = state.current_track.as_mut() {
@@ -1381,12 +1383,12 @@ fn main() {
                                 sync_external_media_state(&state);
                             }
                         }
-                        MpvUpdate::PlayState(playing) => {
+                        AudioUpdate::PlayState(playing) => {
                             ui.set_is_playing(playing);
                             sync_external_media_state(&state);
                         }
-                        MpvUpdate::Paused => sync_external_media_state(&state),
-                        MpvUpdate::TrackFinished => {
+                        AudioUpdate::Paused => sync_external_media_state(&state),
+                        AudioUpdate::TrackFinished => {
                             let mode = state.audio.repeat_mode;
                             let queue_len = state.queue.len();
                             let current = state
@@ -1414,7 +1416,7 @@ fn main() {
                                 }
                             }
                         }
-                        MpvUpdate::Error(msg) => {
+                        AudioUpdate::Error(msg) => {
                             if let Some(fallback) = state.fallback_url.take() {
                                 // Cached direct stream expired; clear it and play original webpage URL.
                                 if let Some(cur) = state.current_track.clone() {
@@ -1426,7 +1428,7 @@ fn main() {
                                 set_status(&ui, &format!("Playback error: {msg}"), true);
                             }
                         }
-                        MpvUpdate::Shutdown => {
+                        AudioUpdate::Shutdown => {
                             ui.set_is_playing(false);
                             sync_external_media_state(&state);
                         }
@@ -1435,7 +1437,7 @@ fn main() {
             });
         });
     })
-    .expect("Failed to initialize libmpv");
+    .expect("Failed to initialize audio engine");
 
     let initial_vol = config::volume_to_mpv(config::load_volume());
     audio.set_volume(initial_vol);

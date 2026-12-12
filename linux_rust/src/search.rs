@@ -1461,6 +1461,14 @@ pub fn resolve_stream_url_cancellable(
     url: &str,
     active_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<String, String> {
+    resolve_stream_url_with_generation(url, active_pid, None)
+}
+
+pub(crate) fn resolve_stream_url_with_generation(
+    url: &str,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    generation: Option<(&AtomicU64, u64)>,
+) -> Result<String, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("Empty track URL".to_string());
@@ -1468,29 +1476,21 @@ pub fn resolve_stream_url_cancellable(
 
     let mut cmd = Command::new("yt-dlp");
     hide_window(&mut cmd);
-    let child = cmd
-        .args([
-            "-g",
-            "--no-playlist",
-            "--no-warnings",
-            "--socket-timeout",
-            "8",
-            trimmed,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
-
-    if let Ok(mut guard) = active_pid.lock() {
-        *guard = Some(child.id());
-    }
-    let output = child.wait_with_output();
-    if let Ok(mut guard) = active_pid.lock() {
-        *guard = None;
-    }
-    let output = output.map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
+    cmd.args([
+        "-g",
+        "-f",
+        "bestaudio/best",
+        "--no-playlist",
+        "--no-warnings",
+        "--socket-timeout",
+        "8",
+        trimmed,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let output = crate::audio_ffmpeg::output_cancellable(&mut cmd, active_pid, generation)
+        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1517,6 +1517,8 @@ pub fn resolve_stream_url(url: &str) -> Result<String, String> {
     let output = cmd
         .args([
             "-g",
+            "-f",
+            "bestaudio/best",
             "--no-playlist",
             "--no-warnings",
             "--socket-timeout",
