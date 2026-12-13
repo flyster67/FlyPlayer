@@ -40,6 +40,150 @@ impl BackgroundMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontScale {
+    Compact = 0,
+    Normal = 1,
+    Large = 2,
+}
+
+impl Default for FontScale {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl FontScale {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            "large" => Self::Large,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Normal => "normal",
+            Self::Large => "large",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            0 => Self::Compact,
+            2 => Self::Large,
+            _ => Self::Normal,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn factor(&self) -> f32 {
+        match self {
+            Self::Compact => 0.90,
+            Self::Normal => 1.0,
+            Self::Large => 1.12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiDensity {
+    Compact = 0,
+    Normal = 1,
+}
+
+impl Default for UiDensity {
+    fn default() -> Self {
+        Self::Compact
+    }
+}
+
+impl UiDensity {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "normal" => Self::Normal,
+            _ => Self::Compact,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Normal => "normal",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Normal,
+            _ => Self::Compact,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_compact(&self) -> bool {
+        *self == Self::Compact
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlassThemePreset {
+    pub name: &'static str,
+    pub accent_hex: &'static str,
+    pub bg_hex: &'static str,
+    pub card_hex: &'static str,
+    pub border_hex: &'static str,
+}
+
+pub const GLASS_THEME_PRESETS: [GlassThemePreset; 6] = [
+    GlassThemePreset {
+        name: "Ice",
+        accent_hex: "#38BDF8",
+        bg_hex: "#0E111A",
+        card_hex: "#161B28",
+        border_hex: "#FFFFFF",
+    },
+    GlassThemePreset {
+        name: "Violet",
+        accent_hex: "#A78BFA",
+        bg_hex: "#120F1F",
+        card_hex: "#1C1730",
+        border_hex: "#EDE9FE",
+    },
+    GlassThemePreset {
+        name: "Emerald",
+        accent_hex: "#34D399",
+        bg_hex: "#0B1715",
+        card_hex: "#122622",
+        border_hex: "#D1FAE5",
+    },
+    GlassThemePreset {
+        name: "Amber",
+        accent_hex: "#FBBF24",
+        bg_hex: "#19130B",
+        card_hex: "#261D11",
+        border_hex: "#FEF3C7",
+    },
+    GlassThemePreset {
+        name: "Rose",
+        accent_hex: "#FB7185",
+        bg_hex: "#1B0F15",
+        card_hex: "#2A1620",
+        border_hex: "#FFE4E6",
+    },
+    GlassThemePreset {
+        name: "Crimson",
+        accent_hex: "#EF4444",
+        bg_hex: "#1A0C0E",
+        card_hex: "#291316",
+        border_hex: "#FEE2E2",
+    },
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub opacity: f32,
@@ -49,6 +193,10 @@ pub struct AppConfig {
     pub card_hex: String,
     pub border_hex: String,
     pub accent_hex: String,
+    pub font_family: String,
+    pub font_scale: FontScale,
+    pub ui_density: UiDensity,
+    pub start_on_home: bool,
     pub frosted_grain: f32,
     pub startup_prefetch_count: usize,
     pub tiktok_dir: String,
@@ -63,14 +211,19 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let ice = GLASS_THEME_PRESETS[0];
         Self {
             opacity: 0.72,
             background_mode: BackgroundMode::Transparent,
             wallpaper_path: String::new(),
-            bg_hex: "#0E111A".into(),
-            card_hex: "#161B28".into(),
-            border_hex: "#FFFFFF".into(),
-            accent_hex: "#38BDF8".into(),
+            bg_hex: ice.bg_hex.into(),
+            card_hex: ice.card_hex.into(),
+            border_hex: ice.border_hex.into(),
+            accent_hex: ice.accent_hex.into(),
+            font_family: String::new(),
+            font_scale: FontScale::default(),
+            ui_density: UiDensity::default(),
+            start_on_home: true,
             frosted_grain: 0.04,
             startup_prefetch_count: 3,
             tiktok_dir: String::new(),
@@ -123,6 +276,12 @@ impl AppConfig {
              frosted_grain = {}\n\
              startup_prefetch_count = {}\n\
              \n\
+             # Font family (empty = default), scale (compact, normal, large) and density (compact, normal)\n\
+             font_family = {}\n\
+             font_scale = {}\n\
+             ui_density = {}\n\
+             start_on_home = {}\n\
+             \n\
              # TikTok download directory (empty = $XDG_DATA_HOME/flyplayer/tiktok)\n\
              tiktok_dir = {}\n\
              # Fallback resolver API used when yt-dlp fails\n\
@@ -149,6 +308,10 @@ impl AppConfig {
             config.accent_hex,
             config.frosted_grain,
             config.startup_prefetch_count,
+            config.font_family,
+            config.font_scale.as_str(),
+            config.ui_density.as_str(),
+            config.start_on_home,
             config.tiktok_dir,
             config.tiktok_fallback_api,
             config.discord_rpc,
@@ -171,6 +334,8 @@ impl AppConfig {
     }
 
     pub fn clamp(&mut self) {
+        self.accent_hex = normalize_hex_color(&self.accent_hex, "#38BDF8");
+        self.font_family = self.font_family.trim().to_string();
         self.opacity = if self.opacity.is_finite() {
             self.opacity.clamp(0.0, 1.0)
         } else {
@@ -244,6 +409,20 @@ impl AppConfig {
             .unwrap_or_else(|| PathBuf::from(".local/share"));
         base.join("flyplayer/tiktok")
     }
+}
+
+pub fn is_valid_hex_color(input: &str) -> bool {
+    let input = input.trim();
+    let digits = input.strip_prefix('#').unwrap_or(input);
+    digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn normalize_hex_color(input: &str, fallback: &str) -> String {
+    if !is_valid_hex_color(input) {
+        return fallback.to_string();
+    }
+    let digits = input.trim().trim_start_matches('#');
+    format!("#{}", digits.to_ascii_uppercase())
 }
 
 /// Parses `#RRGGBB` (the `#` is optional). Invalid input falls back to black.
@@ -420,6 +599,14 @@ fn load_from(path: &Path) -> io::Result<AppConfig> {
             "card_hex" => config.card_hex = value.into(),
             "border_hex" => config.border_hex = value.into(),
             "accent_hex" => config.accent_hex = value.into(),
+            "font_family" => config.font_family = value.into(),
+            "font_scale" => config.font_scale = FontScale::from_str_lossy(value),
+            "ui_density" => config.ui_density = UiDensity::from_str_lossy(value),
+            "start_on_home" => {
+                if let Ok(v) = value.parse() {
+                    config.start_on_home = v;
+                }
+            }
             "frosted_grain" => {
                 if let Ok(v) = value.parse() {
                     config.frosted_grain = v;
@@ -508,6 +695,96 @@ mod tests {
         let dir = env::temp_dir().join(format!("flyplayer-config-{name}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn font_scale_and_density_choices() {
+        for (index, name, factor) in [(0, "compact", 0.90), (1, "normal", 1.0), (2, "large", 1.12)]
+        {
+            let scale = FontScale::from_index(index);
+            assert_eq!(scale.as_str(), name);
+            assert_eq!(scale.factor(), factor);
+            assert_eq!(FontScale::from_str_lossy(name), scale);
+        }
+        for (index, name) in [(0, "compact"), (1, "normal")] {
+            let density = UiDensity::from_index(index);
+            assert_eq!(density.as_str(), name);
+            assert_eq!(density.is_compact(), index == 0);
+            assert_eq!(UiDensity::from_str_lossy(name), density);
+        }
+        assert_eq!(FontScale::from_index(-1), FontScale::Normal);
+        assert_eq!(UiDensity::from_index(2), UiDensity::Compact);
+        assert_eq!(FontScale::from_str_lossy("unknown"), FontScale::Normal);
+        assert_eq!(UiDensity::from_str_lossy("unknown"), UiDensity::Compact);
+    }
+
+    #[test]
+    fn appearance_keys_and_legacy_defaults() {
+        let dir = temp_dir("appearance");
+        let path = dir.join("config.config");
+        fs::write(&path, "opacity = 0.4\nlocal_folder = /music\n").unwrap();
+        let legacy = load_from(&path).unwrap();
+        assert_eq!(legacy.opacity, 0.4);
+        assert_eq!(legacy.local_folders, ["/music"]);
+        assert_eq!(legacy.font_family, "");
+        assert_eq!(legacy.font_scale, FontScale::Normal);
+        assert_eq!(legacy.ui_density, UiDensity::Compact);
+        assert!(legacy.start_on_home);
+        assert_eq!(legacy.accent_hex, "#38BDF8");
+
+        fs::write(
+            &path,
+            "font_family = Noto Sans  \nfont_scale = LARGE\nui_density = Normal\n\
+             start_on_home = false\naccent_hex = a0b1c2\n",
+        )
+        .unwrap();
+        let config = load_from(&path).unwrap();
+        assert_eq!(config.font_family, "Noto Sans");
+        assert_eq!(config.font_scale, FontScale::Large);
+        assert_eq!(config.ui_density, UiDensity::Normal);
+        assert!(!config.start_on_home);
+        assert_eq!(config.accent_hex, "#A0B1C2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn accent_validation_and_normalization() {
+        for input in ["#aAbBcC", "aabbcc", "  #AABBCC  "] {
+            assert!(is_valid_hex_color(input));
+            assert_eq!(normalize_hex_color(input, "fallback"), "#AABBCC");
+        }
+        for input in [
+            "", "#abc", "##123456", "1234567", "+12345", "#GGGGGG", "é1234",
+        ] {
+            assert!(!is_valid_hex_color(input));
+            assert_eq!(normalize_hex_color(input, "fallback"), "fallback");
+        }
+        let mut config = AppConfig {
+            accent_hex: "invalid".into(),
+            font_family: "  Noto Sans  ".into(),
+            ..AppConfig::default()
+        };
+        config.clamp();
+        assert_eq!(config.accent_hex, "#38BDF8");
+        assert_eq!(config.font_family, "Noto Sans");
+    }
+
+    #[test]
+    fn glass_theme_presets_have_canonical_colors() {
+        assert_eq!(
+            GLASS_THEME_PRESETS.map(|preset| preset.name),
+            ["Ice", "Violet", "Emerald", "Amber", "Rose", "Crimson"]
+        );
+        for preset in GLASS_THEME_PRESETS {
+            for color in [
+                preset.accent_hex,
+                preset.bg_hex,
+                preset.card_hex,
+                preset.border_hex,
+            ] {
+                assert_eq!(normalize_hex_color(color, ""), color);
+            }
+        }
     }
 
     #[test]
@@ -753,6 +1030,10 @@ mod tests {
             card_hex: "#040506".into(),
             border_hex: "#070809".into(),
             accent_hex: "#0A0B0C".into(),
+            font_family: "Noto Sans".into(),
+            font_scale: FontScale::Compact,
+            ui_density: UiDensity::Normal,
+            start_on_home: false,
             frosted_grain: 0.15,
             startup_prefetch_count: 8,
             tiktok_dir: "/tmp/flyplayer-tiktok".into(),
@@ -872,7 +1153,11 @@ mod tests {
         assert!(!legacy.slider_center_out);
 
         let cfg = AppConfig {
-            local_folders: vec!["/music/one".into(), "/music/two".into(), "/music/one".into()],
+            local_folders: vec![
+                "/music/one".into(),
+                "/music/two".into(),
+                "/music/one".into(),
+            ],
             slider_center_out: true,
             ..AppConfig::default()
         };

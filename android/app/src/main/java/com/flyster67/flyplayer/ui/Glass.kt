@@ -47,6 +47,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +70,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
@@ -76,8 +78,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
+import com.flyster67.flyplayer.data.FontChoice
 import com.flyster67.flyplayer.data.Track
+import com.flyster67.flyplayer.data.UiDensity
+import com.flyster67.flyplayer.data.UiSettings
 import com.flyster67.flyplayer.data.isRtlTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -97,22 +103,59 @@ object Fly {
     val PlayIcon = Color(0xFF0B0E17)
 }
 
+data class FlyThemeData(
+    val bg: Color = Fly.Bg,
+    val card: Color = Fly.Card,
+    val border: Color = Fly.Border,
+    val accent: Color = Fly.Accent,
+    val heart: Color = Fly.Heart,
+    val danger: Color = Fly.Danger,
+    val playIcon: Color = Fly.PlayIcon,
+    val opacity: Float = Fly.OPACITY,
+    val fontFamily: FontFamily = FontFamily.Default,
+    val fontScale: Float = 1.0f,
+    val uiDensity: UiDensity = UiDensity.Normal,
+)
+
+fun UiSettings.toFlyThemeData(): FlyThemeData = FlyThemeData(
+    bg = Color(android.graphics.Color.parseColor(themePreset.bgHex)),
+    card = Color(android.graphics.Color.parseColor(themePreset.cardHex)),
+    border = Color(android.graphics.Color.parseColor(themePreset.borderHex)),
+    accent = Color(android.graphics.Color.parseColor(effectiveAccentHex())),
+    fontFamily = when (fontChoice) {
+        FontChoice.System -> FontFamily.Default
+        FontChoice.Sans -> FontFamily.SansSerif
+        FontChoice.Serif -> FontFamily.Serif
+        FontChoice.Mono -> FontFamily.Monospace
+    },
+    fontScale = fontScale.multiplier,
+    uiDensity = uiDensity,
+)
+
+val LocalFlyTheme = staticCompositionLocalOf { FlyThemeData() }
+
+fun TextUnit.scaled(scale: Float): TextUnit = (this.value * scale).sp
 fun Color.a(alpha: Float) = copy(alpha = alpha)
 
 /** 135deg specular rim used on every desktop glass card. */
-fun rimBrush(start: Float, middle: Float, end: Float) = Brush.linearGradient(
-    0f to Fly.Border.a(start),
-    0.6f to Fly.Border.a(middle),
-    1f to Fly.Border.a(end),
+fun rimBrush(start: Float, middle: Float, end: Float, border: Color = Fly.Border) = Brush.linearGradient(
+    0f to border.a(start),
+    0.6f to border.a(middle),
+    1f to border.a(end),
     start = Offset.Zero,
     end = Offset.Infinite,
 )
 
-fun Modifier.glassCard(radius: Dp = 16.dp, fillAlpha: Float = maxOf(Fly.OPACITY * 0.58f, 0.14f)): Modifier {
+@Composable
+fun Modifier.glassCard(
+    radius: Dp = 16.dp,
+    fillAlpha: Float = maxOf(LocalFlyTheme.current.opacity * 0.58f, 0.14f),
+): Modifier {
+    val theme = LocalFlyTheme.current
     val shape = RoundedCornerShape(radius)
     return clip(shape)
-        .background(Fly.Card.a(fillAlpha))
-        .border(1.dp, rimBrush(0.20f, 0.05f, 0.12f), shape)
+        .background(theme.card.a(fillAlpha))
+        .border(1.dp, rimBrush(0.20f, 0.05f, 0.12f, theme.border), shape)
 }
 
 @Composable
@@ -125,21 +168,22 @@ fun GlassButton(
     contentDescription: String? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val theme = LocalFlyTheme.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val fill = when {
-        !enabled -> Fly.Border.a(0.03f)
-        pressed -> Fly.Border.a(0.20f)
-        active -> Fly.Border.a(0.11f)
-        else -> Fly.Border.a(0.06f)
+    val fillAlpha = when {
+        !enabled -> 0.03f
+        pressed -> 0.20f
+        active -> 0.11f
+        else -> 0.06f
     }
     Box(
         modifier
             // Desktop buttons are 22-38px; keep the look but give fingers a 48dp target.
             .minimumInteractiveComponentSize()
             .clip(shape)
-            .background(fill)
-            .border(1.dp, if (active) Fly.Accent.a(0.55f) else Fly.Border.a(0.11f), shape)
+            .background(theme.border.a(fillAlpha))
+            .border(1.dp, if (active) theme.accent.a(0.55f) else theme.border.a(0.11f), shape)
             .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics {
                 if (contentDescription != null) {
@@ -153,7 +197,12 @@ fun GlassButton(
 
 @Composable
 fun GlassText(text: String, color: Color = Color.White, size: TextUnit = 11.5.sp, weight: FontWeight = FontWeight.Medium) {
-    Text(text, color = color, fontSize = size, fontWeight = weight, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 10.dp))
+    val theme = LocalFlyTheme.current
+    Text(
+        text, color = color, fontSize = size.scaled(theme.fontScale), fontFamily = theme.fontFamily,
+        fontWeight = weight, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(horizontal = if (theme.uiDensity == UiDensity.Compact) 8.dp else 10.dp),
+    )
 }
 
 /** Desktop HairlineSlider: 4dp groove, accent fill, small white thumb; reports drag and release. */
@@ -165,6 +214,7 @@ fun HairlineSlider(
     modifier: Modifier = Modifier,
     label: String,
 ) {
+    val theme = LocalFlyTheme.current
     var pressed by remember { mutableStateOf(false) }
     Box(
         modifier
@@ -202,8 +252,8 @@ fun HairlineSlider(
         contentAlignment = Alignment.CenterStart,
     ) {
         val fraction = value.coerceIn(0f, 1f)
-        Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(Fly.Border.a(0.14f))) {
-            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(Fly.Accent))
+        Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(theme.border.a(0.14f))) {
+            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(theme.accent))
         }
         val thumb = if (pressed) 13.dp else 9.dp
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -213,7 +263,7 @@ fun HairlineSlider(
                     .size(thumb)
                     .clip(CircleShape)
                     .background(Color.White)
-                    .border(1.dp, Fly.Accent, CircleShape)
+                    .border(1.dp, theme.accent, CircleShape)
             )
         }
     }
@@ -221,25 +271,27 @@ fun HairlineSlider(
 
 @Composable
 fun ArtBox(art: ImageBitmap?, size: Dp, radius: Dp, iconSize: Dp, iconAlpha: Float) {
+    val theme = LocalFlyTheme.current
     val shape = RoundedCornerShape(radius)
     Box(
-        Modifier.size(size).clip(shape).background(Fly.Border.a(0.08f)).border(1.dp, Fly.Border.a(0.12f), shape),
+        Modifier.size(size).clip(shape).background(theme.border.a(0.08f)).border(1.dp, theme.border.a(0.12f), shape),
         contentAlignment = Alignment.Center,
     ) {
         if (art != null) {
             Image(art, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         } else {
-            Icon(NoteIcon, contentDescription = null, tint = Fly.Border.a(iconAlpha), modifier = Modifier.size(iconSize))
+            Icon(NoteIcon, contentDescription = null, tint = theme.border.a(iconAlpha), modifier = Modifier.size(iconSize))
         }
     }
 }
 
 @Composable
 fun HeartIcon(favorite: Boolean, size: Dp, idleAlpha: Float) {
+    val theme = LocalFlyTheme.current
     Icon(
         if (favorite) HeartFilledIcon else HeartOutlineIcon,
         contentDescription = if (favorite) "Remove from favorites" else "Add to favorites",
-        tint = if (favorite) Fly.Heart else Fly.Border.a(idleAlpha),
+        tint = if (favorite) theme.heart else theme.border.a(idleAlpha),
         modifier = Modifier.size(size),
     )
 }
@@ -255,57 +307,71 @@ fun TrackRow(
     onLongPress: () -> Unit,
     onFavorite: () -> Unit,
     onRemove: (() -> Unit)? = null,
-    height: Dp = 58.dp,
+    height: Dp = Dp.Unspecified,
     onQueue: (() -> Unit)? = null,
     onEdit: (() -> Unit)? = null,
 ) {
+    val theme = LocalFlyTheme.current
+    val compact = theme.uiDensity == UiDensity.Compact
+    val rowHeight = when {
+        height.isSpecified -> height
+        compact -> 50.dp
+        else -> 58.dp
+    }
+    val inset = if (compact) 8.dp else 10.dp
     val shape = RoundedCornerShape(11.dp)
     val rtl = isRtlTrack(track.title, track.artist)
     val textAlign = if (rtl) TextAlign.End else TextAlign.Start
-    val textStyle = LocalTextStyle.current.copy(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr)
+    val textStyle = LocalTextStyle.current.copy(
+        fontFamily = theme.fontFamily,
+        textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr,
+    )
     Box(
         Modifier
             .fillMaxWidth()
-            .height(height)
+            .height(rowHeight)
             .padding(2.dp)
             .clip(shape)
-            .background(if (isPlaying) Fly.Accent.a(0.18f) else Color.Transparent)
-            .border(1.dp, if (isPlaying) Fly.Accent.a(0.50f) else Color.Transparent, shape)
+            .background(if (isPlaying) theme.accent.a(0.18f) else Color.Transparent)
+            .border(1.dp, if (isPlaying) theme.accent.a(0.50f) else Color.Transparent, shape)
             .combinedClickable(onClick = onPlay, onLongClick = onLongPress, onLongClickLabel = "Add to playlist"),
     ) {
         if (isPlaying) {
-            Box(Modifier.padding(start = 3.dp, top = 11.dp, bottom = 11.dp).width(3.dp).fillMaxHeight().clip(RoundedCornerShape(1.5.dp)).background(Fly.Accent))
+            Box(Modifier.padding(start = 3.dp, top = 11.dp, bottom = 11.dp).width(3.dp).fillMaxHeight().clip(RoundedCornerShape(1.5.dp)).background(theme.accent))
         }
-        Row(Modifier.fillMaxSize().padding(start = 10.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            ArtBox(rememberArt(track.artUrl), 42.dp, 8.dp, 16.dp, 0.38f)
-            Column(Modifier.weight(1f).padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(Modifier.fillMaxSize().padding(start = inset, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            ArtBox(rememberArt(track.artUrl), if (compact) 36.dp else 42.dp, 8.dp, 16.dp, 0.38f)
+            Column(Modifier.weight(1f).padding(horizontal = inset), verticalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 2.dp)) {
                 Text(
-                    track.title, color = if (isPlaying) Fly.Accent else Color.White, fontSize = 13.sp,
+                    track.title, color = if (isPlaying) theme.accent else Color.White, fontSize = 13.sp.scaled(theme.fontScale),
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     textAlign = textAlign, style = textStyle, modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    track.artist, color = Fly.Border.a(0.66f), fontSize = 11.5.sp,
+                    track.artist, color = theme.border.a(0.66f), fontSize = 11.5.sp.scaled(theme.fontScale),
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     textAlign = textAlign, style = textStyle, modifier = Modifier.fillMaxWidth(),
                 )
             }
-            Box(Modifier.width(44.dp).height(20.dp).clip(RoundedCornerShape(6.dp)).background(Fly.Border.a(0.06f)), contentAlignment = Alignment.Center) {
-                Text(formatDuration(track.durationSec * 1000L), color = Fly.Border.a(0.75f), fontSize = 11.sp)
+            Box(Modifier.width(44.dp).height(20.dp).clip(RoundedCornerShape(6.dp)).background(theme.border.a(0.06f)), contentAlignment = Alignment.Center) {
+                Text(
+                    formatDuration(track.durationSec * 1000L), color = theme.border.a(0.75f),
+                    fontSize = 11.sp.scaled(theme.fontScale), fontFamily = theme.fontFamily,
+                )
             }
             if (onEdit != null) {
                 Box(Modifier.size(32.dp).clickable(role = Role.Button, onClickLabel = "Edit track", onClick = onEdit), contentAlignment = Alignment.Center) {
-                    Icon(EditIcon, contentDescription = "Edit track", tint = Fly.Border.a(0.45f), modifier = Modifier.size(14.dp))
+                    Icon(EditIcon, contentDescription = "Edit track", tint = theme.border.a(0.45f), modifier = Modifier.size(14.dp))
                 }
             }
             if (onQueue != null) {
                 Box(Modifier.size(32.dp).clickable(role = Role.Button, onClickLabel = "Add to queue", onClick = onQueue), contentAlignment = Alignment.Center) {
-                    Icon(QueueIcon, contentDescription = "Add to queue", tint = Fly.Border.a(0.45f), modifier = Modifier.size(14.dp))
+                    Icon(QueueIcon, contentDescription = "Add to queue", tint = theme.border.a(0.45f), modifier = Modifier.size(14.dp))
                 }
             }
             if (onRemove != null) {
                 Box(Modifier.minimumInteractiveComponentSize().clickable(role = Role.Button, onClickLabel = "Remove from playlist", onClick = onRemove), contentAlignment = Alignment.Center) {
-                    Icon(TrashIcon, contentDescription = "Remove from playlist", tint = Fly.Border.a(0.45f), modifier = Modifier.size(13.dp))
+                    Icon(TrashIcon, contentDescription = "Remove from playlist", tint = theme.border.a(0.45f), modifier = Modifier.size(13.dp))
                 }
             }
             Box(Modifier.minimumInteractiveComponentSize().clickable(role = Role.Button, onClick = onFavorite), contentAlignment = Alignment.Center) {
@@ -318,6 +384,8 @@ fun TrackRow(
 /** Desktop modal: 35% black scrim, glass panel; tap outside or Back closes it. */
 @Composable
 fun GlassModal(onDismiss: () -> Unit, maxWidth: Dp = 320.dp, content: @Composable ColumnScope.() -> Unit) {
+    val theme = LocalFlyTheme.current
+    val compact = theme.uiDensity == UiDensity.Compact
     BackHandler(onBack = onDismiss)
     Box(
         Modifier
@@ -335,12 +403,12 @@ fun GlassModal(onDismiss: () -> Unit, maxWidth: Dp = 320.dp, content: @Composabl
                 .widthIn(max = maxWidth)
                 .fillMaxWidth()
                 .clip(shape)
-                .background(Fly.Bg.a(maxOf(Fly.OPACITY, 0.85f)))
-                .border(1.dp, Fly.Border.a(0.22f), shape)
+                .background(theme.bg.a(maxOf(theme.opacity, 0.85f)))
+                .border(1.dp, theme.border.a(0.22f), shape)
                 // Swallow taps inside the panel so they don't dismiss it.
                 .clickable(remember { MutableInteractionSource() }, indication = null) { }
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(if (compact) 12.dp else 16.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
             content = content,
         )
     }
@@ -348,7 +416,8 @@ fun GlassModal(onDismiss: () -> Unit, maxWidth: Dp = 320.dp, content: @Composabl
 
 @Composable
 fun ModalTitle(text: String) {
-    Text(text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    val theme = LocalFlyTheme.current
+    Text(text, color = Color.White, fontSize = 14.sp.scaled(theme.fontScale), fontFamily = theme.fontFamily, fontWeight = FontWeight.SemiBold)
 }
 
 @Composable
@@ -357,21 +426,29 @@ fun ModalButtons(
     onCancel: () -> Unit,
     confirm: String,
     onConfirm: () -> Unit,
-    confirmColor: Color = Fly.Accent,
+    confirmColor: Color = LocalFlyTheme.current.accent,
     confirmEnabled: Boolean = true,
 ) {
+    val theme = LocalFlyTheme.current
+    val height = if (theme.uiDensity == UiDensity.Compact) 28.dp else 30.dp
+    val fontSize = 12.sp.scaled(theme.fontScale)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        GlassButton(onClick = onCancel, modifier = Modifier.weight(1f).height(30.dp)) {
-            Text(cancel, color = Fly.Border.a(0.75f), fontSize = 12.sp)
+        GlassButton(onClick = onCancel, modifier = Modifier.weight(1f).height(height)) {
+            Text(cancel, color = theme.border.a(0.75f), fontSize = fontSize, fontFamily = theme.fontFamily)
         }
-        GlassButton(onClick = onConfirm, modifier = Modifier.weight(1f).height(30.dp), active = true, enabled = confirmEnabled) {
-            Text(confirm, color = confirmColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        GlassButton(onClick = onConfirm, modifier = Modifier.weight(1f).height(height), active = true, enabled = confirmEnabled) {
+            Text(confirm, color = confirmColor, fontSize = fontSize, fontFamily = theme.fontFamily, fontWeight = FontWeight.SemiBold)
         }
     }
 }
 
 @Composable
-fun IconLabel(icon: ImageVector, tint: Color, size: Dp, description: String? = null) {
+fun IconLabel(
+    icon: ImageVector,
+    tint: Color = if (icon == PlayIcon || icon == PauseIcon) LocalFlyTheme.current.playIcon else LocalFlyTheme.current.border,
+    size: Dp,
+    description: String? = null,
+) {
     Icon(icon, contentDescription = description, tint = tint, modifier = Modifier.size(size))
 }
 
@@ -489,3 +566,5 @@ val EditIcon = svgIcon("M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.
 val ArrowUpIcon = svgIcon("M4 12l1.41 1.41L11 7.83V20h2V7.83l5.59 5.58L20 12l-8-8-8 8z")
 val ArrowDownIcon = svgIcon("M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5.59-5.58L4 12l8 8 8-8z")
 val QrIcon = svgIcon("M3 3h8v8H3zM5 5v4h4V5zM13 3h8v8h-8zM15 5v4h4V5zM3 13h8v8H3zM5 15v4h4v-4zM13 13h3v3h-3zM18 13h3v3h-3zM13 18h3v3h-3zM18 18h3v3h-3z")
+val HomeIcon = svgIcon("M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z")
+val SettingsIcon = svgIcon("M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z")

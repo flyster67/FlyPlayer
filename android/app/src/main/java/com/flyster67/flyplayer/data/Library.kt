@@ -412,3 +412,127 @@ class LocalMetadataStore(private val dir: File) {
         }
     }
 }
+
+enum class FontChoice(val label: String) {
+    System("System"), Sans("Sans"), Serif("Serif"), Mono("Mono")
+}
+
+enum class FontScale(val label: String, val multiplier: Float) {
+    Compact("Compact", 0.90f), Normal("Normal", 1.0f), Large("Large", 1.12f)
+}
+
+enum class UiDensity(val label: String) {
+    Compact("Compact"), Normal("Normal")
+}
+
+enum class GlassThemePreset(
+    val label: String,
+    val accentHex: String,
+    val bgHex: String,
+    val cardHex: String,
+    val borderHex: String = "#FFFFFF",
+) {
+    Ice("Ice", "#38BDF8", "#0E111A", "#161B28", "#FFFFFF"),
+    Violet("Violet", "#A78BFA", "#120F1F", "#1C1730", "#EDE9FE"),
+    Emerald("Emerald", "#34D399", "#0B1715", "#122622", "#D1FAE5"),
+    Amber("Amber", "#FBBF24", "#19130B", "#261D11", "#FEF3C7"),
+    Rose("Rose", "#FB7185", "#1B0F15", "#2A1620", "#FFE4E6"),
+    Crimson("Crimson", "#EF4444", "#1A0C0E", "#291316", "#FEE2E2")
+}
+
+fun normalizeHexColor(input: String, fallback: String): String {
+    val hex = input.trim().removePrefix("#")
+    if (hex.length != 3 && hex.length != 6) return fallback
+    if (hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) return fallback
+    val expanded = if (hex.length == 3) hex.toList().joinToString("") { "$it$it" } else hex
+    return "#${expanded.uppercase()}"
+}
+
+data class UiSettings(
+    val fontChoice: FontChoice = FontChoice.System,
+    val fontScale: FontScale = FontScale.Normal,
+    val uiDensity: UiDensity = UiDensity.Normal,
+    val themePreset: GlassThemePreset = GlassThemePreset.Ice,
+    val customAccentHex: String = "",
+    val startOnHome: Boolean = true,
+) {
+    fun effectiveAccentHex(): String = if (customAccentHex.isNotBlank()) {
+        normalizeHexColor(customAccentHex, themePreset.accentHex)
+    } else {
+        themePreset.accentHex
+    }
+}
+
+class UiSettingsStore(private val file: File) {
+    fun load(): UiSettings = try {
+        val json = AtomicFile(file).openRead().bufferedReader().use { JSONObject(it.readText()) }
+        val defaults = UiSettings()
+        UiSettings(
+            fontChoice = FontChoice.valueOf(json.optString("fontChoice", defaults.fontChoice.name)),
+            fontScale = FontScale.valueOf(json.optString("fontScale", defaults.fontScale.name)),
+            uiDensity = UiDensity.valueOf(json.optString("uiDensity", defaults.uiDensity.name)),
+            themePreset = GlassThemePreset.valueOf(json.optString("themePreset", defaults.themePreset.name)),
+            customAccentHex = json.optString("customAccentHex"),
+            startOnHome = json.optBoolean("startOnHome", defaults.startOnHome),
+        )
+    } catch (_: Exception) {
+        UiSettings()
+    }
+
+    fun save(settings: UiSettings) {
+        val json = JSONObject()
+            .put("fontChoice", settings.fontChoice.name)
+            .put("fontScale", settings.fontScale.name)
+            .put("uiDensity", settings.uiDensity.name)
+            .put("themePreset", settings.themePreset.name)
+            .put("customAccentHex", settings.customAccentHex)
+            .put("startOnHome", settings.startOnHome)
+        file.parentFile?.mkdirs()
+        val atomic = AtomicFile(file)
+        val output = atomic.startWrite()
+        try {
+            output.write(json.toString(2).toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(output)
+        } catch (e: Exception) {
+            atomic.failWrite(output)
+            throw e
+        }
+    }
+}
+
+data class HomeTopSong(val wrapped: WrappedTrack, val track: Track?, val isRtl: Boolean)
+
+data class HomeSummary(
+    val greeting: String,
+    val statsPill: String,
+    val topSongs: List<HomeTopSong>,
+    val jumpBackIn: List<Track>,
+)
+
+fun buildHomeSummary(
+    hourOfDay: Int,
+    wrapped: WrappedSummary,
+    recents: List<Track>,
+    library: List<Track>,
+    favorites: List<Track>,
+    playlists: List<Playlist>,
+): HomeSummary {
+    val candidates = sequenceOf(recents, favorites, library).flatten() + playlists.asSequence().flatMap { it.tracks }
+    return HomeSummary(
+        greeting = when (hourOfDay) {
+            in 5..11 -> "Good morning"
+            in 12..16 -> "Good afternoon"
+            in 17..21 -> "Good evening"
+            else -> "Late night"
+        },
+        statsPill = if (wrapped.totalPlays <= 0L) "No plays yet" else "${wrapped.totalPlays} plays · ${wrapped.formattedTime}",
+        topSongs = wrapped.topTracks.take(6).map { song ->
+            val track = candidates.firstOrNull {
+                it.title.equals(song.title, ignoreCase = true) &&
+                    (song.artist.isBlank() || it.artist.equals(song.artist, ignoreCase = true))
+            }
+            HomeTopSong(song, track, song.isRtl || isRtlTrack(song.title, song.artist))
+        },
+        jumpBackIn = recents.distinctBy { it.id.ifEmpty { it.url } }.take(4),
+    )
+}

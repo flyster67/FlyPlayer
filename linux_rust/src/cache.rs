@@ -214,6 +214,15 @@ impl TrackCache {
         }
     }
 
+    pub fn recent_tracks(&self, limit: usize) -> Vec<Track> {
+        let mut hits: Vec<_> = self.entries.iter().collect();
+        hits.sort_by_key(|e| std::cmp::Reverse((e.last_used_ts, e.play_count)));
+        hits.into_iter()
+            .take(limit)
+            .map(|e| e.track.clone())
+            .collect()
+    }
+
     pub fn recent_mix(&self, source: SourceMode, limit: usize) -> Vec<Track> {
         let mut hits: Vec<&CachedTrack> = self
             .entries
@@ -673,6 +682,22 @@ mod tests {
         assert_eq!(cache.get_fresh_resolved_stream(&song), None);
 
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn recent_tracks_orders_across_sources_and_limits_results() {
+        let mut cache = TrackCache::new_in_dir(PathBuf::new());
+        cache.entries = vec![
+            entry(track("old", SourceMode::YouTube), 100, 10),
+            entry(track("less", SourceMode::SoundCloud), 200, 1),
+            entry(track("more", SourceMode::YouTube), 200, 2),
+            entry(track("newest", SourceMode::Local), 300, 0),
+        ];
+
+        let recent = cache.recent_tracks(3);
+        let ids: Vec<&str> = recent.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["newest", "more", "less"]);
+        assert!(cache.recent_tracks(0).is_empty());
     }
 
     #[test]

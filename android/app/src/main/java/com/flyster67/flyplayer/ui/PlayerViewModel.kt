@@ -26,6 +26,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.flyster67.flyplayer.data.LibraryStore
+import com.flyster67.flyplayer.data.HomeSummary
+import com.flyster67.flyplayer.data.UiSettings
+import com.flyster67.flyplayer.data.UiSettingsStore
+import com.flyster67.flyplayer.data.buildHomeSummary
 import com.flyster67.flyplayer.data.ActivePlayTracker
 import com.flyster67.flyplayer.data.EditableLocalTags
 import com.flyster67.flyplayer.data.LocalMetadataOverride
@@ -60,6 +64,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Desktop tab order. */
 enum class Source(val online: OnlineSource?) {
+    Home(null),
     YouTube(OnlineSource.YouTube),
     SoundCloud(OnlineSource.SoundCloud),
     Local(null),
@@ -74,6 +79,15 @@ class PortSummary(val summary: String, val note: String, val failed: List<String
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private val store = LibraryStore(app.filesDir)
+    private val uiSettingsStore = UiSettingsStore(File(app.filesDir, "ui_settings.json"))
+    var uiSettings by mutableStateOf(uiSettingsStore.load())
+        private set
+
+    fun updateUiSettings(settings: UiSettings) {
+        uiSettings = settings
+        uiSettingsStore.save(settings)
+    }
+
     private val localMetadata = LocalMetadataStore(app.filesDir)
     private val originalLocalTracks = mutableMapOf<String, Track>()
     private val prefs = app.getSharedPreferences("flyplayer", Context.MODE_PRIVATE)
@@ -87,6 +101,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         addAll(store.loadPlaylists().map { it.copy(tracks = applyLocalMetadata(it.tracks)) })
     }
     private val recents = mutableStateListOf<Track>().apply { addAll(store.loadRecents()) }
+    val recentTracks: List<Track> get() = recents.toList()
     val playlistSortModes = mutableStateMapOf<String, PlaylistSortMode>()
 
     var shuffleEnabled by mutableStateOf(false)
@@ -203,8 +218,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
-        // App opens on the YouTube tab showing its recent mix, like desktop startup.
         showRecents()
+        if (uiSettings.startOnHome) setStatus("Home")
         controllerFuture.addListener({
             // Cancelled when the VM clears before connecting, or failed if the service refused.
             val connected = try {
@@ -257,6 +272,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /** Status shown when switching tabs, mirroring the desktop counts. */
     fun onSourceSelected(source: Source, query: String) {
         when (source) {
+            Source.Home -> {
+                loadStats()
+                setStatus("Home")
+            }
             Source.YouTube, Source.SoundCloud -> {
                 online = source.online!!
                 val cached = onlineCache[online]
@@ -512,6 +531,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun shuffleFavorites() = shuffleTracks(favorites.toList())
+
+    fun playPlaylist(playlist: Playlist) {
+        val tracks = playlists.firstOrNull { it.id == playlist.id }?.tracks ?: playlist.tracks
+        if (tracks.isNotEmpty()) play(tracks, 0)
+    }
+
+    fun resumeRecent() {
+        if (recents.isNotEmpty()) play(recents.toList(), 0)
+    }
+
+    fun homeSummary(hourOfDay: Int = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)): HomeSummary =
+        buildHomeSummary(
+            hourOfDay, wrappedSummary ?: WrappedSummary(0L, 0L, "0m", emptyList(), emptyList()),
+            recents.toList(), library, favorites.toList(), playlists.toList(),
+        )
 
     fun shufflePlaylist(playlist: Playlist) = shuffleTracks(playlists.firstOrNull { it.id == playlist.id }?.tracks ?: playlist.tracks)
 

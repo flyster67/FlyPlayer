@@ -12,6 +12,8 @@ Prebuilt APKs are hosted on GitHub Releases rather than tracked in git.
 
 ## Features
 
+- **Compact Home Screen & Keep Legacy Screen:** Quick-launch Home tab with greeting, listening stats summary, recent tracks, and top playlists, plus a **Keep Legacy Screen** toggle in Settings.
+- **Theme Presets, Custom Fonts, Scale & Density:** In-app Settings sheet with Accent & Glass Theme presets, system/custom font picker, font scale (`Normal`/`Large`/`XL`), and **Compact** UI density.
 - Search and play YouTube and SoundCloud tracks, or paste a track link directly into the search box.
 - Browse local music, add folders with **Choose Folder**, and edit local track Title/Artist/Album/Cover metadata.
 - Save Favorites and manage playlists: reorder tracks, sort (`Order`/`Title`/`Artist`/`Time`), prevent duplicates, and live-filter Local, Favorites, and Playlists.

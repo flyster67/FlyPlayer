@@ -8,6 +8,8 @@
 
 ## Key Features
 
+- **Extra-Compact Home Screen:** Quick-launch greeting, recent tracks, top playlists, and listening stats summary on startup, with a **Keep Legacy Screen** toggle (`start_on_home = false`) in Settings.
+- **Custom Fonts, Scale, Presets & Density:** Lazy system font picker (`fonts.rs`), UI font scale (`Normal`/`Large`/`XL`), one-click **Accent** and **Glass Theme Presets**, and a **Compact** UI density mode.
 - True Wayland `Argb8888` transparency with Transparent / Wallpaper / Color modes, a live in-app Settings modal, and a **Mini / Compact Glass Mode** (`M` shortcut).
 - YouTube, YouTube Music & SoundCloud progressive streaming via `yt-dlp --lazy-playlist`, an instant startup track cache, and single-slot next-track stream pre-warming.
 - Ephemeral **Play Next / Up-Next Queue** (`Q` shortcut) and one-click **Save to Local** offline downloader (`yt-dlp` + optional `ffmpeg` atomic staging).
@@ -85,7 +87,8 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | Private_Dirty | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
-| **FlyPlayer v1.1.0 (Rust + Slint + miniaudio, clean XDG)** | **26,336 kB (25.72 MiB)** | **3,508 kB (3.43 MiB)** | **0.00%** | **264 passed** | **2026-12-12** |
+| **FlyPlayer v1.3.0 (Home & Legacy, normalized clean XDG)** | **~25,780 kB (25.18 MiB)** | **3,692 kB (3.61 MiB)** | **0.00%** | **336 passed** | **2026-12-13** |
+| FlyPlayer v1.1.0 (Rust + Slint + miniaudio, clean XDG) | 26,336 kB (25.72 MiB) | 3,508 kB (3.43 MiB) | 0.00% | 264 passed | 2026-12-12 |
 | FlyPlayer v1.0.8 (Rust + Slint + libmpv, clean XDG) | 57,768 kB (56.41 MiB) | 15,552 kB (15.19 MiB) | 0.00% | 238 passed | 2026-12-12 |
 | FlyPlayer v1.0.7 (Rust + Slint, clean XDG) | 59,228 kB (57.84 MiB) | — | 0.00% | 211 passed | 2026-12-12 |
 | FlyPlayer v1.0.6 (Rust + Slint, clean XDG, Dec 9) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
