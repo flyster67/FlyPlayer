@@ -541,10 +541,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (recents.isNotEmpty()) play(recents.toList(), 0)
     }
 
-    fun homeSummary(hourOfDay: Int = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)): HomeSummary =
+    fun homeSummary(
+        hourOfDay: Int = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY),
+        displayName: String = uiSettings.displayName,
+    ): HomeSummary =
         buildHomeSummary(
             hourOfDay, wrappedSummary ?: WrappedSummary(0L, 0L, "0m", emptyList(), emptyList()),
             recents.toList(), library, favorites.toList(), playlists.toList(),
+            displayName = displayName,
         )
 
     fun shufflePlaylist(playlist: Playlist) = shuffleTracks(playlists.firstOrNull { it.id == playlist.id }?.tracks ?: playlist.tracks)

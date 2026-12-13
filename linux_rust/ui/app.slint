@@ -706,6 +706,8 @@ export component AppWindow inherits Window {
     in-out property <int> cfg-font-scale: 1;
     in-out property <int> cfg-ui-density: 0;
     in-out property <bool> cfg-start-on-home: true;
+    in-out property <string> cfg-display-name;
+    in property <string> cfg-os-user;
     in-out property <bool> show-delete-modal: false;
     in-out property <int> delete-track-index: -1;
     in-out property <string> delete-track-title: "";
@@ -2935,6 +2937,29 @@ export component AppWindow inherits Window {
                                         root.cfg-start-on-home = idx == 0;
                                         root.cfg-select-start-on-home(idx == 0);
                                     }
+                                }
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 6px;
+                                    Text {
+                                        width: 100px;
+                                        text: "Welcome Name";
+                                        color: Theme.border-color.with-alpha(0.75);
+                                        font-size: 12px * Theme.font-scale;
+                                        vertical-alignment: center;
+                                    }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: root.cfg-os-user == "" ? "Auto" : "Auto (" + root.cfg-os-user + ")";
+                                        text <=> root.cfg-display-name;
+                                        edited => { root.preview-settings(); }
+                                    }
+                                }
+                                Text {
+                                    text: root.home-greeting;
+                                    color: Theme.accent-color;
+                                    font-size: 12px * Theme.font-scale;
+                                    overflow: elide;
                                 }
                                 SettingsPills {
                                     label: "UI Density";

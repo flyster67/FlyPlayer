@@ -113,13 +113,23 @@ class HomeAndSettingsTest {
     }
 
     @Test
+    fun welcomeNamePersistsAndFormatsGreeting() {
+        val file = folder.newFile("settings.json")
+        file.writeText("{}")
+        assertEquals("", UiSettingsStore(file).load().displayName)
+        UiSettingsStore(file).save(UiSettings(displayName = "Ada Lovelace"))
+        val name = UiSettingsStore(file).load().displayName
+        assertEquals("Ada Lovelace", name)
+        assertEquals("Good afternoon, Ada Lovelace", home(displayName = " $name ").greeting)
+        assertEquals("Good afternoon", home(displayName = "   ").greeting)
+    }
+
+    @Test
     fun greetingCoversEveryHourOfTheDay() {
         val greetings = listOf(
-            0..4 to "Late night",
-            5..11 to "Good morning",
-            12..16 to "Good afternoon",
-            17..21 to "Good evening",
-            22..23 to "Late night",
+            0..11 to "Good morning",
+            12..17 to "Good afternoon",
+            18..23 to "Good evening",
         )
         for ((hours, greeting) in greetings) {
             for (hour in hours) {
@@ -180,8 +190,8 @@ class HomeAndSettingsTest {
         assertEquals(listOf(first, second, third, fourth), home(recents = recents).jumpBackIn)
     }
 
-    private fun home(hour: Int = 12, wrapped: WrappedSummary = emptyStats, recents: List<Track> = emptyList()) =
-        buildHomeSummary(hour, wrapped, recents, emptyList(), emptyList(), emptyList())
+    private fun home(hour: Int = 12, wrapped: WrappedSummary = emptyStats, recents: List<Track> = emptyList(), displayName: String = "") =
+        buildHomeSummary(hour, wrapped, recents, emptyList(), emptyList(), emptyList(), displayName)
 
     private fun track(title: String) = Track.local("file:///$title", title, "Artist", 120, 0L)
 

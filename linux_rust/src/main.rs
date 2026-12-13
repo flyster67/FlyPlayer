@@ -133,7 +133,7 @@ fn list_model<T: Clone + 'static>(rows: impl Iterator<Item = T>) -> ModelRc<T> {
 }
 
 #[cfg(unix)]
-fn home_hour() -> i32 {
+fn home_hour() -> u32 {
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // localtime_r initializes our private buffer only on success.
     unsafe {
@@ -141,15 +141,15 @@ fn home_hour() -> i32 {
         if libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
             return 12;
         }
-        local.assume_init().tm_hour
+        local.assume_init().tm_hour as u32
     }
 }
 
 #[cfg(not(unix))]
-fn home_hour() -> i32 {
+fn home_hour() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    (elapsed.as_secs() / 3600 % 24) as i32
+    (elapsed.as_secs() / 3600 % 24) as u32
 }
 
 fn home_thumb(state: &AppState, track: &Track) -> Option<Image> {
@@ -173,13 +173,13 @@ fn find_wrapped<'a>(state: &'a AppState, cached: &'a [Track], top: &stats::Wrapp
         .find(|t| !t.url.is_empty() && matches_wrapped(t, top))
 }
 
+fn sync_home_greeting(ui: &AppWindow, cfg: &AppConfig) {
+    let name = config::resolve_welcome_name(&cfg.display_name);
+    ui.set_home_greeting(config::format_welcome_greeting(home_hour(), name.as_deref()).into());
+}
+
 fn refresh_home(state: &mut AppState, ui: &AppWindow) {
-    let greeting = match home_hour() {
-        0..=11 => "Good morning",
-        12..=17 => "Good afternoon",
-        _ => "Good evening",
-    };
-    ui.set_home_greeting(greeting.into());
+    sync_home_greeting(ui, &state.config);
     let summary = stats::load_wrapped_summary(&stats::default_stats_path());
     ui.set_home_stats_summary(format!(
         "{} | {}h {}m", format_plays_label(summary.total_plays),
@@ -566,6 +566,7 @@ fn current_ambient_rgb(state: &AppState) -> Option<(u8, u8, u8)> {
 }
 
 fn sync_settings_previews(ui: &AppWindow, cfg: &AppConfig) {
+    sync_home_greeting(ui, cfg);
     ui.set_cfg_bg_preview(color_from_rgb(parse_hex_rgb(&cfg.bg_hex)));
     ui.set_cfg_card_preview(color_from_rgb(parse_hex_rgb(&cfg.card_hex)));
     ui.set_cfg_border_preview(color_from_rgb(parse_hex_rgb(&cfg.border_hex)));
@@ -583,6 +584,8 @@ fn sync_settings_folders_model(
 fn sync_settings_to_ui(ui: &AppWindow, cfg: &AppConfig) {
     ui.set_start_on_home(cfg.start_on_home);
     ui.set_cfg_start_on_home(cfg.start_on_home);
+    ui.set_cfg_display_name(cfg.display_name.as_str().into());
+    ui.set_cfg_os_user(config::resolve_welcome_name("").unwrap_or_default().into());
     ui.set_cfg_font_family(cfg.font_family.as_str().into());
     ui.set_cfg_font_filter(SharedString::default());
     ui.set_cfg_font_scale(cfg.font_scale as i32);
@@ -651,6 +654,7 @@ fn read_settings_from_ui(ui: &AppWindow, config: &AppConfig) -> AppConfig {
         font_scale: FontScale::from_index(ui.get_cfg_font_scale()),
         ui_density: UiDensity::from_index(ui.get_cfg_ui_density()),
         start_on_home: ui.get_cfg_start_on_home(),
+        display_name: ui.get_cfg_display_name().to_string(),
         frosted_grain: ui.get_cfg_frosted_grain(),
         startup_prefetch_count: ui.get_cfg_prefetch_count().max(0) as usize,
         discord_rpc: ui.get_cfg_discord_rpc(),
@@ -4415,6 +4419,36 @@ mod tests {
             .iter()
             .all(|p| p.r == p.g && p.g == p.b && matches!(p.r, 180 | 255)));
         assert!(pixels.as_slice().iter().any(|p| p.a > 0));
+    }
+
+    #[test]
+    fn welcome_name_preview_and_cancel_restore_saved_greeting() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        let saved = AppConfig {
+            display_name: "Ada".into(),
+            ..AppConfig::default()
+        };
+        sync_settings_to_ui(&ui, &saved);
+        ui.set_show_settings_modal(true);
+        ui.set_cfg_display_name("  Sam  ".into());
+        let draft = read_settings_from_ui(&ui, &saved);
+        sync_settings_previews(&ui, &draft);
+        assert_eq!(draft.display_name, "Sam");
+        assert!(ui.get_home_greeting().ends_with(", Sam"));
+
+        ui.set_cfg_display_name("".into());
+        let auto = read_settings_from_ui(&ui, &saved);
+        sync_settings_previews(&ui, &auto);
+        assert!(auto.display_name.is_empty());
+        assert_eq!(
+            ui.get_home_greeting().as_str(),
+            config::format_welcome_greeting(home_hour(), Some(&ui.get_cfg_os_user()))
+        );
+
+        cancel_settings(&ui, &saved, None, &mut String::new());
+        assert_eq!(ui.get_cfg_display_name(), "Ada");
+        assert!(ui.get_home_greeting().ends_with(", Ada"));
     }
 
     #[test]

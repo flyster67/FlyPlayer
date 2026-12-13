@@ -197,6 +197,7 @@ pub struct AppConfig {
     pub font_scale: FontScale,
     pub ui_density: UiDensity,
     pub start_on_home: bool,
+    pub display_name: String,
     pub frosted_grain: f32,
     pub startup_prefetch_count: usize,
     pub tiktok_dir: String,
@@ -224,6 +225,7 @@ impl Default for AppConfig {
             font_scale: FontScale::default(),
             ui_density: UiDensity::default(),
             start_on_home: true,
+            display_name: String::new(),
             frosted_grain: 0.04,
             startup_prefetch_count: 3,
             tiktok_dir: String::new(),
@@ -281,6 +283,8 @@ impl AppConfig {
              font_scale = {}\n\
              ui_density = {}\n\
              start_on_home = {}\n\
+             # Home greeting name (empty = OS username)\n\
+             display_name = {}\n\
              \n\
              # TikTok download directory (empty = $XDG_DATA_HOME/flyplayer/tiktok)\n\
              tiktok_dir = {}\n\
@@ -312,6 +316,7 @@ impl AppConfig {
             config.font_scale.as_str(),
             config.ui_density.as_str(),
             config.start_on_home,
+            config.display_name,
             config.tiktok_dir,
             config.tiktok_fallback_api,
             config.discord_rpc,
@@ -336,6 +341,7 @@ impl AppConfig {
     pub fn clamp(&mut self) {
         self.accent_hex = normalize_hex_color(&self.accent_hex, "#38BDF8");
         self.font_family = self.font_family.trim().to_string();
+        self.display_name = self.display_name.trim().replace(['\r', '\n'], " ");
         self.opacity = if self.opacity.is_finite() {
             self.opacity.clamp(0.0, 1.0)
         } else {
@@ -408,6 +414,41 @@ impl AppConfig {
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
             .unwrap_or_else(|| PathBuf::from(".local/share"));
         base.join("flyplayer/tiktok")
+    }
+}
+
+pub fn resolve_welcome_name(configured: &str) -> Option<String> {
+    resolve_welcome_name_with(configured, |key| env::var(key).ok())
+}
+
+fn resolve_welcome_name_with(
+    configured: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        return Some(configured.into());
+    }
+    #[cfg(windows)]
+    let keys = ["USERNAME"];
+    #[cfg(unix)]
+    let keys = ["USER", "LOGNAME"];
+    keys.into_iter().find_map(|key| {
+        let value = lookup(key)?;
+        let name = value.trim();
+        (!name.is_empty()).then(|| name.into())
+    })
+}
+
+pub fn format_welcome_greeting(hour: u32, name: Option<&str>) -> String {
+    let greeting = match hour {
+        0..=11 => "Good morning",
+        12..=17 => "Good afternoon",
+        _ => "Good evening",
+    };
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{greeting}, {name}"),
+        None => greeting.into(),
     }
 }
 
@@ -607,6 +648,7 @@ fn load_from(path: &Path) -> io::Result<AppConfig> {
                     config.start_on_home = v;
                 }
             }
+            "display_name" => config.display_name = value.into(),
             "frosted_grain" => {
                 if let Ok(v) = value.parse() {
                     config.frosted_grain = v;
@@ -695,6 +737,67 @@ mod tests {
         let dir = env::temp_dir().join(format!("flyplayer-config-{name}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn welcome_name_prefers_trimmed_override() {
+        assert_eq!(
+            resolve_welcome_name("  Ada Lee  ").as_deref(),
+            Some("Ada Lee")
+        );
+    }
+
+    #[test]
+    fn welcome_name_whitespace_uses_os_precedence() {
+        let primary = if cfg!(windows) { "USERNAME" } else { "USER" };
+        let name = resolve_welcome_name_with(" \t", |key| Some(format!(" {key} ")));
+        assert_eq!(name.as_deref(), Some(primary));
+        let name = resolve_welcome_name_with("", |key| {
+            Some(if key == primary { "  " } else { key }.into())
+        });
+        assert_eq!(
+            name.as_deref(),
+            if cfg!(windows) { None } else { Some("LOGNAME") }
+        );
+    }
+
+    #[test]
+    fn welcome_name_missing_or_blank_returns_none() {
+        let foreign = if cfg!(windows) { "USER" } else { "USERNAME" };
+        let name = resolve_welcome_name_with("", |key| (key == foreign).then(|| "Ada".into()));
+        assert_eq!(name, None);
+        assert_eq!(resolve_welcome_name_with("", |_| Some(" \t".into())), None);
+    }
+
+    #[test]
+    fn welcome_greeting_formats_time_and_optional_name() {
+        assert_eq!(
+            format_welcome_greeting(11, Some(" Ada ")),
+            "Good morning, Ada"
+        );
+        assert_eq!(format_welcome_greeting(12, None), "Good afternoon");
+        assert_eq!(format_welcome_greeting(17, Some(" ")), "Good afternoon");
+        assert_eq!(
+            format_welcome_greeting(18, Some("Ada")),
+            "Good evening, Ada"
+        );
+    }
+
+    #[test]
+    fn display_name_roundtrip() {
+        let dir = temp_dir("display-name");
+        let path = dir.join("config.config");
+        let mut config = AppConfig::default();
+        assert!(config.display_name.is_empty());
+        for name in ["Zoë Lee", ""] {
+            config.display_name = format!("  {name}  ");
+            config.save(&path).unwrap();
+            assert!(fs::read_to_string(&path)
+                .unwrap()
+                .contains(&format!("display_name = {name}\n")));
+            assert_eq!(load_from(&path).unwrap().display_name, name);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

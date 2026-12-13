@@ -1,6 +1,6 @@
 # FlyPlayer — Project Map
 
-> **Last verified:** 2026-12-13 · **FlyPlayer v1.3.0** · Paths, symbols, and callbacks checked against disk.
+> **FlyPlayer v1.3.1** · Desktop 1.3.1 · Android 1.3.1 (`versionCode 4`) · Updated 2026-12-13
 
 ---
 
@@ -18,7 +18,13 @@
 | **Legacy backup** | `linux_baseline/` | **DO NOT EDIT.** Qt6/C++ reference. No build targets. |
 | **Benchmark script** | `measure_runs.py` | Python 3. 3 runs × 10 samples/sec, reports S3/S10/VmHWM medians. |
 
-### Verified Metrics (do not re-run)
+### v1.3.1 Desktop Metrics
+
+- `cargo test` reported 342 passed, 0 failed, 0 warnings. `make -B -C linux` completed with 0 warnings and the same 5 `DT_NEEDED` entries as v1.3.0.
+- Across three runs per version with clean XDG directories in isolated headless Sway/Pixman at 1020×660, median S10 RSS was **27,380 kB** for v1.3.1 vs **27,504 kB** for v1.3.0.
+- v1.3.1 mapped one font (`Cantarell-VF.otf`) and averaged **0.00%** idle CPU over seconds 3–10.
+
+### Historical Metrics through v1.3.0 (do not re-run)
 
 | Metric | Value |
 |---|---|
@@ -34,16 +40,16 @@
 
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
-| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.3.0`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` softbuffer. `[profile.dev] debug = 0`; Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.3.1`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` softbuffer. `[profile.dev] debug = 0`; Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
 | `linux_rust/build.rs` | Compiles `vendor/miniaudio/miniaudio_shim.c` into static `miniaudio_shim` (`cc`/`ar` on Unix, `cl.exe`/`lib.exe` on Windows MSVC; zero Cargo crates) and `ui/app.slint`. On Windows only, runs MSVC `rc.exe` on `assets/flyplayer.rc` into `OUT_DIR/flyplayer.res`. | — | Build time only; zero `libmpv` linkage. |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop, handles Up-Next queue, next-track pre-warming, Save to Local, Synced Lyrics drawer, GP1 QR modal, and Mini glass mode. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread` for search/local-scan/prefetch/prewarm/download/lyrics. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/types.rs` | Shared domain types, zero-crate shuffle engine, Up-Next queue, playlist sort/filter helpers, and allocator trimming. | `SourceMode`, `RepeatMode`, `ShuffleState` (`peek_next_on_finish`), `UpNextQueue`, `PlaylistSortMode`, `sort_tracks()`, `matches_filter()`, `Track`, `Playlist`, `format_duration()`, `trim_allocator()` | `trim_allocator()` calls Linux `libc::malloc_trim(0)` to release unused allocator memory after transient work; no-op on other platforms. Domain types perform no I/O. |
-| `linux_rust/src/audio_engine.rs` | Pure-audio playback coordinator uniting `audio_miniaudio` (native MP3/FLAC/WAV) and `audio_ffmpeg` (HTTP/MP4/M4A/OGG/OPUS); 3-tier 403 recovery: cached/InnerTube → fresh yt-dlp → piped `yt-dlp -o - \| ffmpeg`. | `AudioEngine` (`new`, `play`, `play_with_cached`, `toggle_play_pause`, `set_paused`, `resolve_file_loaded_autoplay`, `stop`, `seek_absolute`, `seek_relative`, `set_volume`, `cycle_repeat`, `drain_events`), `AudioUpdate` enum, `AudioUpdate::CacheInvalidated` | Lazy `miniaudio` + 128 KiB `Condvar` tick thread (`0.00%` idle CPU); `autoplay_on_load` mid-load pause guard; generation-cancelled `fp-loader` + `trim_allocator()` on stop/EOF. |
+| `linux_rust/src/audio_engine.rs` | Pure-audio playback coordinator uniting `audio_miniaudio` (native MP3/FLAC/WAV) and `audio_ffmpeg` (HTTP/MP4/M4A/OGG/OPUS); 3-tier 403 recovery: cached/InnerTube → fresh yt-dlp → piped `yt-dlp -o - \| ffmpeg`. | `AudioEngine` (`new`, `play`, `play_with_cached`, `toggle_play_pause`, `set_paused`, `resolve_file_loaded_autoplay`, `stop`, `seek_absolute`, `seek_relative`, `set_volume`, `cycle_repeat`, `drain_events`), `AudioUpdate` enum, `AudioUpdate::CacheInvalidated` | Lazy `miniaudio` + 128 KiB `Condvar` tick thread (historical idle CPU `0.00%`); `autoplay_on_load` mid-load pause guard; generation-cancelled `fp-loader` + `trim_allocator()` on stop/EOF. |
 | `linux_rust/src/audio_miniaudio.rs` | Safe RAII wrapper around `vendor/miniaudio/miniaudio_shim.c` (`miniaudio.h` v0.11.26, runtime `dlopen`, 48 kHz stereo `f32`, 256 KiB `ma_pcm_rb`). | `AudioEngine`, `SAMPLE_RATE`, `CHANNELS`, `PCM_RING_FRAMES` | Audio callback sets atomic `eof_pending` flag only; zero `DT_NEEDED` audio daemon libs. |
 | `linux_rust/src/audio_ffmpeg.rs` | On-demand `ffmpeg` PCM streamer (`-f f32le -ac 2 -ar 48000 pipe:1`) + `ffprobe`/stderr duration probe. | `FfmpegPcmStream` (`spawn_with_headers`, `spawn_ytdlp_piped_ffmpeg`), `StreamHeaders`, `StreamError`, `is_native_miniaudio_ext`, `needs_ytdlp_resolve`, `build_ffmpeg_args`, `classify_ffmpeg_error` | 128 KiB reader thread with backpressure, `"No audio stream in file"` detection, instant PID kill + reap, `CREATE_NO_WINDOW`. |
 | `linux_rust/src/search.rs` | Direct YouTube InnerTube search + `/player` stream fast path, `ytInitialData` HTML fallback, streaming yt-dlp fallback, and cancellable stream URL resolution. | `SearchManager` (`search`, `load_more`, `cancel`, `http_agent`), `SearchEvent`, `ResolvedStream`, `try_resolve_youtube_innertube()`, `parse_ytdlp_print_line()`, `normalize_cache_query()`, `is_rtl_text()`, `is_rtl_track()`, `resolve_stream_url()`, `resolve_stream_url_cancellable()`, `resolve_playlist_url()`, `parse_track_json()` | Worker threads; `AtomicU64` cancellation. Lazy shared `OnceLock<ureq::Agent>` initializes on first direct search/lyrics fetch. `PageLruCache` (25 entries). |
 | `linux_rust/src/cache.rs` | Persistent recent/played mix cache, Home recent tracks, and single-slot generation-cancelled next-track pre-warming. | `TrackCache`, `TrackCache::recent_tracks()`, `TrackCache::invalidate()`, `CachedTrack`, `PrewarmManager`, `select_next_prewarm_track()`, `is_remote_stream_track()` | JSONL file I/O. Max 200 entries (`MAX_ENTRIES`). Stream URL TTL: `STREAM_URL_TTL_SECS` (2h). `PrewarmManager` spawns 128 KiB thread, cancels stale PIDs, calls `trim_allocator()`. |
-| `linux_rust/src/config.rs` | INI config loading/saving/polling. Theme, font, density, Home toggle, and volume persistence. | `AppConfig` (`local_folders`, `slider_center_out`, `font_family`, `font_scale`, `ui_density`, `start_on_home`), `BackgroundMode`, `FontScale`, `UiDensity`, `ConfigWatcher`, `parse_hex_rgb()`, `load_volume()`/`save_volume()` | Atomic tmp+rename save. Backward-compatible `local_folder` single key + pipe-delimited `local_folders`. `ConfigWatcher` checks mtime on focus. |
+| `linux_rust/src/config.rs` | INI config loading/saving/polling. Theme, font, density, Home toggle, and volume persistence. | `AppConfig` (`local_folders`, `slider_center_out`, `font_family`, `font_scale`, `ui_density`, `start_on_home`, `display_name`), `BackgroundMode`, `FontScale`, `UiDensity`, `ConfigWatcher`, `parse_hex_rgb()`, `load_volume()`/`save_volume()` | Atomic tmp+rename save. Backward-compatible `local_folder` single key + pipe-delimited `local_folders`. `ConfigWatcher` checks mtime on focus. |
 | `linux_rust/src/fonts.rs` | Lazy system font enumeration and live search filtering for Settings custom font picker. | `list_system_fonts()`, `parse_fc_list_output()`, `parse_windows_font_output()`, `filter_fonts()` | Runs `fc-list` (Unix) or PowerShell `InstalledFontCollection` (Windows) only on demand when Settings opens; zero startup/idle cost. |
 | `linux_rust/src/download.rs` | Single-slot background "Save to Local" downloader via `yt-dlp` + optional `ffmpeg`. | `SaveToLocalManager` (`new`, `start`, `cancel`, `is_busy`) | Atomic staging in `<target_dir>/.flyplayer-dl-staging`, `fs::rename`, `hide_window` on Windows, `trim_allocator()` on finish. |
 | `linux_rust/src/local_tags.rs` | Pure-Rust zero-crate streaming embedded tag & lazy cover art parser. | `LocalTags`, `read_local_tags()`, `extract_cover_bytes()` | Bounded header reads only (ID3v2.2/2.3/2.4, FLAC `VORBIS_COMMENT`/`PICTURE`, MP4/M4A `moov.udta.meta.ilst`, skipping `mdat`); cover read capped at 8 MiB on demand. |
@@ -53,7 +59,7 @@
 | `linux_rust/src/qr.rs` | Pure-Rust zero-crate ISO/IEC 18004 QR code matrix + RGBA encoder (V1–V28 Level L). | `MAX_QR_CHARS` (1500), `QrRgba`, `encode_qr_matrix()`, `encode_qr_rgba()` | On-demand only while `show-share-modal` is open; cleared + `trim_allocator()` on close. |
 | `linux_rust/src/discord_rpc.rs` | Zero-crate Linux Unix-socket Discord Rich Presence IPC client. | `DiscordRpc` (`from_config`, `update`, `state`, `is_connected`, `shutdown`), `PlaybackSnapshot`, `STATE_OFF`/`STATE_WAITING`/`STATE_CONNECTED` | Optional 128 KB worker thread spawned when `discord_rpc` is enabled. Empty/whitespace `discord_client_id` falls back to built-in `DEFAULT_DISCORD_CLIENT_ID` (`1578586205388284147`); custom override optional. 500ms debounce, 5s→30s→60s backoff while playing, `AtomicU8` state, clean `CLOSE` on drop/exit. |
 | `linux_rust/src/remote.rs` | Unix-socket CLI remote (`--toggle\|--play\|--pause\|--next\|--prev\|--stop\|--status`). | `MediaCommand`, `RemoteRequest`, `CliAction`, `RemoteStatus`, `RemoteServer`, `parse_cli_args()`, `run_cli_remote()` | Linux binds `$XDG_RUNTIME_DIR/flyplayer.sock` (fallback `/tmp/flyplayer-<uid>.sock`), cleans stale sockets, 128 KiB thread with blocking `accept()`. Non-Linux stub. |
-| `linux_rust/src/mpris.rs` | Pure-Rust zero-crate Linux MPRIS2 D-Bus client over `UnixStream`. | `MprisSnapshot`, `MprisHandle` (`start`, `update`, `set_position_us`, `shutdown`) | 128 KiB thread using `libc::poll(-1)` on D-Bus + wake pipe (`0.00%` idle CPU); `AtomicI64` position; no `libdbus-1`/`libsystemd`. Non-Linux no-op stub. |
+| `linux_rust/src/mpris.rs` | Pure-Rust zero-crate Linux MPRIS2 D-Bus client over `UnixStream`. | `MprisSnapshot`, `MprisHandle` (`start`, `update`, `set_position_us`, `shutdown`) | 128 KiB thread using `libc::poll(-1)` on D-Bus + wake pipe (historical idle CPU `0.00%`); `AtomicI64` position; no `libdbus-1`/`libsystemd`. Non-Linux no-op stub. |
 | `linux_rust/src/smtc.rs` | Zero-crate Windows System Media Transport Controls (SMTC) integration. | `SmtcSnapshot`, `SmtcHandle` (`start`, `update`, `shutdown`) | Dynamically loads `combase.dll`/`user32.dll` on Windows; fails silently if headless/unavailable. Non-Windows no-op stub. |
 | `linux_rust/src/updater.rs` | GitHub latest-release check and numeric version comparison; current version comes from Cargo. | `CURRENT_VERSION`, `UpdateCheckResult`, `parse_semver()`, `is_newer_version()`, `parse_latest_release_json()`, `check_latest()`, `launch_windows_updater()` (Windows), `open_linux_update_hint()` (Linux) | `main.rs` checks on a worker thread and marshals results to Slint. `ureq` timeout 8s, response cap 256 KB. Windows launches bundled `update.ps1` with wait/relaunch options; Linux opens the release page and displays the update-script hint. |
 | `linux_rust/assets/` | Source `flyplayer_icon.png` (2048×2048), runtime `flyplayer_icon_64.png` (64×64), Windows `flyplayer_icon.ico`, and resource script `flyplayer.rc`. | — | Slint uses the 64×64 PNG for the window icon (16 KiB decoded RGBA before backend copies); the large source PNG is not loaded for it. |
@@ -70,12 +76,12 @@
 | `linux/Makefile` | Build & install orchestration (`PREFIX ?= $(HOME)/.local`). | Targets: `all`, `install`, `uninstall`, `clean`, `test` | Builds release binary, copies `flyplayer` + `flyplayer-linux` symlink; `install` installs bin, `.desktop`, and 256×256 icon. |
 | `linux/flyplayer.desktop` | FreeDesktop application entry. | `Exec=flyplayer`, `Icon=flyplayer`, `StartupWMClass=flyplayer` | Installed to `$(PREFIX)/share/applications/flyplayer.desktop`. |
 | `scripts/install.sh` | Portable POSIX `sh` Linux release tarball installer. | `./install.sh` | Installs `flyplayer`, symlink, `.desktop`, icon under `~/.local`, and copies default `config.config` only if absent. |
-| `linux/config.config` | Default config file (plain-text INI). | Keys: `opacity`, `background_mode`, `wallpaper_path`, `bg_hex`, `card_hex`, `border_hex`, `accent_hex`, `frosted_grain`, `startup_prefetch_count`, `font_family`, `font_scale`, `ui_density`, `start_on_home`, `tiktok_dir`, `tiktok_fallback_api`, `discord_rpc`, `discord_rpc_show_song`, `discord_client_id`, `discord_rpc_icon_key` | — |
+| `linux/config.config` | Default config file (plain-text INI). | Keys: `opacity`, `background_mode`, `wallpaper_path`, `bg_hex`, `card_hex`, `border_hex`, `accent_hex`, `frosted_grain`, `startup_prefetch_count`, `font_family`, `font_scale`, `ui_density`, `start_on_home`, `display_name`, `tiktok_dir`, `tiktok_fallback_api`, `discord_rpc`, `discord_rpc_show_song`, `discord_client_id`, `discord_rpc_icon_key` | — |
 | `scripts/install.ps1` | Windows quick install from the latest GitHub Release ZIP. | 1-line PowerShell install command in `README.md` | Installs to `%LOCALAPPDATA%/FlyPlayer`, preserves existing `config.config`, creates a Start menu shortcut, and launches the app. |
 | `scripts/update.ps1` | Windows updater for an existing installation. | `-WaitPid`, `-InstallDir`, `-Relaunch` | Downloads and stages the latest release, replaces app files, preserves existing `config.config`, updates `version.txt`, and optionally relaunches. |
 | `scripts/Update-FlyPlayer.bat` | Windows manual update entry point. | Double-click from the installation folder | Runs adjacent `update.ps1` with `-Relaunch`. |
 | `scripts/update.sh` | Linux source-checkout updater. | `./scripts/update.sh` | Runs `git pull --ff-only` and `make -B -C linux` from the repository root. |
-| `android/` | Kotlin + Jetpack Compose + Media3 1.5.1 + NewPipeExtractor v0.27.1 + ZXing + CameraX Android port (`versionCode 3`, `1.3.0`; originally contributed by [@idanknafo](https://github.com/idanknafo)). | `data/` (`Online.kt`, `RtlText.kt`, `ShareCode.kt`, `ImportText.kt`, `QrCodec.kt`, `Lyrics.kt`, `Stats.kt`, `Library.kt`, `SpotifyPort.kt`), `playback/` (`PlaybackService.kt`, `PlaybackQueue.kt`, `ResolvingMediaSource.kt`), `ui/` (`FlyApp.kt`, `Glass.kt`, `PlayerViewModel.kt`, `QrScannerModal.kt`), `test/` (`ParityUnitTest.kt`, `HomeAndSettingsTest.kt`, `ScreenshotTest.kt`, `OnlineLiveTest.kt`) | Home screen + Keep Legacy Screen toggle, Settings sheet (presets, font, scale, compact density), InnerTube search/`ANDROID_VR`→`IOS`, 403 recovery, pre-warm, shuffle, Up-Next, LRCLIB lyrics, `GP1:` + QR/CameraX, Mini-Wrapped `stats.json`, lazy local metadata, RTL. `.gitignore` excludes build/APKs/keystores. |
+| `android/` | Kotlin + Jetpack Compose + Media3 1.5.1 + NewPipeExtractor v0.27.1 + ZXing + CameraX Android port (`versionCode 4`, `versionName 1.3.1`; originally contributed by [@idanknafo](https://github.com/idanknafo)). | `data/` (`Online.kt`, `RtlText.kt`, `ShareCode.kt`, `ImportText.kt`, `QrCodec.kt`, `Lyrics.kt`, `Stats.kt`, `Library.kt`, `SpotifyPort.kt`), `playback/` (`PlaybackService.kt`, `PlaybackQueue.kt`, `ResolvingMediaSource.kt`), `ui/` (`FlyApp.kt`, `Glass.kt`, `PlayerViewModel.kt`, `QrScannerModal.kt`), `test/` (`ParityUnitTest.kt`, `HomeAndSettingsTest.kt`, `ScreenshotTest.kt`, `OnlineLiveTest.kt`) | Home screen + Keep Legacy Screen toggle, Settings sheet (`displayName`, presets, font, scale, compact density), InnerTube search/`ANDROID_VR`→`IOS`, 403 recovery, pre-warm, shuffle, Up-Next, LRCLIB lyrics, `GP1:` + QR/CameraX, Mini-Wrapped `stats.json`, lazy local metadata, RTL. `.gitignore` excludes build/APKs/keystores. |
 | `measure_runs.py` | RAM benchmark harness. | `run_single()`, `main()` | Spawns binary, samples `/proc/{pid}/status` (VmRSS/VmHWM) every 1s for 10s, 3 runs, reports medians. |
 
 ---
@@ -91,7 +97,7 @@
 
 ### Pure-Audio Playback Lifecycle (`audio_engine.rs`)
 
-1. `AudioEngine::new(on_wakeup)` stores the wakeup callback without touching audio hardware or spawning threads (**0.00% idle CPU**, **25.72 MiB** RSS).
+1. `AudioEngine::new(on_wakeup)` stores the wakeup callback without touching audio hardware or spawning threads (historically **0.00% idle CPU**, **25.72 MiB** RSS).
 2. First `play(url)` lazily initializes `audio_miniaudio::AudioEngine` (`fp_ma_init()`, runtime `dlopen` of Pulse/PipeWire/ALSA) and a 128 KiB `Condvar` tick thread (sleeps infinitely when paused/stopped; ticks every 200ms only while playing).
 3. Local `.mp3`/`.flac`/`.wav` files load into `ma_decoder` (0 ms seek, zero subprocesses). Remote URLs and `.mp4`/`.m4a`/`.ogg`/`.opus` route through `yt-dlp -f bestaudio/best -g` (if needed) + `FfmpegPcmStream` into the 256 KiB `ma_pcm_rb` ring buffer; video-only `.mp4`s emit `"No audio stream in file"`.
 4. `play()` sets `autoplay_on_load = true`; on `FileLoaded`, `resolve_file_loaded_autoplay()` starts playback only if the user did not pause mid-load (**mid-load pause guard**).
@@ -180,6 +186,11 @@
 - **Settings Customization**: `cfg-font-family`, `cfg-font-scale` (0=Normal/1=Large/2=XL), `cfg-ui-density` (0=Comfortable/1=Compact), `cfg-start-on-home`, `cfg-font-query`, `cfg-font-list`, `cfg-font-loading`; callbacks `apply-accent-preset(string)`, `apply-glass-preset(int)`, `settings-font-search(string)`, `settings-select-font(string)`
 - **Settings updates**: `updater-current-version`, `updater-status-text`, `updater-checking`, `updater-has-update`
 
+### Settings and Home greeting
+
+- On desktop, the **Welcome Name** field binds to `cfg-display-name`. When empty, it shows `Auto (username)` if `cfg-os-user` supplies a username, or `Auto` otherwise. Edits preview the Home greeting immediately. Cancel restores the saved greeting. Save writes the trimmed `display_name` atomically through `AppConfig::save()`.
+- Android Settings uses `displayName`. A blank value leaves the Home greeting plain.
+
 ### RTL Alignment
 
 - `search::is_rtl_text()` detects the first strong directional character, including Hebrew and Arabic ranges, while skipping neutral punctuation, digits, and emoji.
@@ -216,7 +227,7 @@
 
 | File | Path | Format | Notes |
 |---|---|---|---|
-| **Config** | `linux/config.config` or `~/.config/flyplayer/config.config` | Plain-text INI (`key = value`). `#`/`;` comments. | Search order: `./config.config` → `./linux/config.config` → exe dir → XDG. Keys include `local_folder` / `local_folders` (pipe-delimited) and `slider_center_out` (`false` = classic, `true` = center-out). `opacity` 0.0–1.0, `frosted_grain` 0.0–0.25, `startup_prefetch_count` 0–10. |
+| **Config** | `linux/config.config` or `~/.config/flyplayer/config.config` | Plain-text INI (`key = value`). `#`/`;` comments. | Search order: `./config.config` → `./linux/config.config` → exe dir → XDG. `display_name` stores the trimmed **Welcome Name** override for the Home greeting. If missing or blank, use the first nonblank value from `USER` then `LOGNAME` on Unix, or `USERNAME` on Windows. If none is available, show a plain greeting. Keys include `local_folder` / `local_folders` (pipe-delimited) and `slider_center_out` (`false` = classic, `true` = center-out). `opacity` 0.0–1.0, `frosted_grain` 0.0–0.25, `startup_prefetch_count` 0–10. |
 | **Volume** | `~/.config/flyplayer/volume` | Single float `0.01..1.0` + newline. | Atomic tmp+rename. Missing/malformed → `1.0`. |
 | **Favorites** | `~/.config/flyplayer/favorites.json` | JSON: root array `[Track, ...]` or wrapped `{"favorites":[…]}` / `{"tracks":[…]}`. | C++ compat: accepts both shapes on load, saves as root array. `Track` has `artUrl` alias for `art_url`. |
 | **Playlists** | `~/.config/flyplayer/playlists.json` | JSON: root array `[Playlist, ...]` or wrapped `{"playlists":[…]}`. | C++ compat: same dual-shape loading. Each `Playlist` has `id`, `name`, `tracks: [Track]`. |
@@ -232,8 +243,8 @@
 
 - **Zero Mesa/OpenGL/tokio/wgpu.** Rendering is `renderer-software` via Slint + patched softbuffer SHM. No GPU drivers required.
 - **Zero unapproved Cargo crates.** Only: `slint` (1.19), `serde`/`serde_json`, `ureq` (TLS-only), `image`, `libc`. All others come transitively. Never add async runtimes.
-- **RSS ≤ 35 MB.** Verified at 26,336 kB (25.72 MiB) clean-XDG. Any change must be re-measured with `measure_runs.py`.
-- **Idle CPU = 0.00%.** Achieved via lazy audio device init + `Condvar` tick thread (never poll while paused/stopped).
+- **RSS ≤ 35 MB.** Historical clean-XDG measurement of 26,336 kB (25.72 MiB). Any change must be re-measured with `measure_runs.py`.
+- **Idle CPU = 0.00%.** Historically achieved via lazy audio device init + `Condvar` tick thread (never poll while paused/stopped).
 
 ### Vendored Patch
 
@@ -296,7 +307,7 @@ It bundles `flyplayer.exe`, `libmpv-2.dll`, latest `yt-dlp.exe`, `linux/config.c
 > Keep it ≤ 350 lines.
 > Re-verify metrics only when build/runtime behavior changes.
 
-### Release v1.3.0 — 2026-12-13
+### Historical release v1.3.0 — 2026-12-13
 
 - **Compact Home Screen, Custom Fonts, Glass Themes & UI Density:** Added an extra-compact Home screen (`start_on_home` default `true`, with **Keep Legacy Screen** toggle), Home recent tracks (`cache.rs::recent_tracks()`), top playlists & stats summary; lazy system font picker (`fonts.rs`), font scale (`Normal`/`Large`/`XL`), accent & glass theme presets, and **Compact** UI density (`config.rs`), plus full Android v1.3.0 parity (`HomeAndSettingsTest.kt`, `FlyApp.kt`, `Glass.kt`). Eliminated non-ASCII Home glyphs (`♪`, `♥`, `♡`, `·`) to prevent Slint font-fallback mmap bloat.
 - **Verified:** **336 desktop tests passing (0 failed, 0 warnings)**; `make -B -C linux` 0 warnings; 5 `DT_NEEDED` libs; Sway side-by-side Home **31,132 kB** vs Legacy **31,096 kB** (+36 kB), normalized 1020×660 **~25.18 MiB**, `Private_Dirty` **3,692 kB**, **0.00%** idle CPU, 1 mapped font (`Cantarell-VF.otf`).

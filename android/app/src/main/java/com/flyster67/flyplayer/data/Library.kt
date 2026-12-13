@@ -455,6 +455,7 @@ data class UiSettings(
     val themePreset: GlassThemePreset = GlassThemePreset.Ice,
     val customAccentHex: String = "",
     val startOnHome: Boolean = true,
+    val displayName: String = "",
 ) {
     fun effectiveAccentHex(): String = if (customAccentHex.isNotBlank()) {
         normalizeHexColor(customAccentHex, themePreset.accentHex)
@@ -474,6 +475,7 @@ class UiSettingsStore(private val file: File) {
             themePreset = GlassThemePreset.valueOf(json.optString("themePreset", defaults.themePreset.name)),
             customAccentHex = json.optString("customAccentHex"),
             startOnHome = json.optBoolean("startOnHome", defaults.startOnHome),
+            displayName = json.optString("displayName", defaults.displayName),
         )
     } catch (_: Exception) {
         UiSettings()
@@ -487,6 +489,7 @@ class UiSettingsStore(private val file: File) {
             .put("themePreset", settings.themePreset.name)
             .put("customAccentHex", settings.customAccentHex)
             .put("startOnHome", settings.startOnHome)
+            .put("displayName", settings.displayName)
         file.parentFile?.mkdirs()
         val atomic = AtomicFile(file)
         val output = atomic.startWrite()
@@ -516,15 +519,17 @@ fun buildHomeSummary(
     library: List<Track>,
     favorites: List<Track>,
     playlists: List<Playlist>,
+    displayName: String = "",
 ): HomeSummary {
     val candidates = sequenceOf(recents, favorites, library).flatten() + playlists.asSequence().flatMap { it.tracks }
+    val greeting = when (hourOfDay) {
+        in 0..11 -> "Good morning"
+        in 12..17 -> "Good afternoon"
+        else -> "Good evening"
+    }
+    val name = displayName.trim()
     return HomeSummary(
-        greeting = when (hourOfDay) {
-            in 5..11 -> "Good morning"
-            in 12..16 -> "Good afternoon"
-            in 17..21 -> "Good evening"
-            else -> "Late night"
-        },
+        greeting = if (name.isEmpty()) greeting else "$greeting, $name",
         statsPill = if (wrapped.totalPlays <= 0L) "No plays yet" else "${wrapped.totalPlays} plays · ${wrapped.formattedTime}",
         topSongs = wrapped.topTracks.take(6).map { song ->
             val track = candidates.firstOrNull {

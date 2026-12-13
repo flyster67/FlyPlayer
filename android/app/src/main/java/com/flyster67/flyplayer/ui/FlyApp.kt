@@ -315,14 +315,14 @@ fun FlyApp(vm: PlayerViewModel) {
                     }
                     if (wide) {
                         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            LibraryCard(vm, source, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(5f).fillMaxSize())
+                            LibraryCard(vm, source, settings.displayName, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(5f).fillMaxSize())
                             Box(Modifier.weight(4f).fillMaxSize().glassCard(fillAlpha = maxOf(theme.opacity * 0.50f, 0.12f))) {
                                 NowPlaying(vm, art, ambient, onAddToPlaylist = actions.onPick,
                                     onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onCollapse = null)
                             }
                         }
                     } else {
-                        LibraryCard(vm, source, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(1f).fillMaxWidth())
+                        LibraryCard(vm, source, settings.displayName, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(1f).fillMaxWidth())
                         if (vm.currentId != null) {
                             MiniPlayer(vm, art, onExpand = { expanded = true })
                         }
@@ -436,6 +436,7 @@ private fun SourceTabs(selected: Source, compact: Boolean, showHome: Boolean, on
 private fun LibraryCard(
     vm: PlayerViewModel,
     source: Source,
+    displayName: String,
     query: String,
     onQuery: (String) -> Unit,
     hasAudio: Boolean,
@@ -496,7 +497,7 @@ private fun LibraryCard(
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (source) {
-                Source.Home -> HomePanel(vm, actions.onStats)
+                Source.Home -> HomePanel(vm, displayName, actions.onStats)
                 Source.YouTube, Source.SoundCloud -> {
                     TrackList(
                         vm, vm.onlineTracks, actions,
@@ -543,10 +544,10 @@ private fun LibraryCard(
 }
 
 @Composable
-private fun HomePanel(vm: PlayerViewModel, onStats: () -> Unit) {
+private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> Unit) {
     LaunchedEffect(Unit) { vm.loadStats() }
     val theme = LocalFlyTheme.current
-    val summary = vm.homeSummary()
+    val summary = vm.homeSummary(displayName = displayName)
     val muted = theme.border.a(0.65f)
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         item {
@@ -1183,6 +1184,9 @@ private fun SettingsModal(draft: UiSettings, onPreview: (UiSettings) -> Unit, on
                 if (input.isBlank() || normalized.isNotEmpty()) onPreview(draft.copy(customAccentHex = normalized))
             }, Modifier.semantics { contentDescription = "Custom accent" }, singleLine = true)
             SettingChoices("UI Density", UiDensity.entries, draft.uiDensity, { it.label }) { onPreview(draft.copy(uiDensity = it)) }
+            ModalTitle("Welcome Name")
+            GlassInput(draft.displayName, { onPreview(draft.copy(displayName = it)) },
+                Modifier.semantics { contentDescription = "Welcome Name" }, singleLine = true)
             SettingChoices("Start Screen", listOf(true, false), draft.startOnHome, { if (it) "Home Screen" else "Keep Legacy Screen" }) {
                 onPreview(draft.copy(startOnHome = it))
             }
