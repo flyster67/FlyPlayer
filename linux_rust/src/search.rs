@@ -1808,22 +1808,33 @@ pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
         let mut title = None;
         let mut tracks = Vec::new();
         if let Some(stdout) = stdout {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                if title.is_none() {
-                    title = first_non_empty_str(&val, &["playlist_title", "playlist"]);
-                }
-                if val.get("_type").and_then(Value::as_str) == Some("playlist") {
-                    continue;
-                }
-                if let Some(track) = parse_track_value(&val, source_str) {
-                    tracks.push(track);
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = Vec::new();
+            loop {
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&line_buf);
+                        let line = text.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let Ok(val) = serde_json::from_str::<Value>(line) else {
+                            continue;
+                        };
+                        if title.is_none() {
+                            title = first_non_empty_str(&val, &["playlist_title", "playlist"]);
+                        }
+                        if val.get("_type").and_then(Value::as_str) == Some("playlist") {
+                            continue;
+                        }
+                        if let Some(track) = parse_track_value(&val, source_str) {
+                            tracks.push(track);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
         }

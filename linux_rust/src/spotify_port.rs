@@ -642,25 +642,36 @@ pub fn run_yt_dlp_search(query: &str, source_str: &str) -> Vec<Candidate> {
 
         let mut candidates = Vec::new();
         if let Some(stdout) = stdout {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = Vec::new();
+            loop {
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&line_buf);
+                        let line = text.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let Ok(value) = serde_json::from_str::<Value>(line) else {
+                            continue;
+                        };
+                        let Some(track) = parse_track_value(&value, source_str) else {
+                            continue;
+                        };
+                        let uploader = ["uploader", "channel", "creator", "uploader_id"]
+                            .iter()
+                            .find_map(|key| value.get(*key).and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| track.artist.clone());
+                        candidates.push(Candidate { track, uploader });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
-                let Ok(value) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let Some(track) = parse_track_value(&value, source_str) else {
-                    continue;
-                };
-                let uploader = ["uploader", "channel", "creator", "uploader_id"]
-                    .iter()
-                    .find_map(|key| value.get(*key).and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| track.artist.clone());
-                candidates.push(Candidate { track, uploader });
             }
         }
         let status = child.wait();

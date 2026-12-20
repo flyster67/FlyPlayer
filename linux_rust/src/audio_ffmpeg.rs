@@ -500,18 +500,19 @@ pub(crate) fn output_cancellable_capped(
     let stdout = child.child.stdout.take();
     let stderr = child.child.stderr.take();
     thread::scope(move |scope| {
-        let stdout_reader = match thread::Builder::new()
-            .name("fp-process-output".into())
-            .stack_size(128 * 1024)
-            .spawn_scoped(scope, move || match stdout {
-                Some(pipe) => read_capped_and_drain(pipe, stdout_cap),
-                None => Ok(Vec::new()),
-            }) {
-            Ok(reader) => reader,
-            Err(err) => {
-                drop(child);
-                return Err(err);
-            }
+        let stdout_reader = match stdout {
+            Some(pipe) => match thread::Builder::new()
+                .name("fp-process-output".into())
+                .stack_size(128 * 1024)
+                .spawn_scoped(scope, move || read_capped_and_drain(pipe, stdout_cap))
+            {
+                Ok(reader) => Some(reader),
+                Err(err) => {
+                    drop(child);
+                    return Err(err);
+                }
+            },
+            None => None,
         };
         let stderr_result = match stderr {
             Some(pipe) => read_capped_and_drain(pipe, stderr_cap),
@@ -522,12 +523,15 @@ pub(crate) fn output_cancellable_capped(
         }
         let status = child.wait();
         drop(child);
-        let stdout = stdout_reader
-            .join()
-            .map_err(|_| io::Error::other("Process stdout reader panicked"))?;
+        let stdout = match stdout_reader {
+            Some(reader) => reader
+                .join()
+                .map_err(|_| io::Error::other("Process stdout reader panicked"))??,
+            None => Vec::new(),
+        };
         Ok(Output {
             status: status?,
-            stdout: stdout?,
+            stdout,
             stderr: stderr_result?,
         })
     })

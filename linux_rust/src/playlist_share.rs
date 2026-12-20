@@ -323,34 +323,61 @@ fn json_candidates(raw: &str) -> Vec<(usize, usize, Value)> {
         let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
         if let Some(Ok(value)) = stream.next() {
             let offset = stream.byte_offset();
-            if offset <= MAX_DECODED_BYTES {
-                let end = index + offset;
-                skip_until = end;
-                candidates.push((index, end, value));
-            }
+            let end = index + offset;
+            skip_until = end;
+            candidates.push((
+                index,
+                end,
+                if offset <= MAX_DECODED_BYTES {
+                    value
+                } else {
+                    Value::Null
+                },
+            ));
         }
     }
 
     candidates
 }
 
-fn find_json(candidates: Vec<(usize, usize, Value)>) -> Option<ExtractedPlaylist> {
-    for (_, _, value) in candidates {
-        if value.get("tracks").is_some() {
-            if let Ok(playlist) = serde_json::from_value::<Playlist>(value) {
-                if let Ok(decoded) = decoded_from_playlist(playlist) {
-                    return Some(ExtractedPlaylist::ShareCode(decoded));
-                }
+fn find_json_value(value: Value, depth: usize, budget: &mut usize) -> Option<ExtractedPlaylist> {
+    if depth > 8 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+
+    if value.get("tracks").is_some() {
+        if let Ok(playlist) = serde_json::from_value::<Playlist>(value.clone()) {
+            if let Ok(decoded) = decoded_from_playlist(playlist) {
+                return Some(ExtractedPlaylist::ShareCode(decoded));
             }
-        } else if value.is_array() {
-            if let Ok(tracks) = serde_json::from_value::<Vec<Track>>(value) {
-                if let Ok(tracks) = sanitize_tracks(tracks) {
-                    return Some(ExtractedPlaylist::Tracks(tracks));
-                }
+        }
+    } else if value.is_array() {
+        if let Ok(tracks) = serde_json::from_value::<Vec<Track>>(value.clone()) {
+            if let Ok(tracks) = sanitize_tracks(tracks) {
+                return Some(ExtractedPlaylist::Tracks(tracks));
             }
         }
     }
 
+    match value {
+        Value::Object(map) => map
+            .into_values()
+            .find_map(|child| find_json_value(child, depth + 1, budget)),
+        Value::Array(items) => items
+            .into_iter()
+            .find_map(|child| find_json_value(child, depth + 1, budget)),
+        _ => None,
+    }
+}
+
+fn find_json(candidates: Vec<(usize, usize, Value)>) -> Option<ExtractedPlaylist> {
+    for (_, _, value) in candidates {
+        let mut budget = 256;
+        if let Some(found) = find_json_value(value, 0, &mut budget) {
+            return Some(found);
+        }
+    }
     None
 }
 
@@ -1162,6 +1189,20 @@ mod tests {
         match extract_from_text(&mixed).unwrap() {
             ExtractedPlaylist::Url(url) => assert_eq!(url, "https://example.com/ok"),
             other => panic!("expected URL, got {other:?}"),
+        }
+
+        let wrapped = serde_json::json!({
+            "playlist": sample_playlist()
+        })
+        .to_string();
+        match extract_from_text(&wrapped).unwrap() {
+            ExtractedPlaylist::ShareCode(found) => assert_eq!(found.name, "Road Trip"),
+            other => panic!("expected wrapped playlist, got {other:?}"),
+        }
+        let wrapped_array = serde_json::json!([sample_playlist()]).to_string();
+        match extract_from_text(&wrapped_array).unwrap() {
+            ExtractedPlaylist::ShareCode(found) => assert_eq!(found.name, "Road Trip"),
+            other => panic!("expected wrapped array playlist, got {other:?}"),
         }
     }
 }

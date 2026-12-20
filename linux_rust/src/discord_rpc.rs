@@ -327,7 +327,7 @@ fn send_frame(
     stream.write_all(buf)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn read_frame(stream: &mut IpcStream, buf: &mut Vec<u8>) -> io::Result<u32> {
     let mut header = [0u8; 8];
     stream.read_exact(&mut header)?;

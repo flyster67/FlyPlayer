@@ -3,9 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::audio_ffmpeg::{kill_active_pid, output_cancellable_capped};
+use crate::audio_ffmpeg::{kill_active_pid, output_cancellable_capped, read_capped_and_drain};
 use crate::local::track_from_local_path;
 use crate::types::{hide_window, trim_allocator, Track};
 
@@ -26,8 +26,12 @@ const TIKTOK_HOSTS: &[&str] = &[
     "vt.tiktok.com",
 ];
 const MAX_RESPONSE_BYTES: u64 = 15 * 1024 * 1024;
-const YTDLP_STDOUT_CAP: usize = 512 * 1024;
 const STDERR_CAP: usize = 16 * 1024;
+const MAX_JSON_LINE_BYTES: usize = 512 * 1024;
+
+fn is_canceled(canceled: &AtomicBool, generation: (&AtomicU64, u64)) -> bool {
+    canceled.load(Ordering::SeqCst) || generation.0.load(Ordering::Acquire) != generation.1
+}
 const HTTP_TIMEOUT_SECS: u64 = 5;
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -347,7 +351,7 @@ fn run_extract(
     canceled: &Arc<AtomicBool>,
     generation: (&AtomicU64, u64),
 ) -> TiktokExtractOutcome {
-    if canceled.load(Ordering::SeqCst) {
+    if is_canceled(canceled, generation) {
         clean_staging(dir);
         return TiktokExtractOutcome::Canceled;
     }
@@ -363,7 +367,7 @@ fn run_extract(
             }
         }
         Err(primary_error) => {
-            if canceled.load(Ordering::SeqCst) {
+            if is_canceled(canceled, generation) {
                 clean_staging(dir);
                 return TiktokExtractOutcome::Canceled;
             }
@@ -388,7 +392,7 @@ fn run_extract(
                 }
                 Err(fallback_error) => {
                     clean_staging(dir);
-                    if canceled.load(Ordering::SeqCst) {
+                    if is_canceled(canceled, generation) {
                         TiktokExtractOutcome::Canceled
                     } else {
                         TiktokExtractOutcome::Error(format!(
@@ -432,7 +436,7 @@ fn tier_one(
 
     let staging = dir.join(".staging");
     fs::create_dir_all(&staging).map_err(|error| format!("create staging dir: {error}"))?;
-    if canceled.load(Ordering::SeqCst) {
+    if is_canceled(canceled, generation) {
         return Err("canceled".into());
     }
 
@@ -465,40 +469,23 @@ fn tier_one(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = output_cancellable_capped(
-        &mut command,
-        active_pid,
-        Some(generation),
-        YTDLP_STDOUT_CAP,
-        STDERR_CAP,
-    )
-    .map_err(|error| {
-        if error.kind() == io::ErrorKind::Interrupted {
-            "canceled".to_string()
-        } else {
-            format!("yt-dlp unavailable: {error}")
-        }
-    })?;
+    let (status, last_json, stderr_bytes) =
+        run_ytdlp_last_json_cancellable(&mut command, active_pid, canceled, generation)?;
 
-    if canceled.load(Ordering::SeqCst) {
+    if is_canceled(canceled, generation) {
         return Err("canceled".into());
     }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let message = stderr.trim();
         return Err(if message.is_empty() {
-            format!("yt-dlp exited with {}", output.status)
+            format!("yt-dlp exited with {status}")
         } else {
             message.to_string()
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let json = stdout
-        .lines()
-        .rev()
-        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .ok_or_else(|| "yt-dlp returned no JSON metadata".to_string())?;
+    let json = last_json.ok_or_else(|| "yt-dlp returned no JSON metadata".to_string())?;
 
     let video_id = json
         .get("id")
@@ -525,6 +512,112 @@ fn tier_one(
         track,
         video_id,
         already_in_library,
+    })
+}
+
+struct ChildGuard {
+    child: Child,
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl ChildGuard {
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        loop {
+            let mut active = self
+                .active_pid
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(status) = self.child.try_wait()? {
+                if *active == Some(self.child.id()) {
+                    *active = None;
+                }
+                return Ok(status);
+            }
+            drop(active);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .active_pid
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if *active == Some(self.child.id()) {
+            *active = None;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_last_json_object(reader: impl Read) -> Option<Value> {
+    let mut reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    let mut last_json = None;
+    loop {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line_buf.len() > MAX_JSON_LINE_BYTES {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&line_buf);
+                let trimmed = text.trim();
+                if trimmed.starts_with('{') {
+                    if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                        last_json = Some(val);
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    last_json
+}
+
+fn run_ytdlp_last_json_cancellable(
+    command: &mut Command,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    canceled: &AtomicBool,
+    generation: (&AtomicU64, u64),
+) -> Result<(ExitStatus, Option<Value>, Vec<u8>), String> {
+    let mut active = active_pid.lock().unwrap_or_else(|err| err.into_inner());
+    if is_canceled(canceled, generation) {
+        return Err("canceled".to_string());
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("yt-dlp unavailable: {error}"))?;
+    *active = Some(child.id());
+    drop(active);
+
+    let mut child = ChildGuard {
+        child,
+        active_pid: Arc::clone(active_pid),
+    };
+    let stdout = child.child.stdout.take();
+    let stderr = child.child.stderr.take();
+    thread::scope(|scope| {
+        let stderr_handle = thread::Builder::new()
+            .name("tiktok-ytdlp-stderr".into())
+            .stack_size(128 * 1024)
+            .spawn_scoped(scope, move || match stderr {
+                Some(pipe) => read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default(),
+                None => Vec::new(),
+            })
+            .map_err(|error| format!("yt-dlp stderr reader failed: {error}"))?;
+        let last_json = stdout.and_then(read_last_json_object);
+        let status = child
+            .wait()
+            .map_err(|error| format!("yt-dlp wait failed: {error}"))?;
+        drop(child);
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        Ok((status, last_json, stderr_bytes))
     })
 }
 
@@ -587,7 +680,7 @@ fn tier_two(
     }
 
     on_status("Fallback resolver...".into());
-    if canceled.load(Ordering::SeqCst) {
+    if is_canceled(canceled, generation) {
         return Err("canceled".into());
     }
 
@@ -694,7 +787,7 @@ fn tier_two(
             .ends_with(".mp3");
 
     let dest = if is_mp3 { &part } else { &source };
-    stream_to_file_capped(media, dest, MAX_RESPONSE_BYTES, canceled)?;
+    stream_to_file_capped(media, dest, MAX_RESPONSE_BYTES, canceled, generation)?;
     if !is_mp3 {
         let result = transcode(&source, &part, active_pid, canceled, generation);
         let _ = fs::remove_file(&source);
@@ -705,7 +798,7 @@ fn tier_two(
     let mut index = TiktokIndex::load(dir);
     let already_in_library = index.lookup_existing(dir, &video_id).is_some() || final_path.exists();
 
-    if canceled.load(Ordering::SeqCst) {
+    if is_canceled(canceled, generation) {
         let _ = fs::remove_file(&part);
         return Err("canceled".into());
     }
@@ -731,7 +824,7 @@ fn transcode(
     canceled: &Arc<AtomicBool>,
     generation: (&AtomicU64, u64),
 ) -> Result<(), String> {
-    if canceled.load(Ordering::SeqCst) {
+    if is_canceled(canceled, generation) {
         return Err("canceled".into());
     }
 
@@ -760,7 +853,7 @@ fn transcode(
         }
     })?;
 
-    if canceled.load(Ordering::SeqCst) {
+    if is_canceled(canceled, generation) {
         let _ = fs::remove_file(target);
         return Err("canceled".into());
     }
@@ -779,13 +872,14 @@ fn stream_reader_to_file_capped(
     dest: &Path,
     limit: u64,
     canceled: &AtomicBool,
+    generation: (&AtomicU64, u64),
 ) -> Result<(), String> {
     let mut file = File::create(dest).map_err(|error| format!("write audio: {error}"))?;
     let mut buf = [0u8; 8192];
     let mut total = 0u64;
     let res = (|| {
         loop {
-            if canceled.load(Ordering::SeqCst) {
+            if is_canceled(canceled, generation) {
                 return Err("canceled".into());
             }
             let n = match reader.read(&mut buf) {
@@ -814,6 +908,7 @@ fn stream_to_file_capped(
     dest: &Path,
     limit: u64,
     canceled: &AtomicBool,
+    generation: (&AtomicU64, u64),
 ) -> Result<(), String> {
     if let Some(length) = response
         .header("Content-Length")
@@ -823,7 +918,13 @@ fn stream_to_file_capped(
             return Err(format!("response too large ({length} bytes)"));
         }
     }
-    stream_reader_to_file_capped(response.into_reader().take(limit + 1), dest, limit, canceled)
+    stream_reader_to_file_capped(
+        response.into_reader().take(limit + 1),
+        dest,
+        limit,
+        canceled,
+        generation,
+    )
 }
 
 fn read_capped(response: ureq::Response, limit: u64) -> Result<Vec<u8>, String> {
@@ -1063,7 +1164,15 @@ mod tests {
         let dir = temp_dir("stream-cap");
         let ok_path = dir.join("ok.mp3");
         let cancel = AtomicBool::new(false);
-        stream_reader_to_file_capped(io::Cursor::new(b"hello"), &ok_path, 5, &cancel).unwrap();
+        let generation = AtomicU64::new(1);
+        stream_reader_to_file_capped(
+            io::Cursor::new(b"hello"),
+            &ok_path,
+            5,
+            &cancel,
+            (&generation, 1),
+        )
+        .unwrap();
         assert_eq!(fs::read(&ok_path).unwrap(), b"hello");
 
         let big_path = dir.join("big.mp3");
@@ -1072,10 +1181,24 @@ mod tests {
             &big_path,
             1024,
             &cancel,
+            (&generation, 1),
         )
         .unwrap_err();
         assert!(err.contains("size limit"));
         assert!(!big_path.exists());
+
+        // Stale generation cancels even when shared `canceled` has been reset to false.
+        let stale_path = dir.join("stale.mp3");
+        let err = stream_reader_to_file_capped(
+            io::Cursor::new(b"data"),
+            &stale_path,
+            1024,
+            &cancel,
+            (&generation, 0),
+        )
+        .unwrap_err();
+        assert_eq!(err, "canceled");
+        assert!(!stale_path.exists());
 
         cancel.store(true, Ordering::SeqCst);
         let cancelled_path = dir.join("cancelled.mp3");
@@ -1084,12 +1207,27 @@ mod tests {
             &cancelled_path,
             1024,
             &cancel,
+            (&generation, 1),
         )
         .unwrap_err();
         assert_eq!(err, "canceled");
         assert!(!cancelled_path.exists());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_last_json_object_survives_large_progress_prefix() {
+        let mut data = Vec::new();
+        for _ in 0..10_000 {
+            data.extend_from_slice(b"[download]  12.3% of 10.00MiB at 1.00MiB/s ETA 00:08\n");
+        }
+        assert!(data.len() > 512 * 1024);
+        data.extend_from_slice(br#"{"id":"999999","title":"Final"}"#);
+        data.push(b'\n');
+        let json = read_last_json_object(io::Cursor::new(data)).unwrap();
+        assert_eq!(json.get("id").and_then(Value::as_str), Some("999999"));
+        assert_eq!(json.get("title").and_then(Value::as_str), Some("Final"));
     }
 
     #[cfg(unix)]
