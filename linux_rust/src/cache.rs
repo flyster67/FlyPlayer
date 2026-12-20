@@ -188,6 +188,13 @@ impl TrackCache {
         {
             &mut self.entries[i]
         } else {
+            if self.entries.len() >= MAX_ENTRIES {
+                // Evict lowest-scoring existing entry before inserting so a new
+                // prefetched entry (last_used_ts = 0) does not immediately self-evict.
+                self.entries.sort_by(|a, b| a.score().cmp(&b.score()));
+                let excess = self.entries.len() + 1 - MAX_ENTRIES;
+                self.entries.drain(0..excess);
+            }
             self.upsert(track, 0)
         };
         entry.stream_url = stream.url;
@@ -195,7 +202,6 @@ impl TrackCache {
         entry.stream_referer = stream.referer;
         entry.stream_duration_secs = stream.duration_secs;
         entry.stream_expires_ts = now.saturating_add(ttl_secs);
-        self.enforce_cap();
     }
 
     pub fn get_fresh_resolved_stream(
@@ -794,5 +800,24 @@ mod tests {
 
         let ids: Vec<String> = cache.recent_tracks(3).into_iter().map(|t| t.id).collect();
         assert_eq!(ids, vec!["newer", "older", "unplayed"]);
+    }
+
+    #[test]
+    fn set_resolved_stream_does_not_self_evict_when_at_cap() {
+        let mut cache = TrackCache::new_in_dir(PathBuf::new());
+        for i in 0..MAX_ENTRIES {
+            cache
+                .entries
+                .push(entry(track(&format!("t{i}"), SourceMode::YouTube), 100 + i as u64, 1));
+        }
+        let fresh = track("brand_new", SourceMode::YouTube);
+        cache.set_resolved_stream(&fresh, resolved_stream("https://cdn.example/new"), 3600);
+
+        assert_eq!(cache.entries.len(), MAX_ENTRIES);
+        assert_eq!(
+            cache.get_fresh_resolved_stream(&fresh),
+            Some(resolved_stream("https://cdn.example/new"))
+        );
+        assert!(!cache.entries.iter().any(|e| e.track.id == "t0"));
     }
 }

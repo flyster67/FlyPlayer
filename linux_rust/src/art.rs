@@ -217,12 +217,9 @@ impl ArtManager {
                                     guard.insert(url.clone(), art);
                                 }
                             }
-                        }
-                        if let Ok(mut guard) = in_flight_ref.lock() {
-                            guard.remove(&(url, include_cover));
-                        }
-
-                        if !stale {
+                            if let Ok(mut guard) = in_flight_ref.lock() {
+                                guard.remove(&(url, include_cover));
+                            }
                             if let Some(art) = result {
                                 on_art_ref(art);
                             }

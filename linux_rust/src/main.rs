@@ -178,7 +178,7 @@ fn find_wrapped<'a>(state: &'a AppState, top: &stats::WrappedTrack) -> Option<&'
         .entries()
         .iter()
         .filter(|e| !e.track.url.is_empty() && matches_wrapped(&e.track, top))
-        .max_by_key(|e| (e.last_used_ts, e.play_count))
+        .min_by_key(|e| std::cmp::Reverse((e.last_used_ts, e.play_count)))
         .map(|e| &e.track)
         .or_else(|| {
             state
@@ -587,20 +587,11 @@ fn prune_art_cache(state: &mut AppState) {
             }
         }
     }
+    let before = state.art_cache.len();
     state.art_cache.retain(|k, _| keep.contains(k.as_str()));
-    if state.art_cache.len() > ART_CACHE_MAX {
-        let cur_url = state.current_track.as_ref().map(|t| t.art_url.clone());
-        let mut to_drop = state.art_cache.len() - ART_CACHE_MAX;
-        state.art_cache.retain(|k, _| {
-            if to_drop == 0 || cur_url.as_deref() == Some(k.as_str()) {
-                true
-            } else {
-                to_drop -= 1;
-                false
-            }
-        });
+    if state.art_cache.len() < before {
+        state.art_cache.shrink_to_fit();
     }
-    state.art_cache.shrink_to_fit();
 }
 
 fn playlist_storage_index(state: &AppState, card_idx: i32) -> Option<usize> {
@@ -1874,13 +1865,41 @@ fn main() {
                     }
 
                     if state.active_source == SourceMode::Playlists {
-                        let needs_refresh = state.storage.playlists().iter().any(|pl| {
-                            state.expanded_playlists.contains(&pl.id)
-                                && pl.tracks.iter().any(|t| t.art_url == res.url)
-                        });
-                        if needs_refresh {
-                            let q = ui.get_search_query().to_string();
-                            refresh_playlist_cards(&mut state, &ui, &q);
+                        let q = ui.get_search_query().to_string();
+                        let q = q.trim();
+                        for ci in 0..state.playlist_cards_model.row_count() {
+                            let Some(card) = state.playlist_cards_model.row_data(ci) else {
+                                continue;
+                            };
+                            if !card.expanded {
+                                continue;
+                            }
+                            let Some(pl) = state
+                                .storage
+                                .playlists()
+                                .iter()
+                                .find(|p| p.id == card.id.as_str())
+                            else {
+                                continue;
+                            };
+                            if !pl.tracks.iter().any(|t| t.art_url == res.url) {
+                                continue;
+                            }
+                            let sort_mode = state
+                                .playlist_sort_modes
+                                .get(&pl.id)
+                                .copied()
+                                .unwrap_or_default();
+                            let filtered = filtered_playlist_tracks(pl, q, sort_mode);
+                            for (ti, t) in filtered.iter().enumerate() {
+                                if t.art_url == res.url {
+                                    if let Some(mut row) = card.tracks.row_data(ti) {
+                                        row.art = thumb.clone();
+                                        row.has_art = true;
+                                        card.tracks.set_row_data(ti, row);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3072,7 +3091,6 @@ fn main() {
                 let query = ui.get_search_query().to_string();
                 refresh_view_for_source(&mut state, &ui, &query);
                 refresh_playlist_names(&mut state, &ui);
-                refresh_playlist_cards(&mut state, &ui, &query);
                 set_status(&ui, &format!("Deleted {}", track.title), false);
             });
         });
