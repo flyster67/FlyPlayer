@@ -264,7 +264,6 @@ struct GaplessPrebuffer {
     source_url: String,
     cancel: Arc<AtomicBool>,
     cancel_gen: Arc<AtomicU64>,
-    active_pid: Arc<Mutex<Option<u32>>>,
     sink: Arc<GaplessSink>,
     stream: Arc<Mutex<Option<FfmpegPcmStream>>>,
     resolved: Arc<Mutex<Option<crate::search::ResolvedStream>>>,
@@ -275,17 +274,14 @@ impl GaplessPrebuffer {
     fn stop_and_free(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.cancel_gen.fetch_add(1, Ordering::AcqRel);
-        audio_ffmpeg::kill_active_pid(&self.active_pid);
         self.sink.cancel();
         let stream = self.stream.lock().unwrap().take();
         if let Some(mut stream) = stream {
             stream.stop();
         }
-        if let Some(worker) = self.worker.take() {
-            if worker.thread().id() != thread::current().id() {
-                let _ = worker.join();
-            }
-        }
+        // Detach worker instead of blocking the UI thread if it is inside a
+        // synchronous HTTP call; worker checks `cancel` before/after spawning.
+        drop(self.worker.take());
         trim_allocator();
     }
 }
@@ -462,7 +458,6 @@ impl AudioEngine {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_gen = Arc::new(AtomicU64::new(0));
-        let active_pid = Arc::new(Mutex::new(None));
         let sink = Arc::new(GaplessSink::new(
             cached.as_ref().and_then(|s| s.container_fmt.as_deref()).is_some(),
         ));
@@ -551,7 +546,6 @@ impl AudioEngine {
                 source_url: source_url.to_string(),
                 cancel,
                 cancel_gen,
-                active_pid,
                 sink,
                 stream: stream_slot,
                 resolved: resolved_slot,
@@ -1442,7 +1436,6 @@ mod tests {
                 source_url: url.into(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 cancel_gen: Arc::new(AtomicU64::new(0)),
-                active_pid: Arc::new(Mutex::new(None)),
                 sink,
                 stream: Arc::new(Mutex::new(None)),
                 resolved: Arc::new(Mutex::new(None)),

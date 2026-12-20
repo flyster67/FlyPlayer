@@ -1830,11 +1830,11 @@ fn clear_soundcloud_client_id() {
 
 fn get_or_discover_soundcloud_client_id(
     is_stale: &dyn Fn() -> bool,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let cell = SOUNDCLOUD_CLIENT_ID.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cell.lock() {
         if let Some(id) = guard.as_ref() {
-            return Some(id.clone());
+            return Some((id.clone(), true));
         }
     }
     if is_stale() {
@@ -1878,7 +1878,7 @@ fn get_or_discover_soundcloud_client_id(
             *guard = Some(id.clone());
         }
     }
-    found
+    found.map(|id| (id, false))
 }
 
 fn soundcloud_get_bounded(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, bool> {
@@ -1908,7 +1908,7 @@ pub fn try_resolve_soundcloud_direct(
             if is_stale() {
                 return None;
             }
-            let client_id = get_or_discover_soundcloud_client_id(&is_stale)?;
+            let (client_id, used_cached_id) = get_or_discover_soundcloud_client_id(&is_stale)?;
             if is_stale() {
                 return None;
             }
@@ -1921,7 +1921,7 @@ pub fn try_resolve_soundcloud_direct(
                 Ok(buf) => buf,
                 Err(true) => {
                     clear_soundcloud_client_id();
-                    if attempt == 0 {
+                    if attempt == 0 && used_cached_id {
                         continue;
                     }
                     return None;
@@ -1944,7 +1944,7 @@ pub fn try_resolve_soundcloud_direct(
                 Ok(buf) => buf,
                 Err(true) => {
                     clear_soundcloud_client_id();
-                    if attempt == 0 {
+                    if attempt == 0 && used_cached_id {
                         continue;
                     }
                     return None;

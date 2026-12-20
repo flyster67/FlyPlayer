@@ -106,15 +106,24 @@ internal fun computeBufferingState(
     pendingTrackId: String?,
     hasError: Boolean = false,
     isLocal: Boolean = false,
+    playWhenReady: Boolean = true,
 ): BufferingState {
     if (hasError || playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
         return BufferingState(isBuffering = false, pendingTrackId = null, statusText = null)
     }
     if (playbackState == Player.STATE_READY) {
-        val playingStatus = if (isPlaying && !currentTitle.isNullOrBlank()) "Playing: $currentTitle" else null
-        return BufferingState(isBuffering = false, pendingTrackId = null, statusText = playingStatus)
+        val statusText = when {
+            isPlaying && !currentTitle.isNullOrBlank() -> "Playing: $currentTitle"
+            !isPlaying && !currentTitle.isNullOrBlank() -> "Paused: $currentTitle"
+            else -> null
+        }
+        return BufferingState(isBuffering = false, pendingTrackId = null, statusText = statusText)
     }
     if (playbackState == Player.STATE_BUFFERING) {
+        if (!playWhenReady) {
+            val pausedStatus = if (!currentTitle.isNullOrBlank()) "Paused: $currentTitle" else null
+            return BufferingState(isBuffering = false, pendingTrackId = null, statusText = pausedStatus)
+        }
         val stillPending = if (pendingTrackId != null && currentId == pendingTrackId) pendingTrackId else null
         val status = if (!currentTitle.isNullOrBlank() && !isLocal) "Buffering: $currentTitle" else null
         return BufferingState(isBuffering = !isLocal, pendingTrackId = stillPending, statusText = status)
@@ -323,14 +332,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             isPlaying = isPlaying,
             pendingTrackId = pendingPlayTrackId,
             isLocal = active?.isLocal == true,
+            playWhenReady = player.playWhenReady,
         )
         isBuffering = buffering.isBuffering
         pendingPlayTrackId = buffering.pendingTrackId
         val bufferingStatus = buffering.statusText
-        if (bufferingStatus != null && player.playbackState == Player.STATE_READY && isPlaying && status.startsWith("Buffering:")) {
+        if (bufferingStatus != null && player.playbackState == Player.STATE_READY && status.startsWith("Buffering:")) {
             setStatus(bufferingStatus)
         } else if (bufferingStatus != null && player.playbackState == Player.STATE_BUFFERING && !statusIsError) {
-            setStatus(bufferingStatus)
+            if (player.playWhenReady || status.startsWith("Buffering:")) {
+                setStatus(bufferingStatus)
+            }
         }
         if (trackedId != currentId && player.playbackState != Player.STATE_ENDED) {
             currentTrack()?.let {

@@ -1391,13 +1391,14 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
 
     let is_native_local =
         !audio_ffmpeg::is_http_url(&track.url) && audio_ffmpeg::is_native_miniaudio_ext(&track.url);
-    ui.set_is_buffering(!is_native_local);
+    let will_buffer = !is_native_local && !track.url.trim().is_empty();
+    ui.set_is_buffering(will_buffer);
     set_status(
         ui,
-        &if is_native_local {
-            format!("Playing: {}", track.title)
-        } else {
+        &if will_buffer {
             format!("Buffering: {}", track.title)
+        } else {
+            format!("Playing: {}", track.title)
         },
         false,
     );

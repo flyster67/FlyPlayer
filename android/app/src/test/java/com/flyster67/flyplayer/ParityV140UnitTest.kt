@@ -266,10 +266,23 @@ class ParityV140UnitTest {
             playbackState = Player.STATE_READY,
             isPlaying = false,
             pendingTrackId = "yt1",
+            playWhenReady = false,
         )
         assertFalse(readyPaused.isBuffering)
         assertNull(readyPaused.pendingTrackId)
-        assertNull(readyPaused.statusText)
+        assertEquals("Paused: Song", readyPaused.statusText)
+
+        val bufferingPaused = computeBufferingState(
+            currentId = "yt1",
+            currentTitle = "Song",
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            pendingTrackId = "yt1",
+            playWhenReady = false,
+        )
+        assertFalse(bufferingPaused.isBuffering)
+        assertNull(bufferingPaused.pendingTrackId)
+        assertEquals("Paused: Song", bufferingPaused.statusText)
 
         val ended = computeBufferingState("yt1", "Song", Player.STATE_ENDED, false, "yt1")
         assertFalse(ended.isBuffering)

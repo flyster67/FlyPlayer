@@ -716,20 +716,22 @@ object Online {
     private fun getOrDiscoverSoundCloudClientId(): String? {
         synchronized(soundCloudClientIdLock) {
             cachedSoundCloudClientId?.let { return it }
-            val homeResp = getHttp(SOUNDCLOUD_HOME_URL, WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: return null
-            if (homeResp.first !in 200..299) return null
-            val scripts = extractSoundCloudScriptUrls(homeResp.second, SOUNDCLOUD_MAX_SCRIPTS)
-            for (scriptUrl in scripts.asReversed()) {
-                val jsResp = getHttp(scriptUrl, WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: continue
-                if (jsResp.first !in 200..299) continue
-                val found = extractSoundCloudClientId(jsResp.second)
-                if (found != null) {
-                    cachedSoundCloudClientId = found
-                    return found
-                }
-            }
-            return null
         }
+        val homeResp = getHttp(SOUNDCLOUD_HOME_URL, WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: return null
+        if (homeResp.first !in 200..299) return null
+        val scripts = extractSoundCloudScriptUrls(homeResp.second, SOUNDCLOUD_MAX_SCRIPTS)
+        for (scriptUrl in scripts.asReversed()) {
+            val jsResp = getHttp(scriptUrl, WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: continue
+            if (jsResp.first !in 200..299) continue
+            val found = extractSoundCloudClientId(jsResp.second)
+            if (found != null) {
+                synchronized(soundCloudClientIdLock) {
+                    cachedSoundCloudClientId = found
+                }
+                return found
+            }
+        }
+        return null
     }
 
     private fun getHttp(url: String, userAgent: String, maxBytes: Int): Pair<Int, String>? {
