@@ -9,6 +9,27 @@ use crate::audio_ffmpeg::{self, FfmpegPcmStream, StreamError, StreamHeaders};
 use crate::audio_miniaudio::{self, FP_MA_MODE_FILE, FP_MA_MODE_PCM};
 use crate::types::{trim_allocator, RepeatMode};
 
+pub const GAPLESS_TRIGGER_REMAINING_SECS: f64 = 5.0;
+pub const GAPLESS_PREBUFFER_BYTES: usize = 128 * 1024;
+const GAPLESS_PREBUFFER_SAMPLES: usize = GAPLESS_PREBUFFER_BYTES / std::mem::size_of::<f32>();
+
+pub fn should_trigger_gapless(pos: f64, duration: f64) -> bool {
+    duration > 0.0
+        && pos.is_finite()
+        && duration.is_finite()
+        && (duration - pos) <= GAPLESS_TRIGGER_REMAINING_SECS
+        && (duration - pos) > 0.1
+}
+
+fn should_retry_without_container_fmt(
+    error: &StreamError,
+    saw_pcm: bool,
+    had_container_fmt: bool,
+    already_retried: bool,
+) -> bool {
+    matches!(error, StreamError::Other(_)) && !saw_pcm && had_container_fmt && !already_retried
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioUpdate {
     Position(f64),
@@ -26,6 +47,7 @@ enum EngineEvent {
     FileLoaded,
     Update(AudioUpdate),
     HttpForbidden { tier: u8, message: String },
+    ContainerFmtRetry { message: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +64,231 @@ struct TickState {
 }
 
 type TickControl = Arc<(Mutex<TickState>, Condvar)>;
+
+type AttachedTarget = (
+    Arc<Mutex<audio_miniaudio::AudioEngine>>,
+    LoadEvents,
+    TickControl,
+);
+
+enum GaplessSinkState {
+    Prebuffering { buf: Vec<f32> },
+    Attached(AttachedTarget),
+    Cancelled,
+}
+
+struct GaplessSinkInner {
+    state: GaplessSinkState,
+    eof: bool,
+    error: Option<StreamError>,
+    saw_pcm: bool,
+    had_container_fmt: bool,
+}
+
+struct GaplessSink {
+    inner: Mutex<GaplessSinkInner>,
+    wake: Condvar,
+}
+
+impl GaplessSink {
+    fn new(had_container_fmt: bool) -> Self {
+        Self {
+            inner: Mutex::new(GaplessSinkInner {
+                state: GaplessSinkState::Prebuffering { buf: Vec::new() },
+                eof: false,
+                error: None,
+                saw_pcm: false,
+                had_container_fmt,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn set_had_container_fmt(&self, had: bool) {
+        self.inner.lock().unwrap().had_container_fmt = had;
+    }
+
+    fn is_ready_for_handoff(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        if inner.error.is_some() {
+            return false;
+        }
+        match &inner.state {
+            GaplessSinkState::Prebuffering { buf } => !buf.is_empty() || inner.eof,
+            GaplessSinkState::Attached(_) | GaplessSinkState::Cancelled => false,
+        }
+    }
+
+    /// Transitions from `Prebuffering` to `Attached`, returning any buffered PCM and early-EOF flag.
+    fn attach(&self, target: AttachedTarget) -> Option<(Vec<f32>, bool, bool)> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.error.is_some() {
+            return None;
+        }
+        let GaplessSinkState::Prebuffering { .. } = &inner.state else {
+            return None;
+        };
+        let prev = std::mem::replace(&mut inner.state, GaplessSinkState::Attached(target));
+        let buf = match prev {
+            GaplessSinkState::Prebuffering { buf } => buf,
+            _ => unreachable!(),
+        };
+        let eof = inner.eof;
+        let had_container_fmt = inner.had_container_fmt;
+        self.wake.notify_all();
+        Some((buf, eof, had_container_fmt))
+    }
+
+    fn cancel(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let prev = std::mem::replace(&mut inner.state, GaplessSinkState::Cancelled);
+        drop(prev); // Drops any buffered Vec<f32> immediately.
+        self.wake.notify_all();
+    }
+
+    fn push_pcm(&self, samples: &[f32], cached_target: &mut Option<AttachedTarget>) -> usize {
+        let target = if let Some(target) = cached_target.as_ref() {
+            target.clone()
+        } else {
+            let mut inner = self.inner.lock().unwrap();
+            loop {
+                match &mut inner.state {
+                    GaplessSinkState::Prebuffering { buf } => {
+                        let space = GAPLESS_PREBUFFER_SAMPLES.saturating_sub(buf.len());
+                        if space > 0 {
+                            let take = samples.len().min(space);
+                            buf.extend_from_slice(&samples[..take]);
+                            if !samples.is_empty() {
+                                inner.saw_pcm = true;
+                            }
+                            return take;
+                        }
+                        inner = self.wake.wait(inner).unwrap();
+                    }
+                    GaplessSinkState::Attached(target) => {
+                        let cloned = target.clone();
+                        drop(inner);
+                        *cached_target = Some(cloned.clone());
+                        break cloned;
+                    }
+                    GaplessSinkState::Cancelled => return samples.len(),
+                }
+            }
+        };
+        let (backend, events, tick) = target;
+        let (state, wake) = &*tick;
+        let state = wake
+            .wait_while(state.lock().unwrap(), |state| {
+                !state.playing && !state.shutdown && events.is_current()
+            })
+            .unwrap();
+        drop(state);
+        let backend = backend.lock().unwrap();
+        if events.is_current() {
+            backend.pcm_push(samples).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn on_eof(&self) {
+        let target = {
+            let mut inner = self.inner.lock().unwrap();
+            match &inner.state {
+                GaplessSinkState::Prebuffering { .. } => {
+                    inner.eof = true;
+                    None
+                }
+                GaplessSinkState::Attached((backend, events, _)) => {
+                    Some((Arc::clone(backend), events.clone()))
+                }
+                GaplessSinkState::Cancelled => None,
+            }
+        };
+        if let Some((backend, events)) = target {
+            let mut backend = backend.lock().unwrap();
+            if events.is_current() {
+                backend.pcm_mark_eof();
+            }
+            drop(backend);
+            events.wakeup();
+        }
+    }
+
+    fn on_error(&self, error: StreamError, source_url: &str) {
+        let attached = {
+            let mut inner = self.inner.lock().unwrap();
+            match &inner.state {
+                GaplessSinkState::Prebuffering { .. } => {
+                    inner.error = Some(error);
+                    return;
+                }
+                GaplessSinkState::Attached((_, events, _)) => {
+                    Some((events.clone(), inner.saw_pcm, inner.had_container_fmt))
+                }
+                GaplessSinkState::Cancelled => None,
+            }
+        };
+        if let Some((events, saw_pcm, had_container_fmt)) = attached {
+            dispatch_stream_error(&events, error, 0, source_url, saw_pcm, had_container_fmt);
+        }
+    }
+}
+
+fn dispatch_stream_error(
+    events: &LoadEvents,
+    error: StreamError,
+    tier_num: u8,
+    source_url: &str,
+    saw_pcm: bool,
+    had_container_fmt: bool,
+) {
+    if error.is_http_forbidden()
+        && tier_num <= 1
+        && audio_ffmpeg::needs_ytdlp_resolve(source_url)
+    {
+        events.send(EngineEvent::HttpForbidden {
+            tier: tier_num,
+            message: error.message(),
+        });
+    } else if should_retry_without_container_fmt(&error, saw_pcm, had_container_fmt, false) {
+        events.send(EngineEvent::ContainerFmtRetry {
+            message: error.message(),
+        });
+    } else {
+        events.send(EngineEvent::Update(AudioUpdate::Error(error.message())));
+    }
+}
+
+struct GaplessPrebuffer {
+    source_url: String,
+    cancel: Arc<AtomicBool>,
+    cancel_gen: Arc<AtomicU64>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+    sink: Arc<GaplessSink>,
+    stream: Arc<Mutex<Option<FfmpegPcmStream>>>,
+    resolved: Arc<Mutex<Option<crate::search::ResolvedStream>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl GaplessPrebuffer {
+    fn stop_and_free(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_gen.fetch_add(1, Ordering::AcqRel);
+        audio_ffmpeg::kill_active_pid(&self.active_pid);
+        self.sink.cancel();
+        let stream = self.stream.lock().unwrap().take();
+        if let Some(mut stream) = stream {
+            stream.stop();
+        }
+        if let Some(worker) = self.worker.take() {
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+        trim_allocator();
+    }
+}
 
 #[derive(Clone)]
 struct LoadEvents {
@@ -77,6 +324,8 @@ pub struct AudioEngine {
     stream: Arc<Mutex<Option<FfmpegPcmStream>>>,
     resolved_stream: Arc<Mutex<Option<crate::search::ResolvedStream>>>,
     use_pipe_fallback: Arc<AtomicBool>,
+    container_fmt_retried: bool,
+    gapless: Option<GaplessPrebuffer>,
     event_tx: mpsc::Sender<(u64, EngineEvent)>,
     event_rx: mpsc::Receiver<(u64, EngineEvent)>,
     on_wakeup: Arc<dyn Fn() + Send + Sync>,
@@ -105,6 +354,8 @@ impl AudioEngine {
             stream: Arc::new(Mutex::new(None)),
             resolved_stream: Arc::new(Mutex::new(None)),
             use_pipe_fallback: Arc::new(AtomicBool::new(false)),
+            container_fmt_retried: false,
+            gapless: None,
             event_tx,
             event_rx,
             on_wakeup: Arc::new(on_wakeup),
@@ -178,6 +429,157 @@ impl AudioEngine {
         Ok(())
     }
 
+    pub fn cancel_gapless(&mut self) {
+        if let Some(mut prebuf) = self.gapless.take() {
+            prebuf.stop_and_free();
+        }
+    }
+
+    pub fn prepare_gapless(
+        &mut self,
+        source_url: &str,
+        cached: Option<crate::search::ResolvedStream>,
+        _known_duration: Option<f64>,
+    ) {
+        let trimmed = source_url.trim();
+        if trimmed.is_empty() {
+            self.cancel_gapless();
+            return;
+        }
+        // miniaudio shim is a singleton; native local files load in <1 ms without pre-buffering.
+        if !audio_ffmpeg::is_http_url(trimmed) && audio_ffmpeg::is_native_miniaudio_ext(trimmed) {
+            self.cancel_gapless();
+            return;
+        }
+        if self
+            .gapless
+            .as_ref()
+            .is_some_and(|prebuf| prebuf.source_url == source_url)
+        {
+            return;
+        }
+        self.cancel_gapless();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_gen = Arc::new(AtomicU64::new(0));
+        let active_pid = Arc::new(Mutex::new(None));
+        let sink = Arc::new(GaplessSink::new(
+            cached.as_ref().and_then(|s| s.container_fmt.as_deref()).is_some(),
+        ));
+        let stream_slot = Arc::new(Mutex::new(None));
+        let resolved_slot = Arc::new(Mutex::new(cached.clone()));
+
+        let worker_url = source_url.to_string();
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_gen = Arc::clone(&cancel_gen);
+        let worker_sink = Arc::clone(&sink);
+        let worker_stream = Arc::clone(&stream_slot);
+        let worker_resolved = Arc::clone(&resolved_slot);
+
+        let worker = thread::Builder::new()
+            .name("fp-gapless".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                if worker_cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let resolved = match cached {
+                    Some(stream) => stream,
+                    None if audio_ffmpeg::needs_ytdlp_resolve(&worker_url) => {
+                        let res = crate::search::try_resolve_fast_only(
+                            &worker_url,
+                            Some((&worker_gen, 0)),
+                        );
+                        trim_allocator();
+                        match res {
+                            Some(stream) => stream,
+                            None => return,
+                        }
+                    }
+                    None => crate::search::ResolvedStream {
+                        url: worker_url.clone(),
+                        ..Default::default()
+                    },
+                };
+                if worker_cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                worker_sink.set_had_container_fmt(resolved.container_fmt.is_some());
+                *worker_resolved.lock().unwrap() = Some(resolved.clone());
+
+                let mut slot = worker_stream.lock().unwrap();
+                if worker_cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let push_sink = Arc::clone(&worker_sink);
+                let mut cached_target = None;
+                let eof_sink = Arc::clone(&worker_sink);
+                let err_sink = Arc::clone(&worker_sink);
+                let err_url = worker_url.clone();
+                let spawn_result = FfmpegPcmStream::spawn_with_headers(
+                    resolved.url,
+                    0.0,
+                    Some(StreamHeaders {
+                        user_agent: resolved.user_agent,
+                        referer: resolved.referer,
+                        container_fmt: resolved.container_fmt,
+                    }),
+                    move |samples| push_sink.push_pcm(samples, &mut cached_target),
+                    || {},
+                    move || eof_sink.on_eof(),
+                    move |error| err_sink.on_error(error, &err_url),
+                );
+                match spawn_result {
+                    Ok(stream) => {
+                        if worker_cancel.load(Ordering::Acquire) {
+                            drop(slot);
+                            let mut s = stream;
+                            s.stop();
+                        } else {
+                            *slot = Some(stream);
+                        }
+                    }
+                    Err(error) => {
+                        worker_sink.on_error(StreamError::Other(error), &worker_url);
+                    }
+                }
+            })
+            .ok();
+
+        if worker.is_some() {
+            self.gapless = Some(GaplessPrebuffer {
+                source_url: source_url.to_string(),
+                cancel,
+                cancel_gen,
+                active_pid,
+                sink,
+                stream: stream_slot,
+                resolved: resolved_slot,
+                worker,
+            });
+        }
+    }
+
+    fn take_ready_gapless(&mut self, source_url: &str) -> Option<GaplessPrebuffer> {
+        let matches = self
+            .gapless
+            .as_ref()
+            .is_some_and(|prebuf| prebuf.source_url == source_url);
+        if !matches {
+            self.cancel_gapless();
+            return None;
+        }
+        let ready = self.gapless.as_ref().is_some_and(|prebuf| {
+            prebuf.stream.lock().unwrap().is_some() && prebuf.sink.is_ready_for_handoff()
+        });
+        if ready {
+            self.gapless.take()
+        } else {
+            self.cancel_gapless();
+            None
+        }
+    }
+
     #[allow(dead_code)]
     pub fn play(&mut self, url: &str) {
         self.play_with_cached(url, None, None);
@@ -192,20 +594,77 @@ impl AudioEngine {
         if source_url.trim().is_empty() {
             return;
         }
+        let gapless_handoff = self.take_ready_gapless(source_url);
         self.stop();
         self.duration = known_duration
             .filter(|duration| *duration > 0.0)
             .unwrap_or(0.0);
         *self.resolved_stream.lock().unwrap() = cached;
         self.use_pipe_fallback.store(false, Ordering::Release);
+        self.container_fmt_retried = false;
         self.current_url = source_url.to_string();
         self.autoplay_on_load = true;
         self.is_playing = false;
         self.paused = false;
         if let Err(error) = self.initialize_backend() {
+            if let Some(mut prebuf) = gapless_handoff {
+                prebuf.stop_and_free();
+            }
             self.load_events()
                 .send(EngineEvent::Update(AudioUpdate::Error(error)));
             return;
+        }
+
+        if let Some(mut prebuf) = gapless_handoff {
+            let backend = self.backend.as_ref().map(Arc::clone).unwrap();
+            let events = self.load_events();
+            let target = (Arc::clone(&backend), events.clone(), Arc::clone(&self.tick));
+            // Hold `backend` across `pcm_reset` -> `attach` -> `pcm_push` so the woken
+            // FFmpeg thread cannot race ahead of the pre-buffered samples or reset.
+            let attached = {
+                let mut guard = backend.lock().unwrap();
+                let res = prebuf.sink.attach(target);
+                if let Some((buf, eof, _had_container_fmt)) = res {
+                    guard.pcm_reset();
+                    let mut offset = 0;
+                    while offset < buf.len() {
+                        let pushed = guard.pcm_push(&buf[offset..]).unwrap_or(0);
+                        if pushed == 0 {
+                            break;
+                        }
+                        offset += pushed;
+                    }
+                    if eof {
+                        guard.pcm_mark_eof();
+                    }
+                    drop(guard);
+                    drop(buf);
+                    trim_allocator();
+                    true
+                } else {
+                    false
+                }
+            };
+            if attached {
+                if let Some(resolved) = prebuf.resolved.lock().unwrap().clone() {
+                    if self.duration <= 0.0 {
+                        if let Some(dur) = resolved.duration_secs.filter(|d| *d > 0) {
+                            self.duration = dur as f64;
+                            events.send(EngineEvent::Update(AudioUpdate::Duration(dur as f64)));
+                        }
+                    }
+                    *self.resolved_stream.lock().unwrap() = Some(resolved);
+                }
+                if let Some(stream) = prebuf.stream.lock().unwrap().take() {
+                    *self.stream.lock().unwrap() = Some(stream);
+                }
+                if let Some(worker) = prebuf.worker.take() {
+                    let _ = worker.join();
+                }
+                events.send(EngineEvent::FileLoaded);
+                return;
+            }
+            prebuf.stop_and_free();
         }
 
         if !audio_ffmpeg::is_http_url(source_url)
@@ -328,6 +787,13 @@ impl AudioEngine {
                 let eof_backend = Arc::clone(&backend);
                 let ready_sent = Arc::new(AtomicBool::new(false));
                 let push_ready_sent = Arc::clone(&ready_sent);
+                let saw_pcm = Arc::new(AtomicBool::new(false));
+                let push_saw_pcm = Arc::clone(&saw_pcm);
+                let err_saw_pcm = Arc::clone(&saw_pcm);
+                let had_container_fmt = resolved
+                    .as_ref()
+                    .and_then(|s| s.container_fmt.as_deref())
+                    .is_some();
                 let push_events = events.clone();
                 let ready_events = events.clone();
                 let eof_events = events.clone();
@@ -338,6 +804,9 @@ impl AudioEngine {
                     LoadTier::YtdlpPipe => 2,
                 };
                 let push_pcm = move |samples: &[f32]| {
+                    if !samples.is_empty() {
+                        push_saw_pcm.store(true, Ordering::Release);
+                    }
                     if push_ready_sent.load(Ordering::Acquire) {
                         let (state, wake) = &*tick;
                         let state = wake
@@ -367,17 +836,14 @@ impl AudioEngine {
                     eof_events.wakeup();
                 };
                 let on_error = move |error: StreamError| {
-                    if error.is_http_forbidden()
-                        && matches!(tier, LoadTier::Fast | LoadTier::FreshYtdlp)
-                        && audio_ffmpeg::needs_ytdlp_resolve(&source_url)
-                    {
-                        error_events.send(EngineEvent::HttpForbidden {
-                            tier: tier_num,
-                            message: error.message(),
-                        });
-                    } else {
-                        error_events.send(EngineEvent::Update(AudioUpdate::Error(error.message())));
-                    }
+                    dispatch_stream_error(
+                        &error_events,
+                        error,
+                        tier_num,
+                        &source_url,
+                        err_saw_pcm.load(Ordering::Acquire),
+                        had_container_fmt,
+                    );
                 };
                 let stream = if tier == LoadTier::YtdlpPipe {
                     FfmpegPcmStream::spawn_ytdlp_piped_ffmpeg(
@@ -391,6 +857,7 @@ impl AudioEngine {
                         Some(StreamHeaders {
                             user_agent: stream.user_agent,
                             referer: stream.referer,
+                            container_fmt: stream.container_fmt,
                         }),
                         push_pcm,
                         on_ready,
@@ -486,6 +953,7 @@ impl AudioEngine {
 
     pub fn stop(&mut self) {
         self.cancel_pending();
+        self.cancel_gapless();
         if let Some(backend) = &self.backend {
             let mut backend = backend.lock().unwrap();
             let _ = backend.stop();
@@ -493,6 +961,7 @@ impl AudioEngine {
         }
         self.resolved_stream.lock().unwrap().take();
         self.use_pipe_fallback.store(false, Ordering::Release);
+        self.container_fmt_retried = false;
         self.file_loaded = false;
         self.pcm_seek_offset = 0.0;
         self.current_url.clear();
@@ -508,6 +977,7 @@ impl AudioEngine {
         if self.current_url.is_empty() || !seconds.is_finite() {
             return;
         }
+        self.cancel_gapless();
         let target = if self.duration > 0.0 {
             seconds.clamp(0.0, self.duration)
         } else {
@@ -591,6 +1061,57 @@ impl AudioEngine {
                     updates.push(AudioUpdate::Error(error));
                 }
                 EngineEvent::Update(update) => updates.push(update),
+                EngineEvent::ContainerFmtRetry { message } => {
+                    let had_fmt = self
+                        .resolved_stream
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|s| s.container_fmt.as_deref())
+                        .is_some();
+                    if self.container_fmt_retried || !had_fmt {
+                        self.stop();
+                        updates.push(AudioUpdate::PlayState(false));
+                        updates.push(AudioUpdate::Error(message));
+                        continue;
+                    }
+                    let source_url = self.current_url.clone();
+                    let resume_at = if self.file_loaded {
+                        self.position
+                    } else {
+                        self.pcm_seek_offset
+                    };
+                    let autoplay = self.autoplay_on_load;
+                    let paused = self.paused;
+                    let duration = self.duration;
+                    let use_pipe = self.use_pipe_fallback.load(Ordering::Acquire);
+
+                    self.cancel_pending();
+                    if let Some(resolved) = self.resolved_stream.lock().unwrap().as_mut() {
+                        resolved.container_fmt = None;
+                    }
+                    self.container_fmt_retried = true;
+                    self.file_loaded = false;
+                    self.is_playing = false;
+                    self.current_url = source_url;
+                    self.position = resume_at;
+                    self.pcm_seek_offset = resume_at;
+                    self.duration = duration;
+                    self.autoplay_on_load = autoplay;
+                    self.paused = paused;
+                    if let Some(backend) = &self.backend {
+                        backend.lock().unwrap().pcm_reset();
+                    }
+                    self.spawn_loader(
+                        resume_at,
+                        duration <= 0.0,
+                        if use_pipe {
+                            LoadTier::YtdlpPipe
+                        } else {
+                            LoadTier::Fast
+                        },
+                    );
+                }
                 EngineEvent::HttpForbidden { tier, message } => {
                     if tier > 1 {
                         self.stop();
@@ -778,7 +1299,181 @@ mod tests {
         assert!(engine.tick_thread.is_none());
         assert!(engine.loader.is_none());
         assert!(engine.stream.lock().unwrap().is_none());
+        assert!(engine.gapless.is_none());
         assert_eq!(wakeups.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn gapless_trigger_window_checks_bounds() {
+        assert_eq!(GAPLESS_TRIGGER_REMAINING_SECS, 5.0);
+        assert_eq!(GAPLESS_PREBUFFER_BYTES, 128 * 1024);
+        assert!(should_trigger_gapless(175.0, 180.0));
+        assert!(should_trigger_gapless(179.5, 180.0));
+        assert!(!should_trigger_gapless(174.9, 180.0));
+        assert!(!should_trigger_gapless(179.95, 180.0));
+        assert!(!should_trigger_gapless(180.0, 180.0));
+        assert!(!should_trigger_gapless(0.0, 0.0));
+        assert!(!should_trigger_gapless(f64::NAN, 180.0));
+    }
+
+    #[test]
+    fn container_fmt_retry_helper_and_state_prevent_loops() {
+        assert!(should_retry_without_container_fmt(
+            &StreamError::Other("Invalid data".into()),
+            false,
+            true,
+            false
+        ));
+        assert!(!should_retry_without_container_fmt(
+            &StreamError::Other("Invalid data".into()),
+            true,
+            true,
+            false
+        ));
+        assert!(!should_retry_without_container_fmt(
+            &StreamError::Other("Invalid data".into()),
+            false,
+            false,
+            false
+        ));
+        assert!(!should_retry_without_container_fmt(
+            &StreamError::Other("Invalid data".into()),
+            false,
+            true,
+            true
+        ));
+        assert!(!should_retry_without_container_fmt(
+            &StreamError::HttpForbidden("HTTP 403".into()),
+            false,
+            true,
+            false
+        ));
+        assert!(!should_retry_without_container_fmt(
+            &StreamError::NoAudioStream,
+            false,
+            true,
+            false
+        ));
+
+        let mut engine = loading_engine();
+        let source_url = engine.current_url.clone();
+        engine.duration = 120.0;
+        engine.pcm_seek_offset = 10.0;
+        *engine.resolved_stream.lock().unwrap() = Some(crate::search::ResolvedStream {
+            url: "https://cdn.test/audio".into(),
+            container_fmt: Some("matroska".into()),
+            ..Default::default()
+        });
+        let generation = engine.generation.load(Ordering::Acquire);
+        engine.load_events().send(EngineEvent::ContainerFmtRetry {
+            message: "FFmpeg failed: invalid data".into(),
+        });
+        assert!(engine.drain_events().is_empty());
+        assert_eq!(engine.current_url, source_url);
+        assert!(engine.container_fmt_retried);
+        assert_eq!(
+            engine
+                .resolved_stream
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .container_fmt,
+            None
+        );
+        assert_eq!(engine.generation.load(Ordering::Acquire), generation + 1);
+
+        // Second retry attempt must fail cleanly instead of looping.
+        engine.load_events().send(EngineEvent::ContainerFmtRetry {
+            message: "still bad".into(),
+        });
+        assert_eq!(
+            engine.drain_events(),
+            vec![
+                AudioUpdate::PlayState(false),
+                AudioUpdate::Error("still bad".into()),
+            ]
+        );
+        assert!(engine.current_url.is_empty());
+    }
+
+    #[test]
+    fn gapless_sink_handoff_and_early_eof_and_cancel() {
+        let sink = GaplessSink::new(true);
+        let mut target = None;
+        let samples = vec![0.25_f32; 16];
+        assert_eq!(sink.push_pcm(&samples, &mut target), 16);
+        assert!(sink.is_ready_for_handoff());
+        sink.on_eof();
+
+        let engine = AudioEngine::new(|| {}).unwrap();
+        let dummy_backend = {
+            // Skip real miniaudio device; test GaplessSink state transition directly.
+            let mut inner = sink.inner.lock().unwrap();
+            assert!(inner.eof);
+            assert!(inner.saw_pcm);
+            assert!(inner.had_container_fmt);
+            let prev = std::mem::replace(&mut inner.state, GaplessSinkState::Cancelled);
+            match prev {
+                GaplessSinkState::Prebuffering { buf } => {
+                    assert_eq!(buf, samples);
+                }
+                _ => panic!("expected Prebuffering"),
+            }
+            drop(inner);
+            assert!(!sink.is_ready_for_handoff());
+            assert_eq!(sink.push_pcm(&[1.0, 2.0], &mut target), 2);
+            engine
+        };
+        drop(dummy_backend);
+    }
+
+    #[test]
+    fn gapless_cancelled_on_stop_seek_and_native_prepare() {
+        let mut engine = loading_engine();
+        engine.prepare_gapless("/music/local.mp3", None, None);
+        assert!(engine.gapless.is_none());
+
+        let make_prebuf = |url: &str| {
+            let sink = Arc::new(GaplessSink::new(false));
+            let mut target = None;
+            sink.push_pcm(&[0.5_f32; 8], &mut target);
+            GaplessPrebuffer {
+                source_url: url.into(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                cancel_gen: Arc::new(AtomicU64::new(0)),
+                active_pid: Arc::new(Mutex::new(None)),
+                sink,
+                stream: Arc::new(Mutex::new(None)),
+                resolved: Arc::new(Mutex::new(None)),
+                worker: None,
+            }
+        };
+
+        // Stop cancels gapless
+        let prebuf = make_prebuf("https://cdn.test/next1");
+        let cancel_flag = Arc::clone(&prebuf.cancel);
+        engine.gapless = Some(prebuf);
+        engine.stop();
+        assert!(engine.gapless.is_none());
+        assert!(cancel_flag.load(Ordering::Acquire));
+
+        // Seek cancels gapless
+        engine.current_url = "https://cdn.test/current".into();
+        let prebuf = make_prebuf("https://cdn.test/next2");
+        let cancel_flag = Arc::clone(&prebuf.cancel);
+        engine.gapless = Some(prebuf);
+        engine.seek_absolute(12.0);
+        assert!(engine.gapless.is_none());
+        assert!(cancel_flag.load(Ordering::Acquire));
+
+        // Non-matching take_ready_gapless cancels gapless
+        let prebuf = make_prebuf("https://cdn.test/next3");
+        let cancel_flag = Arc::clone(&prebuf.cancel);
+        engine.gapless = Some(prebuf);
+        assert!(engine.take_ready_gapless("https://cdn.test/other").is_none());
+        assert!(engine.gapless.is_none());
+        assert!(cancel_flag.load(Ordering::Acquire));
     }
 
     #[test]

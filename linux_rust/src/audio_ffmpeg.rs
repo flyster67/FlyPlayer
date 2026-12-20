@@ -12,7 +12,7 @@ use crate::types::hide_window;
 
 pub const FFMPEG_SAMPLE_RATE: u32 = 48_000;
 pub const FFMPEG_CHANNELS: u32 = 2;
-pub const READY_PREBUFFER_BYTES: usize = 24 * 1024;
+pub const READY_PREBUFFER_BYTES: usize = 12 * 1024;
 
 const FRAME_BYTES: usize = FFMPEG_CHANNELS as usize * std::mem::size_of::<f32>();
 const STDOUT_CAP: usize = 64 * 1024;
@@ -23,6 +23,21 @@ const BACKPRESSURE_DELAY: Duration = Duration::from_millis(5);
 pub struct StreamHeaders {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
+    pub container_fmt: Option<String>,
+}
+
+fn sanitize_container_fmt(fmt: &str) -> Option<&str> {
+    if fmt.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return None;
+    }
+    let trimmed = fmt.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .then_some(trimmed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,13 +175,14 @@ pub fn build_ffmpeg_args_with_headers(
         .into_iter()
         .map(String::from)
         .collect();
+    let mut container_fmt = None;
     if is_http_url(input) {
         args.extend(
             [
                 "-probesize",
-                "32768",
+                "16384",
                 "-analyzeduration",
-                "200000",
+                "100000",
                 "-fflags",
                 "+nobuffer+discardcorrupt",
                 "-reconnect",
@@ -192,10 +208,16 @@ pub fn build_ffmpeg_args_with_headers(
                     args.extend(["-headers".into(), format!("Referer: {referer}\r\n")]);
                 }
             }
+            if let Some(fmt) = headers.container_fmt.as_deref().and_then(sanitize_container_fmt) {
+                container_fmt = Some(fmt);
+            }
         }
     }
     if start_sec > 0.0 {
         args.extend(["-ss".into(), format!("{start_sec:.3}")]);
+    }
+    if let Some(fmt) = container_fmt {
+        args.extend(["-f".into(), fmt.into()]);
     }
     args.extend(
         ["-i", input, "-vn", "-sn", "-dn", "-f", "f32le", "-ac"]
@@ -1032,9 +1054,9 @@ mod tests {
                 "-loglevel",
                 "error",
                 "-probesize",
-                "32768",
+                "16384",
                 "-analyzeduration",
-                "200000",
+                "100000",
                 "-fflags",
                 "+nobuffer+discardcorrupt",
                 "-reconnect",
@@ -1064,6 +1086,7 @@ mod tests {
         let headers = StreamHeaders {
             user_agent: Some("FlyPlayer/1.0".into()),
             referer: Some("https://example.test/watch".into()),
+            container_fmt: Some("matroska".into()),
         };
         let input = "https://cdn.test/song";
         let args = build_ffmpeg_args_with_headers(input, 12.34567, Some(&headers));
@@ -1076,9 +1099,9 @@ mod tests {
                 "-loglevel",
                 "error",
                 "-probesize",
-                "32768",
+                "16384",
                 "-analyzeduration",
-                "200000",
+                "100000",
                 "-fflags",
                 "+nobuffer+discardcorrupt",
                 "-reconnect",
@@ -1093,6 +1116,8 @@ mod tests {
                 "Referer: https://example.test/watch\r\n",
                 "-ss",
                 "12.346",
+                "-f",
+                "matroska",
             ]
         );
         assert_eq!(args[input_index + 1], input);
@@ -1108,17 +1133,21 @@ mod tests {
         let headers = StreamHeaders {
             user_agent: Some(" \tFly\rPlayer\n/1.0\r\n ".into()),
             referer: Some(" \r\nhttps://example.test/\r\nwatch\n ".into()),
+            container_fmt: Some(" mp4 ".into()),
         };
         let args = build_ffmpeg_args_with_headers(input, 0.0, Some(&headers));
         let ua = args.iter().position(|arg| arg == "-user_agent").unwrap();
         let referer = args.iter().position(|arg| arg == "-headers").unwrap();
+        let input_index = args.iter().position(|arg| arg == "-i").unwrap();
         assert_eq!(args[ua + 1], "FlyPlayer/1.0");
         assert_eq!(args[referer + 1], "Referer: https://example.test/watch\r\n");
+        assert_eq!(&args[input_index - 2..input_index], ["-f", "mp4"]);
         for headers in [
             StreamHeaders::default(),
             StreamHeaders {
                 user_agent: Some(" \r\n\t".into()),
                 referer: Some("\n \r\n".into()),
+                container_fmt: Some("   ".into()),
             },
         ] {
             assert_eq!(
@@ -1126,6 +1155,30 @@ mod tests {
                 build_ffmpeg_args(input, 0.0)
             );
         }
+    }
+
+    #[test]
+    fn ready_prebuffer_is_12kib_and_invalid_container_fmt_is_ignored() {
+        assert_eq!(READY_PREBUFFER_BYTES, 12 * 1024);
+        let input = "https://cdn.test/song";
+        for bad in ["", "   ", "mp4;rm -rf", "matroska/evil", "ogg\n", "-f"] {
+            let headers = StreamHeaders {
+                container_fmt: Some(bad.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_ffmpeg_args_with_headers(input, 0.0, Some(&headers)),
+                build_ffmpeg_args(input, 0.0),
+                "invalid container_fmt should be ignored: {bad:?}"
+            );
+        }
+        let valid = StreamHeaders {
+            container_fmt: Some("ogg_opus-1".into()),
+            ..Default::default()
+        };
+        let args = build_ffmpeg_args_with_headers(input, 0.0, Some(&valid));
+        let input_index = args.iter().position(|arg| arg == "-i").unwrap();
+        assert_eq!(&args[input_index - 2..input_index], ["-f", "ogg_opus-1"]);
     }
 
     #[test]
