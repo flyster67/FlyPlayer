@@ -1,5 +1,6 @@
 package com.flyster67.flyplayer.ui
 
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -85,11 +86,17 @@ import com.flyster67.flyplayer.data.Track
 import com.flyster67.flyplayer.data.UiDensity
 import com.flyster67.flyplayer.data.UiSettings
 import com.flyster67.flyplayer.data.isRtlTrack
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 /** Desktop `Theme` global defaults (app.slint / config.rs). */
 object Fly {
@@ -467,8 +474,52 @@ fun formatDuration(ms: Long): String {
 private const val MAX_ART_PX = 512
 private const val MAX_ART_DOWNLOAD = 15 * 1024 * 1024
 
-private val artCache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
+private val artCacheMaxBytes = (Runtime.getRuntime().maxMemory() / 16L)
+    .coerceIn(4L * 1024 * 1024, 16L * 1024 * 1024)
+    .toInt()
+
+private val artCache = object : LruCache<String, Bitmap>(artCacheMaxBytes) {
     override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+}
+
+private val artScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+private val artInFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
+
+fun trimArtCache(level: Int) {
+    when {
+        level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> artCache.evictAll()
+        level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> artCache.trimToSize(artCacheMaxBytes / 2)
+    }
+}
+
+private suspend fun loadArt(url: String): Bitmap? {
+    artCache.get(url)?.let { return it }
+    val created = artScope.async(start = CoroutineStart.LAZY) {
+        artCache.get(url)?.let { return@async it }
+        val result = runCatching {
+            val bytes = if (url.startsWith("file://")) {
+                File(Uri.parse(url).path ?: url.removePrefix("file://"))
+                    .takeIf { it.exists() && it.length() <= MAX_ART_DOWNLOAD }?.readBytes()
+            } else {
+                download(url)
+            }
+            bytes?.let { decodeArt(it) }
+        }.getOrNull()
+        if (result != null) {
+            artCache.put(url, result)
+        }
+        result
+    }
+    val active = artInFlight.putIfAbsent(url, created) ?: created
+    if (active === created) {
+        created.invokeOnCompletion { artInFlight.remove(url, created) }
+        created.start()
+    } else {
+        created.cancel()
+    }
+    return active.await()
 }
 
 /** Artwork by URL, memory-cached like desktop art.rs; null means show the music-note placeholder. */
@@ -479,17 +530,7 @@ fun rememberArt(url: String?): ImageBitmap? {
         if (url.isNullOrEmpty() || bitmap != null) {
             return@LaunchedEffect
         }
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = if (url.startsWith("file://")) {
-                    File(Uri.parse(url).path ?: url.removePrefix("file://"))
-                        .takeIf { it.exists() && it.length() <= MAX_ART_DOWNLOAD }?.readBytes()
-                } else {
-                    download(url)
-                }
-                bytes?.let { decodeArt(it) }
-            }.getOrNull()
-        }?.also { artCache.put(url, it) }
+        bitmap = loadArt(url)
     }
     return remember(bitmap) { bitmap?.asImageBitmap() }
 }
@@ -502,7 +543,19 @@ private fun download(url: String): ByteArray? {
         if (connection.responseCode != 200 || connection.contentLengthLong > MAX_ART_DOWNLOAD) {
             null
         } else {
-            connection.inputStream.use { it.readBytes() }
+            connection.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_ART_DOWNLOAD) return null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
         }
     } finally {
         connection.disconnect()
@@ -525,7 +578,15 @@ fun ambientColor(art: ImageBitmap?): Color {
     if (art == null) {
         return Fly.Accent
     }
-    val average = Bitmap.createScaledBitmap(art.asAndroidBitmap(), 1, 1, true).getPixel(0, 0)
+    val source = art.asAndroidBitmap()
+    val scaled = Bitmap.createScaledBitmap(source, 1, 1, true)
+    val average = try {
+        scaled.getPixel(0, 0)
+    } finally {
+        if (scaled !== source) {
+            scaled.recycle()
+        }
+    }
     val hsv = FloatArray(3)
     android.graphics.Color.colorToHSV(average, hsv)
     hsv[1] = hsv[1].coerceIn(0.45f, 0.85f)

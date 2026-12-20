@@ -2,6 +2,8 @@ package com.flyster67.flyplayer.data
 
 import android.content.ContentUris
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
@@ -12,6 +14,7 @@ import androidx.media3.common.MediaMetadata
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 /** Same fields as the desktop `Track` (types.rs) so favorites/playlists JSON stays interchangeable. */
@@ -319,9 +322,10 @@ class LocalMetadataStore(private val dir: File) {
         if (overrides.remove(trackId) != null) writeAll(overrides)
     }
 
-    fun applyTo(tracks: List<Track>): List<Track> {
-        val overrides = loadAll()
-        return tracks.map { track ->
+    fun applyTo(tracks: List<Track>): List<Track> = applyTo(tracks, loadAll())
+
+    fun applyTo(tracks: List<Track>, overrides: Map<String, LocalMetadataOverride>): List<Track> =
+        tracks.map { track ->
             val override = overrides[track.id] ?: return@map track
             track.copy(
                 title = override.title.takeIf { it.isNotBlank() } ?: track.title,
@@ -333,7 +337,6 @@ class LocalMetadataStore(private val dir: File) {
                 },
             )
         }
-    }
 
     fun readLazyEditableTags(context: Context, track: Track): EditableLocalTags {
         val override = loadAll()[track.id]
@@ -370,21 +373,71 @@ class LocalMetadataStore(private val dir: File) {
                 .digest(trackId.toByteArray(Charsets.UTF_8))
                 .joinToString("") { it.toUByte().toString(16).padStart(2, '0') } + ".img"
             val destination = File(coversDir, fileName)
-            context.contentResolver.openInputStream(sourceUri)?.use { source ->
+            val decoded = decodeDownsampledCover(context, sourceUri)
+            if (decoded != null) {
                 val atomic = AtomicFile(destination)
                 val output = atomic.startWrite()
                 try {
-                    source.copyTo(output)
+                    val format = if (decoded.hasAlpha()) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+                    if (!decoded.compress(format, 92, output)) {
+                        throw IOException("Failed to encode cover image")
+                    }
                     atomic.finishWrite(output)
                     destination.absolutePath
                 } catch (e: Exception) {
                     atomic.failWrite(output)
                     throw e
+                } finally {
+                    decoded.recycle()
+                }
+            } else {
+                context.contentResolver.openInputStream(sourceUri)?.use { source ->
+                    val atomic = AtomicFile(destination)
+                    val output = atomic.startWrite()
+                    try {
+                        val buffer = ByteArray(8192)
+                        var total = 0L
+                        while (true) {
+                            val read = source.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > MAX_FALLBACK_COVER_BYTES) {
+                                atomic.failWrite(output)
+                                return null
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                        atomic.finishWrite(output)
+                        destination.absolutePath
+                    } catch (e: Exception) {
+                        atomic.failWrite(output)
+                        throw e
+                    }
                 }
             }
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun decodeDownsampledCover(context: Context, sourceUri: Uri): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(sourceUri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        } ?: return null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_IMPORTED_COVER_PX) {
+            sample *= 2
+        }
+        return context.contentResolver.openInputStream(sourceUri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, BitmapFactory.Options().apply { inSampleSize = sample })
+        }
+    }
+
+    private companion object {
+        const val MAX_IMPORTED_COVER_PX = 512
+        const val MAX_FALLBACK_COVER_BYTES = 15L * 1024 * 1024
     }
 
     private fun writeAll(overrides: Map<String, LocalMetadataOverride>) {

@@ -26,6 +26,8 @@ class ResolvingMediaSource(
 
     @Volatile
     private var released = false
+    @Volatile
+    private var generation = 0
     private var error: IOException? = null
     private var child: MediaSource? = null
 
@@ -34,12 +36,13 @@ class ResolvingMediaSource(
     override fun prepareSourceInternal(mediaTransferListener: TransferListener?) {
         super.prepareSourceInternal(mediaTransferListener)
         released = false
+        val gen = ++generation
         val handler = Util.createHandlerForCurrentLooper()
         // Network lookup must not run on the playback thread.
         thread(name = "stream-resolver", isDaemon = true) {
             val result = runCatching { resolve(mediaItem) }
             handler.post {
-                if (released) {
+                if (released || gen != generation) {
                     return@post
                 }
                 result.onSuccess { resolved ->
@@ -72,6 +75,7 @@ class ResolvingMediaSource(
 
     override fun releaseSourceInternal() {
         released = true
+        generation++
         child = null
         error = null
         super.releaseSourceInternal()

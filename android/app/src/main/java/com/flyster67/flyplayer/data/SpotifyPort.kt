@@ -353,25 +353,29 @@ object SpotifyPort {
         val failed = arrayOfNulls<String>(total)
         val done = AtomicInteger()
         val pool = Executors.newFixedThreadPool(CONCURRENCY)
-        targets.forEachIndexed { index, target ->
-            pool.execute {
+        try {
+            targets.forEachIndexed { index, target ->
+                pool.execute {
+                    if (cancel.get()) {
+                        return@execute
+                    }
+                    val track = match(target)
+                    if (track != null) {
+                        matched[index] = track
+                    } else {
+                        failed[index] = "${target.artist} — ${target.title}"
+                    }
+                    onProgress(name, done.incrementAndGet(), total)
+                }
+            }
+            pool.shutdown()
+            while (!pool.awaitTermination(200, TimeUnit.MILLISECONDS)) {
                 if (cancel.get()) {
-                    return@execute
+                    pool.shutdownNow()
                 }
-                val track = match(target)
-                if (track != null) {
-                    matched[index] = track
-                } else {
-                    failed[index] = "${target.artist} — ${target.title}"
-                }
-                onProgress(name, done.incrementAndGet(), total)
             }
-        }
-        pool.shutdown()
-        while (!pool.awaitTermination(200, TimeUnit.MILLISECONDS)) {
-            if (cancel.get()) {
-                pool.shutdownNow()
-            }
+        } finally {
+            pool.shutdownNow()
         }
         return Result(name, matched.filterNotNull().distinctBy { it.id }, failed.filterNotNull(), total, truncated, cancel.get())
     }

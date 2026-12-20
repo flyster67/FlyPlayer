@@ -68,6 +68,7 @@ object Online {
     private const val INNERTUBE_CONNECT_TIMEOUT_MS = 4_000
     private const val INNERTUBE_READ_TIMEOUT_MS = 5_000
     private const val INNERTUBE_MAX_BYTES = 2 * 1024 * 1024
+    private const val HTTP_DOWNLOADER_MAX_BYTES = 8 * 1024 * 1024
 
     private const val CACHE_TTL_MS = 2L * 60 * 60 * 1000
     private const val CACHE_MAX_ENTRIES = 64
@@ -97,7 +98,7 @@ object Online {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
             size > CACHE_MAX_ENTRIES
     }
-    private val preferFallbackPages = HashSet<String>()
+    private val preferFallbackPages = LinkedHashSet<String>()
 
     private fun service(source: OnlineSource): StreamingService = when (source) {
         OnlineSource.YouTube -> ServiceList.YouTube
@@ -211,11 +212,19 @@ object Online {
             if (removed != null) {
                 streamCache.remove(removed.stream.url)
             }
+            preferFallbackPages.remove(pageUrl)
         }
     }
 
     fun markPreferFallback(pageUrl: String) {
         synchronized(cacheLock) {
+            preferFallbackPages.remove(pageUrl)
+            while (preferFallbackPages.size >= CACHE_MAX_ENTRIES) {
+                val iterator = preferFallbackPages.iterator()
+                if (!iterator.hasNext()) break
+                iterator.next()
+                iterator.remove()
+            }
             preferFallbackPages.add(pageUrl)
         }
     }
@@ -558,6 +567,24 @@ object Online {
         return out.toString(Charsets.UTF_8.name())
     }
 
+    private fun readCappedOrThrow(input: InputStream, maxBytes: Int): String {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        input.use { stream ->
+            while (true) {
+                val read = stream.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IOException("Response too large")
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun getCachedPage(pageUrl: String): ResolvedStream? {
         val now = System.currentTimeMillis()
         synchronized(cacheLock) {
@@ -633,7 +660,11 @@ object Online {
                     throw ReCaptchaException("Too many requests, try again in a minute", request.url())
                 }
                 val stream = if (code >= 400) connection.errorStream else connection.inputStream
-                val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (connection.contentLengthLong > HTTP_DOWNLOADER_MAX_BYTES) {
+                    stream?.close()
+                    throw IOException("Response too large")
+                }
+                val body = stream?.let { readCappedOrThrow(it, HTTP_DOWNLOADER_MAX_BYTES) }.orEmpty()
                 val headers = connection.headerFields.filterKeys { it != null }.mapKeys { it.key!! }
                 return Response(code, connection.responseMessage, headers, body, connection.url.toString())
             } finally {

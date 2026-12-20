@@ -41,6 +41,7 @@ fun QrScannerModal(onScanned: (String) -> Unit, onClose: () -> Unit) {
         val executor = Executors.newSingleThreadExecutor()
         val mainExecutor = ContextCompat.getMainExecutor(context)
         var disposed = false
+        var yuvBuffer: ByteArray? = null
         var cameraProvider: ProcessCameraProvider? = null
         val preview = Preview.Builder().build().apply { setSurfaceProvider(previewView.surfaceProvider) }
         val analysis = ImageAnalysis.Builder()
@@ -51,7 +52,8 @@ fun QrScannerModal(onScanned: (String) -> Unit, onClose: () -> Unit) {
                 if (!scanned.get()) {
                     val plane = image.planes[0]
                     val buffer = plane.buffer
-                    val yuv = ByteArray(image.width * image.height)
+                    val needed = image.width * image.height
+                    val yuv = yuvBuffer?.takeIf { it.size == needed } ?: ByteArray(needed).also { yuvBuffer = it }
                     if (plane.rowStride == image.width) {
                         buffer.get(yuv)
                     } else {

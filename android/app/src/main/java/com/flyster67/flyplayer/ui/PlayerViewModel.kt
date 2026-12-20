@@ -150,6 +150,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var lastResults: Online.Results? = null
     private var lastQuery = ""
     private var searchJob: Job? = null
+    private var searchGeneration = 0L
 
     var portProgress by mutableStateOf<String?>(null)
         private set
@@ -311,6 +312,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Desktop: an empty search shows the cached recent mix for this source (up to 50). */
     private fun showRecents() {
+        onlineLoading = false
         lastResults = null
         canLoadMore = false
         showRetry = false
@@ -331,6 +333,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = query.trim()
         lastQuery = trimmed
         searchJob?.cancel()
+        val generation = ++searchGeneration
         if (trimmed.isEmpty()) {
             showRecents()
             return
@@ -343,13 +346,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             searchJob = viewModelScope.launch {
                 try {
                     val track = withContext(Dispatchers.IO) { Online.trackFromUrl(trimmed) }
-                    showResults(null, listOf(track))
-                    play(listOf(track), 0)
+                    if (searchGeneration == generation) {
+                        showResults(null, listOf(track))
+                        play(listOf(track), 0)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    setStatus("Search error: ${e.message ?: "couldn't open link"}", isError = true)
-                    showRetry = true
+                    if (searchGeneration == generation) {
+                        setStatus("Search error: ${e.message ?: "couldn't open link"}", isError = true)
+                        showRetry = true
+                    }
                 } finally {
-                    onlineLoading = false
+                    if (searchGeneration == generation) {
+                        onlineLoading = false
+                    }
                 }
             }
             return
@@ -358,14 +369,22 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         searchJob = viewModelScope.launch {
             try {
                 val results = withContext(Dispatchers.IO) { Online.search(source, trimmed) }
-                showResults(results, results.tracks)
-                setStatus(if (results.tracks.isEmpty()) "No tracks found" else "${results.tracks.size} tracks")
+                if (searchGeneration == generation) {
+                    showResults(results, results.tracks)
+                    setStatus(if (results.tracks.isEmpty()) "No tracks found" else "${results.tracks.size} tracks")
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                showResults(null, emptyList())
-                showRetry = true
-                setStatus("Search error: ${e.message ?: "no connection"}", isError = true)
+                if (searchGeneration == generation) {
+                    showResults(null, emptyList())
+                    showRetry = true
+                    setStatus("Search error: ${e.message ?: "no connection"}", isError = true)
+                }
             } finally {
-                onlineLoading = false
+                if (searchGeneration == generation) {
+                    onlineLoading = false
+                }
             }
         }
     }
@@ -381,17 +400,26 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         onlineLoading = true
         val source = online
+        val generation = ++searchGeneration
         setStatus("Searching...")
         searchJob = viewModelScope.launch {
             try {
                 val results = withContext(Dispatchers.IO) { Online.loadMore(source, previous) }
-                showResults(results, (onlineTracks + results.tracks).distinctBy { it.id })
-                setStatus("${onlineTracks.size} tracks")
+                if (searchGeneration == generation) {
+                    showResults(results, (onlineTracks + results.tracks).distinctBy { it.id })
+                    setStatus("${onlineTracks.size} tracks")
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                showRetry = true
-                setStatus("Search error: ${e.message ?: "no connection"}", isError = true)
+                if (searchGeneration == generation) {
+                    showRetry = true
+                    setStatus("Search error: ${e.message ?: "no connection"}", isError = true)
+                }
             } finally {
-                onlineLoading = false
+                if (searchGeneration == generation) {
+                    onlineLoading = false
+                }
             }
         }
     }
@@ -416,7 +444,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (track.isLocal) originalLocalTracks.getOrPut(track.id) { track } else track
     }
 
-    private fun applyLocalMetadata(tracks: List<Track>) = localMetadata.applyTo(originalTracks(tracks)).map { track ->
+    private fun applyLocalMetadata(tracks: List<Track>): List<Track> =
+        applyLocalMetadata(tracks, localMetadata.loadAll())
+
+    private fun applyLocalMetadata(
+        tracks: List<Track>,
+        overrides: Map<String, LocalMetadataOverride>,
+    ) = localMetadata.applyTo(originalTracks(tracks), overrides).map { track ->
         // A replaced cover keeps its path; version the URI so the artwork cache reloads it.
         if (track.isLocal && track.artUrl.startsWith("file://")) {
             val path = Uri.parse(track.artUrl).path.orEmpty()
@@ -430,30 +464,37 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     @OptIn(UnstableApi::class)
     private fun refreshLocalMetadata() {
-        library = applyLocalMetadata(library).sortedBy { it.title.lowercase() }
-        val updatedFavorites = applyLocalMetadata(favorites)
+        val overrides = localMetadata.loadAll()
+        library = applyLocalMetadata(library, overrides).sortedBy { it.title.lowercase() }
+        val updatedFavorites = applyLocalMetadata(favorites, overrides)
         favorites.clear()
         favorites.addAll(updatedFavorites)
         playlists.indices.forEach { index ->
-            playlists[index] = playlists[index].let { it.copy(tracks = applyLocalMetadata(it.tracks)) }
+            playlists[index] = playlists[index].let { it.copy(tracks = applyLocalMetadata(it.tracks, overrides)) }
         }
-        playbackTracks = applyLocalMetadata(playbackTracks)
-        activeTrack = activeTrack?.let { applyLocalMetadata(listOf(it)).first() }
-        val queued = applyLocalMetadata(upNextQueue.items)
+        playbackTracks = applyLocalMetadata(playbackTracks, overrides)
+        activeTrack = activeTrack?.let { applyLocalMetadata(listOf(it), overrides).first() }
+        val queued = applyLocalMetadata(upNextQueue.items, overrides)
         upNextQueue.clear()
         queued.forEach(upNextQueue::enqueueEnd)
         upNextItems.clear()
         upNextItems.addAll(queued)
         val player = controller ?: return
-        val overrides = localMetadata.loadAll()
         for (index in 0 until player.mediaItemCount) {
             val item = player.getMediaItemAt(index)
             val track = findTrack(item.mediaId)?.takeIf { it.isLocal } ?: continue
-            player.replaceMediaItem(index, item.buildUpon().setMediaMetadata(
-                item.mediaMetadata.buildUpon().setTitle(track.title).setArtist(track.artist)
-                    .setAlbumTitle(overrides[track.id]?.album).setArtworkData(null)
-                    .setArtworkUri(track.artUrl.takeIf { it.isNotEmpty() }?.let(Uri::parse)).build()
-            ).build())
+            val metaBuilder = item.mediaMetadata.buildUpon()
+                .setTitle(track.title)
+                .setArtist(track.artist)
+                .setAlbumTitle(overrides[track.id]?.album)
+            if (track.artUrl.isNotEmpty()) {
+                metaBuilder
+                    .setArtworkData(null)
+                    .setArtworkUri(Uri.parse(track.artUrl))
+            } else {
+                metaBuilder.setArtworkUri(null)
+            }
+            player.replaceMediaItem(index, item.buildUpon().setMediaMetadata(metaBuilder.build()).build())
         }
         sync(player)
     }
@@ -724,8 +765,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun findTrack(id: String?): Track? {
         if (id == null) return null
-        return sequenceOf(library, favorites, onlineTracks, recents, playlists.flatMap { it.tracks }, playbackTracks, upNextItems, listOfNotNull(activeTrack))
-            .flatMap { it.asSequence() }
+        activeTrack?.takeIf { it.id == id }?.let { return it }
+        return sequenceOf(
+            library.asSequence(),
+            favorites.asSequence(),
+            onlineTracks.asSequence(),
+            recents.asSequence(),
+            playlists.asSequence().flatMap { it.tracks.asSequence() },
+            playbackTracks.asSequence(),
+            upNextItems.asSequence(),
+        )
+            .flatten()
             .firstOrNull { it.id == id }
     }
 
@@ -851,7 +901,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val main = ContextCompat.getMainExecutor(getApplication())
         val result = withContext(Dispatchers.IO) {
             SpotifyPort.port(input, cancel) { name, done, total ->
-                main.execute { portProgress = "Porting \"$name\": $done / $total..." }
+                main.execute {
+                    if (portCancel === cancel && !cancel.get()) {
+                        portProgress = "Porting \"$name\": $done / $total..."
+                    }
+                }
             }
         }
         portCancel = null

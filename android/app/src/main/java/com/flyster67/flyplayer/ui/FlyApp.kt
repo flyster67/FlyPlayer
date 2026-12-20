@@ -68,6 +68,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -240,7 +241,15 @@ fun FlyApp(vm: PlayerViewModel) {
 
     // Now-playing art: embedded bytes for local files, artwork URL for YouTube/SoundCloud.
     val artBytes = vm.metadata.artworkData
-    val embeddedArt = remember(artBytes) { artBytes?.let { decodeArt(it)?.asImageBitmap() } }
+    val artKey = remember(artBytes) { artBytes?.let { it.size to it.contentHashCode() } }
+    val embeddedArt by produceState<ImageBitmap?>(initialValue = null, key1 = artKey) {
+        val bytes = artBytes
+        value = if (bytes == null) {
+            null
+        } else {
+            withContext(Dispatchers.Default) { decodeArt(bytes)?.asImageBitmap() }
+        }
+    }
     val remoteArt = rememberArt(vm.metadata.artworkUri?.toString())
     val art = embeddedArt ?: remoteArt
     val openStats = { vm.loadStats(); modal = Modal.Stats }
@@ -263,7 +272,8 @@ fun FlyApp(vm: PlayerViewModel) {
 
     FlyTheme(settings) {
         val theme = LocalFlyTheme.current
-        val ambient by animateColorAsState(if (art == null) theme.accent else ambientColor(art), label = "ambient")
+        val targetAmbient = remember(art, theme.accent) { if (art == null) theme.accent else ambientColor(art) }
+        val ambient by animateColorAsState(targetAmbient, label = "ambient")
         val dense = theme.uiDensity == UiDensity.Compact
         Box(
             Modifier
@@ -1259,9 +1269,13 @@ private fun LyricsModal(vm: PlayerViewModel, track: Track, onClose: () -> Unit) 
     val theme = LocalFlyTheme.current
     DisposableEffect(vm) { onDispose { vm.closeLyrics() } }
     // Fetch again only when the open modal follows playback to another track.
+    var loadedId by remember(track.id) { mutableStateOf(track.id) }
     val current = vm.currentTrack() ?: track
     LaunchedEffect(current.id) {
-        if (current.id != track.id) vm.openLyrics(current)
+        if (current.id != loadedId) {
+            loadedId = current.id
+            vm.openLyrics(current)
+        }
     }
     val position = rememberPositionMs(vm)
     val result = vm.lyricsResult
