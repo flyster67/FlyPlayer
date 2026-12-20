@@ -2,11 +2,11 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,8 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::audio_ffmpeg::{kill_active_pid, output_cancellable_capped};
 use crate::local::track_from_local_path;
-use crate::types::{hide_window, Track};
+use crate::types::{hide_window, trim_allocator, Track};
 
 const TIKTOK_HOSTS: &[&str] = &[
     "tiktok.com",
@@ -25,6 +26,8 @@ const TIKTOK_HOSTS: &[&str] = &[
     "vt.tiktok.com",
 ];
 const MAX_RESPONSE_BYTES: u64 = 15 * 1024 * 1024;
+const YTDLP_STDOUT_CAP: usize = 512 * 1024;
+const STDERR_CAP: usize = 16 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 5;
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -246,6 +249,7 @@ pub struct TiktokManager {
     in_flight: Arc<Mutex<HashSet<String>>>,
     active_pid: Arc<Mutex<Option<u32>>>,
     canceled: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     staging_dirs: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
@@ -256,25 +260,8 @@ impl TiktokManager {
 
     pub fn cancel(&self) {
         self.canceled.store(true, Ordering::SeqCst);
-
-        let pid = self
-            .active_pid
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some(pid) = pid {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-            #[cfg(windows)]
-            {
-                let pid = pid.to_string();
-                let mut cmd = Command::new("taskkill");
-                hide_window(&mut cmd);
-                let _ = cmd.args(["/F", "/T", "/PID", pid.as_str()]).status();
-            }
-        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        kill_active_pid(&self.active_pid);
 
         if let Ok(mut dirs) = self.staging_dirs.lock() {
             for dir in dirs.drain() {
@@ -307,6 +294,7 @@ impl TiktokManager {
         }
 
         self.canceled.store(false, Ordering::SeqCst);
+        let expected_gen = self.generation.load(Ordering::Acquire);
         if let Ok(mut dirs) = self.staging_dirs.lock() {
             dirs.insert(tiktok_dir.clone());
         }
@@ -314,6 +302,7 @@ impl TiktokManager {
         let in_flight = Arc::clone(&self.in_flight);
         let active_pid = Arc::clone(&self.active_pid);
         let canceled = Arc::clone(&self.canceled);
+        let generation = Arc::clone(&self.generation);
         let staging_dirs = Arc::clone(&self.staging_dirs);
         let dir = tiktok_dir.clone();
         let job_key = key;
@@ -326,18 +315,17 @@ impl TiktokManager {
                 &on_status,
                 &active_pid,
                 &canceled,
+                (&generation, expected_gen),
             );
 
             if let Ok(mut guard) = in_flight.lock() {
                 guard.remove(&job_key);
             }
-            if let Ok(mut guard) = active_pid.lock() {
-                *guard = None;
-            }
             if let Ok(mut dirs) = staging_dirs.lock() {
                 dirs.remove(&dir);
             }
             on_done(outcome);
+            trim_allocator();
         });
 
         Ok(())
@@ -357,6 +345,7 @@ fn run_extract(
     on_status: &(dyn Fn(String) + Send + Sync),
     active_pid: &Arc<Mutex<Option<u32>>>,
     canceled: &Arc<AtomicBool>,
+    generation: (&AtomicU64, u64),
 ) -> TiktokExtractOutcome {
     if canceled.load(Ordering::SeqCst) {
         clean_staging(dir);
@@ -364,7 +353,7 @@ fn run_extract(
     }
     on_status("Downloading TikTok...".into());
 
-    match tier_one(url, dir, on_status, active_pid, canceled) {
+    match tier_one(url, dir, on_status, active_pid, canceled, generation) {
         Ok(extracted) => {
             let _ = fs::remove_dir(dir.join(".staging"));
             TiktokExtractOutcome::Ready {
@@ -380,7 +369,15 @@ fn run_extract(
             }
 
             let _ = fs::remove_dir_all(dir.join(".staging"));
-            match tier_two(url, dir, fallback_api, on_status, active_pid, canceled) {
+            match tier_two(
+                url,
+                dir,
+                fallback_api,
+                on_status,
+                active_pid,
+                canceled,
+                generation,
+            ) {
                 Ok(extracted) => {
                     let _ = fs::remove_dir(dir.join(".staging"));
                     TiktokExtractOutcome::Ready {
@@ -414,6 +411,7 @@ fn tier_one(
     _on_status: &(dyn Fn(String) + Send + Sync),
     active_pid: &Arc<Mutex<Option<u32>>>,
     canceled: &Arc<AtomicBool>,
+    generation: (&AtomicU64, u64),
 ) -> Result<Extracted, String> {
     let mut index = TiktokIndex::load(dir);
 
@@ -462,19 +460,25 @@ fn tier_one(
         "%(id)s.%(ext)s",
         url,
     ]);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    let child = command
-        .spawn()
-        .map_err(|error| format!("yt-dlp unavailable: {error}"))?;
-    if let Ok(mut pid) = active_pid.lock() {
-        *pid = Some(child.id());
-    }
-    let output = child.wait_with_output();
-    if let Ok(mut pid) = active_pid.lock() {
-        *pid = None;
-    }
-    let output = output.map_err(|error| format!("yt-dlp wait failed: {error}"))?;
+    let output = output_cancellable_capped(
+        &mut command,
+        active_pid,
+        Some(generation),
+        YTDLP_STDOUT_CAP,
+        STDERR_CAP,
+    )
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::Interrupted {
+            "canceled".to_string()
+        } else {
+            format!("yt-dlp unavailable: {error}")
+        }
+    })?;
 
     if canceled.load(Ordering::SeqCst) {
         return Err("canceled".into());
@@ -576,6 +580,7 @@ fn tier_two(
     on_status: &(dyn Fn(String) + Send + Sync),
     active_pid: &Arc<Mutex<Option<u32>>>,
     canceled: &Arc<AtomicBool>,
+    generation: (&AtomicU64, u64),
 ) -> Result<Extracted, String> {
     if fallback_api.trim().is_empty() {
         return Err("no fallback API configured".into());
@@ -688,17 +693,10 @@ fn tier_two(
             .to_ascii_lowercase()
             .ends_with(".mp3");
 
-    let bytes = read_capped(media, MAX_RESPONSE_BYTES)?;
-    if canceled.load(Ordering::SeqCst) {
-        let _ = fs::remove_file(&part);
-        return Err("canceled".into());
-    }
-
-    if is_mp3 {
-        fs::write(&part, bytes).map_err(|error| format!("write audio: {error}"))?;
-    } else {
-        fs::write(&source, bytes).map_err(|error| format!("write temp media: {error}"))?;
-        let result = transcode(&source, &part, active_pid, canceled);
+    let dest = if is_mp3 { &part } else { &source };
+    stream_to_file_capped(media, dest, MAX_RESPONSE_BYTES, canceled)?;
+    if !is_mp3 {
+        let result = transcode(&source, &part, active_pid, canceled, generation);
         let _ = fs::remove_file(&source);
         result?;
     }
@@ -731,6 +729,7 @@ fn transcode(
     target: &Path,
     active_pid: &Arc<Mutex<Option<u32>>>,
     canceled: &Arc<AtomicBool>,
+    generation: (&AtomicU64, u64),
 ) -> Result<(), String> {
     if canceled.load(Ordering::SeqCst) {
         return Err("canceled".into());
@@ -738,23 +737,28 @@ fn transcode(
 
     let mut command = Command::new("ffmpeg");
     hide_window(&mut command);
-    let child = command
+    command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(source)
         .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])
         .arg(target)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("ffmpeg unavailable: {error}"))?;
-    if let Ok(mut pid) = active_pid.lock() {
-        *pid = Some(child.id());
-    }
-    let output = child.wait_with_output();
-    if let Ok(mut pid) = active_pid.lock() {
-        *pid = None;
-    }
-    let output = output.map_err(|error| format!("ffmpeg wait failed: {error}"))?;
+        .stderr(Stdio::piped());
+    let output = output_cancellable_capped(
+        &mut command,
+        active_pid,
+        Some(generation),
+        0,
+        STDERR_CAP,
+    )
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::Interrupted {
+            "canceled".to_string()
+        } else {
+            format!("ffmpeg unavailable: {error}")
+        }
+    })?;
 
     if canceled.load(Ordering::SeqCst) {
         let _ = fs::remove_file(target);
@@ -768,6 +772,58 @@ fn transcode(
         return Err("ffmpeg produced no output".into());
     }
     Ok(())
+}
+
+fn stream_reader_to_file_capped(
+    mut reader: impl Read,
+    dest: &Path,
+    limit: u64,
+    canceled: &AtomicBool,
+) -> Result<(), String> {
+    let mut file = File::create(dest).map_err(|error| format!("write audio: {error}"))?;
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    let res = (|| {
+        loop {
+            if canceled.load(Ordering::SeqCst) {
+                return Err("canceled".into());
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(format!("response read failed: {err}")),
+            };
+            total = total.saturating_add(n as u64);
+            if total > limit {
+                return Err("response exceeded size limit".into());
+            }
+            file.write_all(&buf[..n])
+                .map_err(|error| format!("write audio: {error}"))?;
+        }
+    })();
+    if res.is_err() {
+        drop(file);
+        let _ = fs::remove_file(dest);
+    }
+    res
+}
+
+fn stream_to_file_capped(
+    response: ureq::Response,
+    dest: &Path,
+    limit: u64,
+    canceled: &AtomicBool,
+) -> Result<(), String> {
+    if let Some(length) = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if length > limit {
+            return Err(format!("response too large ({length} bytes)"));
+        }
+    }
+    stream_reader_to_file_capped(response.into_reader().take(limit + 1), dest, limit, canceled)
 }
 
 fn read_capped(response: ureq::Response, limit: u64) -> Result<Vec<u8>, String> {
@@ -999,6 +1055,60 @@ mod tests {
         assert!(!reloaded.entries.contains_key("abc123"));
         assert!(reloaded.entries.contains_key("def456"));
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stream_reader_to_file_capped_enforces_limit_and_cleans_up() {
+        let dir = temp_dir("stream-cap");
+        let ok_path = dir.join("ok.mp3");
+        let cancel = AtomicBool::new(false);
+        stream_reader_to_file_capped(io::Cursor::new(b"hello"), &ok_path, 5, &cancel).unwrap();
+        assert_eq!(fs::read(&ok_path).unwrap(), b"hello");
+
+        let big_path = dir.join("big.mp3");
+        let err = stream_reader_to_file_capped(
+            io::Cursor::new(vec![1u8; 1025]),
+            &big_path,
+            1024,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(err.contains("size limit"));
+        assert!(!big_path.exists());
+
+        cancel.store(true, Ordering::SeqCst);
+        let cancelled_path = dir.join("cancelled.mp3");
+        let err = stream_reader_to_file_capped(
+            io::Cursor::new(b"data"),
+            &cancelled_path,
+            1024,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err, "canceled");
+        assert!(!cancelled_path.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcode_respects_cancelled_generation_without_spawning() {
+        let dir = temp_dir("transcode-cancel");
+        let active_pid = Arc::new(Mutex::new(None));
+        let canceled = Arc::new(AtomicBool::new(false));
+        let generation = AtomicU64::new(2);
+        let err = transcode(
+            &dir.join("in.bin"),
+            &dir.join("out.mp3"),
+            &active_pid,
+            &canceled,
+            (&generation, 1),
+        )
+        .unwrap_err();
+        assert_eq!(err, "canceled");
+        assert!(active_pid.lock().unwrap().is_none());
         let _ = fs::remove_dir_all(dir);
     }
 }

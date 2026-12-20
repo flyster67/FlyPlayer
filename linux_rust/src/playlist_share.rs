@@ -23,6 +23,8 @@ use crate::types::{Playlist, Track};
 const SHARE_PREFIX: &str = "GP1:";
 const MAX_SHARE_CODE_LEN: usize = 256 * 1024;
 const MAX_DECODED_BYTES: usize = 512 * 1024;
+const MAX_JSON_CANDIDATES: usize = 64;
+const MAX_JSON_ATTEMPTS: usize = 64;
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -305,15 +307,27 @@ fn find_url(raw: &str, json_spans: &[(usize, usize, Value)]) -> Option<String> {
 
 fn json_candidates(raw: &str) -> Vec<(usize, usize, Value)> {
     let mut candidates = Vec::new();
+    let mut skip_until = 0usize;
+    let mut attempts = 0usize;
 
     for (index, ch) in raw.char_indices() {
-        if ch != '{' && ch != '[' {
+        if index < skip_until || (ch != '{' && ch != '[') {
             continue;
         }
+        if attempts >= MAX_JSON_ATTEMPTS || candidates.len() >= MAX_JSON_CANDIDATES {
+            break;
+        }
+        attempts += 1;
 
-        let mut stream = serde_json::Deserializer::from_str(&raw[index..]).into_iter::<Value>();
+        let slice = &raw[index..];
+        let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
         if let Some(Ok(value)) = stream.next() {
-            candidates.push((index, index + stream.byte_offset(), value));
+            let offset = stream.byte_offset();
+            if offset <= MAX_DECODED_BYTES {
+                let end = index + offset;
+                skip_until = end;
+                candidates.push((index, end, value));
+            }
         }
     }
 
@@ -1130,5 +1144,24 @@ mod tests {
             ]]
         ]));
         assert!(decode_share_code(&non_http).is_err());
+    }
+
+    #[test]
+    fn json_candidates_skips_nested_spans_and_caps_attempts() {
+        let repeated = "{\"a\":1}".repeat(200);
+        let found = json_candidates(&repeated);
+        assert_eq!(found.len(), MAX_JSON_CANDIDATES);
+
+        let nested = "[".repeat(2000) + &"]".repeat(2000);
+        assert!(json_candidates(&nested).is_empty());
+
+        let mixed = format!(
+            "{} https://example.com/ok",
+            "{\"k\":\"v\"}".repeat(100)
+        );
+        match extract_from_text(&mixed).unwrap() {
+            ExtractedPlaylist::Url(url) => assert_eq!(url, "https://example.com/ok"),
+            other => panic!("expected URL, got {other:?}"),
+        }
     }
 }

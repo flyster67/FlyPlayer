@@ -3,17 +3,23 @@
 //! buffers immediately on completion for zero passive RAM overhead.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
+use crate::audio_ffmpeg::read_capped_and_drain;
 use crate::local::{sanitize_track_title, track_from_local_path, unique_rename_target};
 use crate::types::{hide_window, trim_allocator, Track};
 
 const STAGING_DIR_NAME: &str = ".flyplayer-dl-staging";
+const STDERR_CAP: usize = 16 * 1024;
+const AUDIO_EXTS: &[&str] = &[
+    "mp3", "m4a", "mp4", "opus", "ogg", "webm", "flac", "wav", "aac", "mkv", "mka",
+];
 
 pub struct SaveToLocalManager {
     busy: Arc<AtomicBool>,
@@ -43,8 +49,8 @@ impl SaveToLocalManager {
 
     pub fn cancel(&self) {
         self.canceled.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.active_pid.lock() {
-            if let Some(pid) = guard.take() {
+        if let Ok(guard) = self.active_pid.lock() {
+            if let Some(pid) = *guard {
                 kill_pid(pid);
             }
         }
@@ -174,40 +180,21 @@ fn run_download(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("yt-dlp unavailable: {e}"))?;
-    if let Ok(mut pid) = active_pid.lock() {
-        *pid = Some(child.id());
-    }
-
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if canceled.load(Ordering::SeqCst) {
-                break;
-            }
-            if let Some(pct) = parse_progress_line(&line) {
+    let (status, stderr_bytes) =
+        run_cancellable_command(&mut cmd, canceled, active_pid, |line| {
+            if let Some(pct) = parse_progress_line(line) {
                 on_status(format!("Saving: {pct}"));
             }
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
-    if let Ok(mut pid) = active_pid.lock() {
-        *pid = None;
-    }
+        })?;
 
     if canceled.load(Ordering::SeqCst) {
         return Err("Download cancelled".to_string());
     }
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let msg = stderr.trim();
         return Err(if msg.is_empty() {
-            format!("yt-dlp exited with {}", output.status)
+            format!("yt-dlp exited with {status}")
         } else {
             msg.lines().last().unwrap_or(msg).to_string()
         });
@@ -227,11 +214,112 @@ fn run_download(
     Ok(track_from_local_path(&final_path))
 }
 
+struct ChildGuard {
+    child: Child,
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl ChildGuard {
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        loop {
+            let mut active = self
+                .active_pid
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(status) = self.child.try_wait()? {
+                if *active == Some(self.child.id()) {
+                    *active = None;
+                }
+                return Ok(status);
+            }
+            drop(active);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .active_pid
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if *active == Some(self.child.id()) {
+            *active = None;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn run_cancellable_command(
+    cmd: &mut Command,
+    canceled: &AtomicBool,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    mut on_line: impl FnMut(&str),
+) -> Result<(ExitStatus, Vec<u8>), String> {
+    let mut guard = active_pid.lock().unwrap_or_else(|err| err.into_inner());
+    if canceled.load(Ordering::SeqCst) {
+        return Err("Download cancelled".to_string());
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("yt-dlp unavailable: {e}"))?;
+    *guard = Some(child.id());
+    drop(guard);
+
+    let mut child = ChildGuard {
+        child,
+        active_pid: Arc::clone(active_pid),
+    };
+    let stdout = child.child.stdout.take();
+    let stderr = child.child.stderr.take();
+
+    thread::scope(|scope| {
+        let stderr_handle = thread::Builder::new()
+            .name("save-local-stderr".into())
+            .stack_size(128 * 1024)
+            .spawn_scoped(scope, move || match stderr {
+                Some(pipe) => read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default(),
+                None => Vec::new(),
+            })
+            .map_err(|e| format!("Failed to start stderr reader: {e}"))?;
+
+        if let Some(stdout) = stdout {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if canceled.load(Ordering::SeqCst) {
+                    break;
+                }
+                on_line(&line);
+            }
+        }
+        if canceled.load(Ordering::SeqCst) {
+            if let Ok(guard) = active_pid.lock() {
+                if let Some(pid) = *guard {
+                    kill_pid(pid);
+                }
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
+        drop(child);
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        Ok((status, stderr_bytes))
+    })
+}
+
 fn find_staged_audio(staging: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(staging).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() {
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| AUDIO_EXTS.iter().any(|a| ext.eq_ignore_ascii_case(a)))
+        {
             return Some(path);
         }
     }
@@ -330,5 +418,49 @@ mod tests {
         assert!(err.contains("online streams"));
         assert!(!mgr.is_busy());
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn find_staged_audio_ignores_non_audio_files() {
+        let dir = temp_dir("audio-filter");
+        fs::write(dir.join("cover.jpg"), b"img").unwrap();
+        fs::write(dir.join("temp.part"), b"part").unwrap();
+        assert!(find_staged_audio(&dir).is_none());
+        let audio = dir.join("download.MP3");
+        fs::write(&audio, b"mp3").unwrap();
+        assert_eq!(find_staged_audio(&dir), Some(audio));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_command_drains_large_stderr_and_respects_pre_cancel() {
+        let active_pid = Arc::new(Mutex::new(None));
+        let canceled = AtomicBool::new(true);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo should-not-run"]);
+        let err = run_cancellable_command(&mut cmd, &canceled, &active_pid, |_| {}).unwrap_err();
+        assert!(err.contains("cancelled"));
+        assert!(active_pid.lock().unwrap().is_none());
+
+        canceled.store(false, Ordering::SeqCst);
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "head -c 131072 /dev/zero | tr '\\0' e >&2; echo '[download]  50.0% of 1MiB'",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut lines = Vec::new();
+        let (status, stderr) =
+            run_cancellable_command(&mut cmd, &canceled, &active_pid, |line| {
+                lines.push(line.to_string());
+            })
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(stderr.len(), STDERR_CAP);
+        assert_eq!(lines, vec!["[download]  50.0% of 1MiB"]);
+        assert!(active_pid.lock().unwrap().is_none());
     }
 }

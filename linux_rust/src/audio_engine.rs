@@ -243,7 +243,7 @@ impl AudioEngine {
         let has_duration = self.duration > 0.0;
         let loader = thread::Builder::new()
             .name("fp-loader".into())
-            .stack_size(128 * 1024)
+            .stack_size(512 * 1024)
             .spawn(move || {
                 if !events.is_current() {
                     return;

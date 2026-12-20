@@ -1,11 +1,11 @@
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::types::{hide_window, Track};
+use crate::audio_ffmpeg::read_capped_and_drain;
+use crate::types::{hide_window, trim_allocator, Track};
 
 const STDERR_CAP: usize = 4096;
 
@@ -42,6 +42,7 @@ impl Mp4Extractor {
                 let result = extract_mp3(&input_path)
                     .map(|final_path| crate::local::track_from_local_path(&final_path));
                 on_done(result);
+                trim_allocator();
             })
             .map_err(|err| format!("failed to start MP3 extraction thread: {err}"))?;
 
@@ -106,9 +107,7 @@ pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, S
 
     let stderr = match child.stderr.take() {
         Some(stderr) => {
-            let mut buffer = Vec::new();
-            let mut capped = stderr.take(STDERR_CAP as u64);
-            let _ = capped.read_to_end(&mut buffer);
+            let buffer = read_capped_and_drain(stderr, STDERR_CAP).unwrap_or_default();
             String::from_utf8_lossy(&buffer).trim().to_string()
         }
         None => String::new(),
@@ -226,5 +225,24 @@ mod tests {
             .start(PathBuf::from("/tmp/unused.mp4"), |_| {})
             .unwrap_err();
         assert_eq!(error, "MP3 extraction already in progress");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_stderr_is_drained_without_sigpipe_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("large-stderr");
+        let input = dir.join("song.mp4");
+        fs::write(&input, b"fake mp4").unwrap();
+        let script = dir.join("fake-ffmpeg");
+        fs::write(
+            &script,
+            "#!/bin/sh\nfor out in \"$@\"; do :; done\nhead -c 131072 /dev/zero | tr '\\0' e >&2\nprintf ok > \"$out\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let final_path = extract_mp3_with_bin(script.to_str().unwrap(), &input).unwrap();
+        assert_eq!(fs::read(&final_path).unwrap(), b"ok");
+        let _ = fs::remove_dir_all(dir);
     }
 }

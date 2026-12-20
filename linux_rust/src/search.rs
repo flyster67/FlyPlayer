@@ -15,6 +15,7 @@ const MAX_CACHED_PAGES: usize = 25;
 const STREAM_FIRST_INDIVIDUAL: usize = 3;
 const BATCH_MAX_TRACKS: usize = 5;
 const BATCH_FLUSH_MS: u64 = 50;
+const STDERR_CAP: usize = 16 * 1024;
 const MAX_INNERTUBE_BYTES: u64 = 2 * 1024 * 1024;
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -334,7 +335,8 @@ impl SearchManager {
                                 token,
                             );
                         }
-                        let has_more = has_continuation || tracks.len() >= PAGE_SIZE;
+                        let total = tracks.len();
+                        let has_more = has_continuation || total >= PAGE_SIZE;
 
                         on_event(SearchEvent::Tracks {
                             gen,
@@ -344,20 +346,14 @@ impl SearchManager {
                         });
 
                         if let Ok(mut cache) = cache_ref.lock() {
-                            cache.insert(
-                                cache_key.clone(),
-                                CachedPage {
-                                    tracks: tracks.clone(),
-                                    has_more,
-                                },
-                            );
+                            cache.insert(cache_key.clone(), CachedPage { tracks, has_more });
                         }
 
                         loading_ref.store(false, Ordering::SeqCst);
                         has_more_ref.store(has_more, Ordering::SeqCst);
                         on_event(SearchEvent::Finished {
                             gen,
-                            total: tracks.len(),
+                            total,
                             has_more,
                         });
                         return;
@@ -396,22 +392,17 @@ impl SearchManager {
             }
 
             loading_ref.store(false, Ordering::SeqCst);
-            let has_more = tracks.len() >= PAGE_SIZE;
+            let total = tracks.len();
+            let has_more = total >= PAGE_SIZE;
             has_more_ref.store(has_more, Ordering::SeqCst);
 
             if let Ok(mut cache) = cache_ref.lock() {
-                cache.insert(
-                    cache_key,
-                    CachedPage {
-                        tracks: tracks.clone(),
-                        has_more,
-                    },
-                );
+                cache.insert(cache_key, CachedPage { tracks, has_more });
             }
 
             on_event(SearchEvent::Finished {
                 gen,
-                total: tracks.len(),
+                total,
                 has_more,
             });
         });
@@ -569,19 +560,33 @@ fn run_yt_dlp_target(
     let (tx, rx) = mpsc::channel::<Track>();
     let gen_reader = Arc::clone(gen_ref);
     let src_owned = source_str.to_string();
-    let reader_handle = thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if gen_reader.load(Ordering::SeqCst) != gen {
-                break;
-            }
-            let Ok(line) = line else { break };
-            if let Some(track) = parse_track_json(&line, &src_owned) {
-                if tx.send(track).is_err() {
+    let reader_handle = thread::Builder::new()
+        .name("fp-ytdlp-stdout".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if gen_reader.load(Ordering::SeqCst) != gen {
                     break;
                 }
+                let Ok(line) = line else { break };
+                if let Some(track) = parse_track_json(&line, &src_owned) {
+                    if tx.send(track).is_err() {
+                        break;
+                    }
+                }
             }
-        }
-    });
+        })
+        .map_err(|e| Some(format!("Failed to start yt-dlp reader: {e}")))?;
+    let stderr_handle = thread::Builder::new()
+        .name("fp-ytdlp-stderr".into())
+        .stack_size(128 * 1024)
+        .spawn(move || match stderr {
+            Some(pipe) => {
+                crate::audio_ffmpeg::read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default()
+            }
+            None => Vec::new(),
+        })
+        .ok();
 
     let mut all_tracks = Vec::new();
     let mut sent_count = 0usize;
@@ -663,10 +668,10 @@ fn run_yt_dlp_target(
     drop(rx);
     let _ = reader_handle.join();
 
-    let mut stderr_text = String::new();
-    if let Some(mut err_pipe) = stderr {
-        let _ = err_pipe.read_to_string(&mut stderr_text);
-    }
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
 
     let exit_status = child_ref
         .lock()
@@ -909,11 +914,8 @@ fn fetch_html_search_page(
         return HttpSearchOutcome::Stale;
     }
 
-    let parsed = {
-        let html = String::from_utf8_lossy(&buf);
-        extract_yt_initial_data_json(&html)
-            .and_then(|json| parse_innertube_search_json(json.as_bytes(), PAGE_SIZE))
-    };
+    let parsed = extract_yt_initial_data_json_bytes(&buf)
+        .and_then(|json| parse_innertube_search_json(json, PAGE_SIZE));
     drop(buf);
     crate::types::trim_allocator();
 
@@ -1210,18 +1212,17 @@ fn parse_innertube_search_json(
     parse_innertube_search_value(&value, max_tracks)
 }
 
-fn extract_yt_initial_data_json(html: &str) -> Option<&str> {
-    const MARKER: &str = "ytInitialData";
-    let marker_idx = html.find(MARKER)?;
+fn extract_yt_initial_data_json_bytes(html: &[u8]) -> Option<&[u8]> {
+    const MARKER: &[u8] = b"ytInitialData";
+    let marker_idx = html.windows(MARKER.len()).position(|w| w == MARKER)?;
     let after_marker = &html[marker_idx + MARKER.len()..];
-    let brace_offset = after_marker.find('{')?;
+    let brace_offset = after_marker.iter().position(|&b| b == b'{')?;
     let candidate = &html[marker_idx + MARKER.len() + brace_offset..];
-    let bytes = candidate.as_bytes();
 
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
-    for (idx, &byte) in bytes.iter().enumerate() {
+    for (idx, &byte) in candidate.iter().enumerate() {
         if in_string {
             if escaped {
                 escaped = false;
@@ -1246,6 +1247,12 @@ fn extract_yt_initial_data_json(html: &str) -> Option<&str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+fn extract_yt_initial_data_json(html: &str) -> Option<&str> {
+    extract_yt_initial_data_json_bytes(html.as_bytes())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
 }
 
 pub fn format_yt_dlp_error(code: Option<i32>, stderr: &str) -> String {
@@ -1277,29 +1284,24 @@ fn fallback_exit_msg(code: Option<i32>) -> String {
     }
 }
 
-pub fn parse_track_json(line: &str, source_str: &str) -> Option<Track> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let val: Value = serde_json::from_str(trimmed).ok()?;
+pub(crate) fn parse_track_value(val: &Value, source_str: &str) -> Option<Track> {
     if !val.is_object() {
         return None;
     }
-    if is_non_playable_entry(&val, source_str) {
+    if is_non_playable_entry(val, source_str) {
         return None;
     }
 
-    let id = json_id(&val);
-    let title = first_non_empty_str(&val, &["title", "track"])?;
-    let artist = extract_artist(&val);
-    let url = extract_url(&val, &id, source_str)?;
-    if is_youtube_entry(&val, source_str) && is_non_watch_youtube_url(&url) {
+    let id = json_id(val);
+    let title = first_non_empty_str(val, &["title", "track"])?;
+    let artist = extract_artist(val);
+    let url = extract_url(val, &id, source_str)?;
+    if is_youtube_entry(val, source_str) && is_non_watch_youtube_url(&url) {
         return None;
     }
 
-    let mut art_url = extract_thumbnail(&val);
-    if art_url.is_empty() && is_youtube_entry(&val, source_str) && is_youtube_video_id(&id) {
+    let mut art_url = extract_thumbnail(val);
+    if art_url.is_empty() && is_youtube_entry(val, source_str) && is_youtube_video_id(&id) {
         art_url = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
     }
 
@@ -1318,6 +1320,15 @@ pub fn parse_track_json(line: &str, source_str: &str) -> Option<Track> {
         duration,
         source: source_str.to_string(),
     })
+}
+
+pub fn parse_track_json(line: &str, source_str: &str) -> Option<Track> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    parse_track_value(&val, source_str)
 }
 
 fn is_non_playable_entry(val: &Value, source_str: &str) -> bool {
@@ -1764,7 +1775,7 @@ pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
 
     let mut cmd = Command::new("yt-dlp");
     hide_window(&mut cmd);
-    let output = cmd
+    let mut child = cmd
         .args([
             "--lazy-playlist",
             "--flat-playlist",
@@ -1775,41 +1786,68 @@ pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
             trimmed,
         ])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format_yt_dlp_error(output.status.code(), &stderr));
-    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let result = thread::scope(|scope| {
+        let stderr_handle = thread::Builder::new()
+            .name("fp-playlist-stderr".into())
+            .stack_size(128 * 1024)
+            .spawn_scoped(scope, move || match stderr {
+                Some(pipe) => {
+                    crate::audio_ffmpeg::read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default()
+                }
+                None => Vec::new(),
+            })
+            .ok();
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut title = None;
-    let mut tracks = Vec::new();
-    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if title.is_none() {
-            if let Ok(val) = serde_json::from_str::<Value>(line) {
-                title = first_non_empty_str(&val, &["playlist_title", "playlist"]);
+        let mut title = None;
+        let mut tracks = Vec::new();
+        if let Some(stdout) = stdout {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if title.is_none() {
+                    title = first_non_empty_str(&val, &["playlist_title", "playlist"]);
+                }
+                if val.get("_type").and_then(Value::as_str) == Some("playlist") {
+                    continue;
+                }
+                if let Some(track) = parse_track_value(&val, source_str) {
+                    tracks.push(track);
+                }
             }
         }
-        if let Ok(val) = serde_json::from_str::<Value>(line) {
-            if val.get("_type").and_then(Value::as_str) == Some("playlist") {
-                continue;
-            }
-        }
-        if let Some(track) = parse_track_json(line, source_str) {
-            tracks.push(track);
-        }
-    }
 
-    if tracks.is_empty() {
-        return Err("No tracks found in playlist".to_string());
-    }
-
-    Ok((
-        title.unwrap_or_else(|| "Imported Playlist".to_string()),
-        tracks,
-    ))
+        let status = child
+            .wait()
+            .map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            return Err(format_yt_dlp_error(status.code(), &stderr));
+        }
+        if tracks.is_empty() {
+            return Err("No tracks found in playlist".to_string());
+        }
+        Ok((
+            title.unwrap_or_else(|| "Imported Playlist".to_string()),
+            tracks,
+        ))
+    });
+    crate::types::trim_allocator();
+    result
 }
 
 #[cfg(test)]
@@ -2484,5 +2522,38 @@ mod tests {
         assert!(parse_innertube_search_json(b"{not json", PAGE_SIZE).is_none());
         assert!(parse_innertube_search_json(br#"{"contents":{}}"#, PAGE_SIZE).is_none());
         assert!(parse_innertube_search_json(br#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"channelRenderer":{}}]}}]}}}}}"#, PAGE_SIZE).is_none());
+    }
+
+    #[test]
+    fn extracts_yt_initial_data_from_raw_bytes_with_invalid_utf8_outside_json() {
+        let mut raw = b"<html>\xff\xfe<script>var ytInitialData = ".to_vec();
+        raw.extend_from_slice(br#"{"x":1,"y":"ok"};</script>"#);
+        assert_eq!(
+            extract_yt_initial_data_json_bytes(&raw),
+            Some(br#"{"x":1,"y":"ok"}"#.as_slice())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_drainer_prevents_deadlock_and_caps_retained_bytes() {
+        let mut child = Command::new("sh")
+            .args(["-c", "head -c 131072 /dev/zero | tr '\\0' e >&2; echo done"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let err_thread = thread::spawn(move || {
+            crate::audio_ffmpeg::read_capped_and_drain(stderr, STDERR_CAP).unwrap()
+        });
+        let lines: Vec<_> = BufReader::new(stdout).lines().map_while(Result::ok).collect();
+        let err_bytes = err_thread.join().unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert_eq!(lines, vec!["done"]);
+        assert_eq!(err_bytes.len(), STDERR_CAP);
     }
 }

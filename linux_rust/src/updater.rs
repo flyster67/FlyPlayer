@@ -95,14 +95,28 @@ pub fn launch_windows_updater() -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn open_linux_update_hint(release_url: &str) -> String {
-    let opened = release_url.starts_with("https://")
-        && Command::new("xdg-open")
+    let opened = if release_url.starts_with("https://") {
+        match Command::new("xdg-open")
             .arg(release_url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .is_ok();
+        {
+            Ok(mut child) => {
+                let _ = std::thread::Builder::new()
+                    .name("xdg-open-reap".into())
+                    .stack_size(128 * 1024)
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                true
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     if opened {
         "Opened release page. Run ./scripts/update.sh to update."
     } else {
