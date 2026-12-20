@@ -134,7 +134,8 @@ pub fn help_text() -> &'static str {
 mod imp {
     use super::*;
     use std::fs::{self, Permissions};
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -145,6 +146,35 @@ mod imp {
     const IO_TIMEOUT: Duration = Duration::from_secs(2);
     const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
     const MAX_CMD_BYTES: usize = 128;
+
+    struct WakePipe {
+        read: OwnedFd,
+        write: OwnedFd,
+    }
+
+    impl WakePipe {
+        fn new() -> io::Result<Self> {
+            let mut fds = [-1; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(unsafe {
+                Self {
+                    read: OwnedFd::from_raw_fd(fds[0]),
+                    write: OwnedFd::from_raw_fd(fds[1]),
+                }
+            })
+        }
+
+        fn signal(&self) {
+            loop {
+                let res = unsafe { libc::write(self.write.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+                if res >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+        }
+    }
 
     pub fn socket_path() -> PathBuf {
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
@@ -213,6 +243,7 @@ mod imp {
     pub struct RemoteServer {
         path: Option<PathBuf>,
         shutdown: Arc<AtomicBool>,
+        wake: Option<Arc<WakePipe>>,
         worker: Option<JoinHandle<()>>,
     }
 
@@ -232,6 +263,12 @@ mod imp {
         where
             F: Fn(MediaCommand) + Send + Sync + 'static,
         {
+            let noop = || Self {
+                path: None,
+                shutdown: Arc::new(AtomicBool::new(true)),
+                wake: None,
+                worker: None,
+            };
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -239,72 +276,101 @@ mod imp {
                 // Keep a live instance's socket intact; only unlink stale sockets.
                 if let Ok(live) = UnixStream::connect(&path) {
                     drop(live);
-                    return Self {
-                        path: None,
-                        shutdown: Arc::new(AtomicBool::new(true)),
-                        worker: None,
-                    };
+                    return noop();
                 }
                 let _ = fs::remove_file(&path);
             }
 
             let Ok(listener) = UnixListener::bind(&path) else {
-                return Self {
-                    path: None,
-                    shutdown: Arc::new(AtomicBool::new(true)),
-                    worker: None,
-                };
+                return noop();
             };
             let _ = fs::set_permissions(&path, Permissions::from_mode(0o600));
+            if listener.set_nonblocking(true).is_err() {
+                let _ = fs::remove_file(&path);
+                return noop();
+            }
+            let Ok(wake) = WakePipe::new().map(Arc::new) else {
+                let _ = fs::remove_file(&path);
+                return noop();
+            };
 
             let shutdown = Arc::new(AtomicBool::new(false));
             let worker_shutdown = Arc::clone(&shutdown);
+            let worker_wake = Arc::clone(&wake);
             let on_command: Arc<dyn Fn(MediaCommand) + Send + Sync> = Arc::new(on_command);
 
             match thread::Builder::new()
                 .name("cli-remote".into())
                 .stack_size(128 * 1024)
                 .spawn(move || {
-                    for conn in listener.incoming() {
+                    loop {
                         if worker_shutdown.load(Ordering::Acquire) {
                             break;
                         }
-                        let Ok(stream) = conn else {
-                            if worker_shutdown.load(Ordering::Acquire) {
-                                break;
+                        let mut fds = [
+                            libc::pollfd {
+                                fd: listener.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: worker_wake.read.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                        if rc < 0 {
+                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                continue;
                             }
-                            continue;
-                        };
-                        if worker_shutdown.load(Ordering::Acquire) {
                             break;
                         }
-                        handle_client(stream, &status, &*on_command);
+                        if fds[1].revents != 0 || worker_shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if fds[0].revents == 0 {
+                            continue;
+                        }
+                        loop {
+                            match listener.accept() {
+                                Ok((stream, _)) => {
+                                    let _ = stream.set_nonblocking(false);
+                                    handle_client(stream, &status, &*on_command);
+                                    if worker_shutdown.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(_) => return,
+                            }
+                        }
                     }
                 }) {
                 Ok(worker) => Self {
                     path: Some(path),
                     shutdown,
+                    wake: Some(wake),
                     worker: Some(worker),
                 },
                 Err(_) => {
                     let _ = fs::remove_file(&path);
-                    Self {
-                        path: None,
-                        shutdown: Arc::new(AtomicBool::new(true)),
-                        worker: None,
-                    }
+                    noop()
                 }
             }
         }
 
         pub fn shutdown(&mut self) {
             self.shutdown.store(true, Ordering::Release);
+            if let Some(wake) = self.wake.as_ref() {
+                wake.signal();
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            self.wake = None;
             if let Some(path) = self.path.take() {
-                // Connect once to unblock the blocking accept() call cleanly.
-                let _ = UnixStream::connect(&path);
-                if let Some(worker) = self.worker.take() {
-                    let _ = worker.join();
-                }
                 let _ = fs::remove_file(&path);
             }
         }
@@ -526,6 +592,25 @@ mod tests {
 
         server.shutdown();
         assert!(!sock_path.exists(), "socket must be removed on shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_returns_promptly_after_external_socket_unlink() {
+        let dir =
+            std::env::temp_dir().join(format!("flyplayer_remote_unlink_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("flyplayer.sock");
+
+        let status = Arc::new(Mutex::new(RemoteStatus::default()));
+        let mut server = RemoteServer::start_at(sock_path.clone(), status, |_| {});
+        assert!(sock_path.exists());
+        std::fs::remove_file(&sock_path).unwrap();
+        let start = std::time::Instant::now();
+        server.shutdown();
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

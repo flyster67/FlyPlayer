@@ -34,6 +34,7 @@ const DEFAULT_ICON_KEY: &str = "flyplayer_icon";
 const MAX_FIELD_BYTES: usize = 128;
 const MAX_URL_BYTES: usize = 512;
 const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_RETAINED_BUF_CAP: usize = 8192;
 #[cfg(any(unix, test))]
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 const DEBOUNCE: Duration = Duration::from_millis(500);
@@ -326,6 +327,7 @@ fn send_frame(
     stream.write_all(buf)
 }
 
+#[cfg(all(test, unix))]
 fn read_frame(stream: &mut IpcStream, buf: &mut Vec<u8>) -> io::Result<u32> {
     let mut header = [0u8; 8];
     stream.read_exact(&mut header)?;
@@ -340,10 +342,28 @@ fn read_frame(stream: &mut IpcStream, buf: &mut Vec<u8>) -> io::Result<u32> {
     Ok(opcode)
 }
 
-/// Always consumes one reply frame; answers a server PING with PONG.
+/// Always consumes one reply frame without growing `buf`; answers PING with PONG.
 fn drain_reply(stream: &mut IpcStream, buf: &mut Vec<u8>) -> io::Result<()> {
-    if read_frame(stream, buf)? == OP_PING {
+    let mut header = [0u8; 8];
+    stream.read_exact(&mut header)?;
+    let opcode = u32::from_le_bytes(header[0..4].try_into().expect("opcode"));
+    let len = u32::from_le_bytes(header[4..8].try_into().expect("length"));
+    if len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+    }
+    let mut scratch = [0u8; 1024];
+    let mut remaining = len as usize;
+    while remaining > 0 {
+        let n = remaining.min(scratch.len());
+        stream.read_exact(&mut scratch[..n])?;
+        remaining -= n;
+    }
+    if opcode == OP_PING {
         send_frame(stream, buf, OP_PONG, &[])?;
+    }
+    if buf.capacity() > MAX_RETAINED_BUF_CAP {
+        buf.clear();
+        buf.shrink_to(MAX_RETAINED_BUF_CAP);
     }
     Ok(())
 }
@@ -750,5 +770,22 @@ mod tests {
         tx.send(Message::Close).unwrap();
         done_rx.recv_timeout(IO_TIMEOUT).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn drain_reply_discards_large_frame_without_growing_buf() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        server.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let payload = vec![b'x'; 32 * 1024];
+        let writer = thread::spawn(move || {
+            let mut sbuf = Vec::new();
+            send_frame(&mut server, &mut sbuf, OP_FRAME, &payload).unwrap();
+        });
+        let mut buf = Vec::with_capacity(1024);
+        drain_reply(&mut client, &mut buf).unwrap();
+        writer.join().unwrap();
+        assert!(buf.capacity() <= MAX_RETAINED_BUF_CAP);
     }
 }

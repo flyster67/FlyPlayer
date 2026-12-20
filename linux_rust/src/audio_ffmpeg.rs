@@ -15,6 +15,7 @@ pub const FFMPEG_CHANNELS: u32 = 2;
 pub const READY_PREBUFFER_BYTES: usize = 24 * 1024;
 
 const FRAME_BYTES: usize = FFMPEG_CHANNELS as usize * std::mem::size_of::<f32>();
+const STDOUT_CAP: usize = 64 * 1024;
 const STDERR_CAP: usize = 16 * 1024;
 const BACKPRESSURE_DELAY: Duration = Duration::from_millis(5);
 
@@ -445,12 +446,42 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Reads up to `cap` bytes into memory and drains the rest to EOF so the child
+/// never blocks on a full pipe or dies from SIGPIPE.
+pub(crate) fn read_capped_and_drain(mut reader: impl Read, cap: usize) -> io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(kept),
+            Ok(count) => {
+                let take = count.min(cap.saturating_sub(kept.len()));
+                if take > 0 {
+                    kept.extend_from_slice(&buffer[..take]);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Registers and reaps under the cancellation lock, including the spawn race.
 /// The owning worker must finish before reusing the PID slot for another job.
 pub(crate) fn output_cancellable(
     command: &mut Command,
     active_pid: &Arc<Mutex<Option<u32>>>,
     generation: Option<(&AtomicU64, u64)>,
+) -> io::Result<Output> {
+    output_cancellable_capped(command, active_pid, generation, STDOUT_CAP, STDERR_CAP)
+}
+
+pub(crate) fn output_cancellable_capped(
+    command: &mut Command,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    generation: Option<(&AtomicU64, u64)>,
+    stdout_cap: usize,
+    stderr_cap: usize,
 ) -> io::Result<Output> {
     let mut active = active_pid.lock().unwrap_or_else(|err| err.into_inner());
     if generation.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
@@ -467,61 +498,48 @@ pub(crate) fn output_cancellable(
         active_pid: Arc::clone(active_pid),
     };
     let stdout = child.child.stdout.take();
-    let mut stderr = child.child.stderr.take();
+    let stderr = child.child.stderr.take();
     thread::scope(move |scope| {
-        let stdout_reader = match thread::Builder::new()
-            .name("fp-process-output".into())
-            .stack_size(128 * 1024)
-            .spawn_scoped(scope, move || {
-                let mut bytes = Vec::new();
-                if let Some(mut pipe) = stdout {
-                    pipe.read_to_end(&mut bytes)?;
+        let stdout_reader = match stdout {
+            Some(pipe) => match thread::Builder::new()
+                .name("fp-process-output".into())
+                .stack_size(128 * 1024)
+                .spawn_scoped(scope, move || read_capped_and_drain(pipe, stdout_cap))
+            {
+                Ok(reader) => Some(reader),
+                Err(err) => {
+                    drop(child);
+                    return Err(err);
                 }
-                Ok::<_, io::Error>(bytes)
-            }) {
-            Ok(reader) => reader,
-            Err(err) => {
-                drop(child);
-                return Err(err);
-            }
+            },
+            None => None,
         };
-        let mut stderr_bytes = Vec::new();
-        let stderr_result = match stderr.as_mut() {
-            Some(pipe) => pipe.read_to_end(&mut stderr_bytes),
-            None => Ok(0),
+        let stderr_result = match stderr {
+            Some(pipe) => read_capped_and_drain(pipe, stderr_cap),
+            None => Ok(Vec::new()),
         };
         if stderr_result.is_err() {
             kill_active_pid(active_pid);
         }
         let status = child.wait();
         drop(child);
-        let stdout = stdout_reader
-            .join()
-            .map_err(|_| io::Error::other("Process stdout reader panicked"))?;
-        stderr_result?;
+        let stdout = match stdout_reader {
+            Some(reader) => reader
+                .join()
+                .map_err(|_| io::Error::other("Process stdout reader panicked"))??,
+            None => Vec::new(),
+        };
         Ok(Output {
             status: status?,
-            stdout: stdout?,
-            stderr: stderr_bytes,
+            stdout,
+            stderr: stderr_result?,
         })
     })
 }
 
-fn drain_stderr(mut reader: impl Read) -> Result<String, String> {
-    let mut kept = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => {
-                let count = count.min(STDERR_CAP.saturating_sub(kept.len()));
-                kept.extend_from_slice(&buffer[..count]);
-                // Continue draining after the cap so ffmpeg cannot block on stderr.
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("Failed to read FFmpeg stderr: {err}")),
-        }
-    }
+fn drain_stderr(reader: impl Read) -> Result<String, String> {
+    let kept = read_capped_and_drain(reader, STDERR_CAP)
+        .map_err(|err| format!("Failed to read FFmpeg stderr: {err}"))?;
     Ok(String::from_utf8_lossy(&kept).trim().to_string())
 }
 
@@ -1513,5 +1531,29 @@ mod tests {
         let stderr = drain_stderr(&mut reader).unwrap();
         assert_eq!(stderr.len(), STDERR_CAP);
         assert_eq!(reader.position(), (STDERR_CAP * 3) as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_output_caps_and_drains_large_stdout_and_stderr() {
+        let active_pid = Arc::new(Mutex::new(None));
+        let mut command = Command::new("sh");
+        hide_window(&mut command);
+        command
+            .args([
+                "-c",
+                "head -c 262144 /dev/zero | tr '\\0' a; head -c 262144 /dev/zero | tr '\\0' b >&2",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output =
+            output_cancellable_capped(&mut command, &active_pid, None, 1024, 512).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 1024);
+        assert_eq!(output.stderr.len(), 512);
+        assert!(output.stdout.iter().all(|&b| b == b'a'));
+        assert!(output.stderr.iter().all(|&b| b == b'b'));
+        assert!(active_pid.lock().unwrap().is_none());
     }
 }

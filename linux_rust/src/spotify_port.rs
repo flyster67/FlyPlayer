@@ -1,7 +1,7 @@
 //! Spotify playlist and album porting: URL parsing, embed fetching, track matching and
 //! a small bounded worker pool that maps Spotify tracks to playable tracks.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,10 +9,12 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::search::parse_track_json;
-use crate::types::{hide_window, Track};
+use crate::audio_ffmpeg::read_capped_and_drain;
+use crate::search::parse_track_value;
+use crate::types::{hide_window, trim_allocator, Track};
 
 const SPOTIFY_ID_LEN: usize = 22;
+const STDERR_CAP: usize = 16 * 1024;
 pub const UNSUPPORTED_SPOTIFY_MSG: &str =
     "Unsupported Spotify link — paste a public Spotify playlist or album URL or URI";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
@@ -213,20 +215,31 @@ pub fn parse_spotify_embed_html_for_kind(
     html: &str,
     kind: SpotifyResourceKind,
 ) -> Result<SpotifyPlaylistData, String> {
+    parse_spotify_embed_bytes_for_kind(html.as_bytes(), kind)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_next_data_json_bytes(html: &[u8]) -> Option<&[u8]> {
+    let marker = find_subslice(html, b"__NEXT_DATA__")?;
+    let tag_end = html[marker..].iter().position(|&b| b == b'>')? + marker + 1;
+    let script_end = find_subslice(&html[tag_end..], b"</script>")? + tag_end;
+    let slice = &html[tag_end..script_end];
+    let start = slice.iter().position(|b| !b.is_ascii_whitespace())?;
+    let end = slice.iter().rposition(|b| !b.is_ascii_whitespace())?;
+    Some(&slice[start..=end])
+}
+
+fn parse_spotify_embed_bytes_for_kind(
+    html: &[u8],
+    kind: SpotifyResourceKind,
+) -> Result<SpotifyPlaylistData, String> {
     let private = || UNAVAILABLE_SPOTIFY_MSG.to_string();
 
-    let marker = html.find("__NEXT_DATA__").ok_or_else(private)?;
-    let tag_end = html[marker..]
-        .find('>')
-        .map(|offset| marker + offset + 1)
-        .ok_or_else(private)?;
-    let script_end = html[tag_end..]
-        .find("</script>")
-        .map(|offset| tag_end + offset)
-        .ok_or_else(private)?;
-
-    let json_text = html[tag_end..script_end].trim();
-    let value: Value = serde_json::from_str(json_text).map_err(|_| private())?;
+    let json_bytes = extract_next_data_json_bytes(html).ok_or_else(private)?;
+    let value: Value = serde_json::from_slice(json_bytes).map_err(|_| private())?;
     let entity = find_entity(&value).ok_or_else(private)?;
 
     let mut name = first_str(entity, &["name", "title"])
@@ -416,8 +429,10 @@ pub fn fetch_spotify_playlist(input: &str) -> Result<SpotifyPlaylistData, String
         .take(MAX_EMBED_BYTES)
         .read_to_end(&mut bytes)
         .map_err(|err| format!("Failed to read Spotify response: {err}"))?;
-    let html = String::from_utf8_lossy(&bytes);
-    parse_spotify_embed_html_for_kind(&html, resource.kind)
+    let result = parse_spotify_embed_bytes_for_kind(&bytes, resource.kind);
+    drop(bytes);
+    trim_allocator();
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -595,7 +610,7 @@ fn best_match(target: &SpotifyTrack, candidates: Vec<Candidate>) -> Option<Track
 pub fn run_yt_dlp_search(query: &str, source_str: &str) -> Vec<Candidate> {
     let mut command = Command::new("yt-dlp");
     hide_window(&mut command);
-    let Ok(output) = command
+    let Ok(mut child) = command
         .args([
             "--flat-playlist",
             "-j",
@@ -606,40 +621,68 @@ pub fn run_yt_dlp_search(query: &str, source_str: &str) -> Vec<Candidate> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+        .stderr(Stdio::piped())
+        .spawn()
     else {
         return Vec::new();
     };
 
-    if !output.status.success() {
-        return Vec::new();
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut candidates = Vec::new();
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(track) = parse_track_json(line, source_str) else {
-            continue;
-        };
-        let uploader = serde_json::from_str::<Value>(line)
-            .ok()
-            .and_then(|value| {
-                ["uploader", "channel", "creator", "uploader_id"]
-                    .iter()
-                    .find_map(|key| value.get(*key).and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string)
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    std::thread::scope(|scope| {
+        let stderr_handle = std::thread::Builder::new()
+            .name("sp-ytdlp-stderr".into())
+            .stack_size(128 * 1024)
+            .spawn_scoped(scope, move || {
+                if let Some(pipe) = stderr {
+                    let _ = read_capped_and_drain(pipe, STDERR_CAP);
+                }
             })
-            .unwrap_or_else(|| track.artist.clone());
-        candidates.push(Candidate { track, uploader });
-    }
-    candidates
+            .ok();
+
+        let mut candidates = Vec::new();
+        if let Some(stdout) = stdout {
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = Vec::new();
+            loop {
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&line_buf);
+                        let line = text.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let Ok(value) = serde_json::from_str::<Value>(line) else {
+                            continue;
+                        };
+                        let Some(track) = parse_track_value(&value, source_str) else {
+                            continue;
+                        };
+                        let uploader = ["uploader", "channel", "creator", "uploader_id"]
+                            .iter()
+                            .find_map(|key| value.get(*key).and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| track.artist.clone());
+                        candidates.push(Candidate { track, uploader });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let status = child.wait();
+        if let Some(handle) = stderr_handle {
+            let _ = handle.join();
+        }
+        if !status.is_ok_and(|s| s.success()) {
+            return Vec::new();
+        }
+        candidates
+    })
 }
 
 #[allow(dead_code)]
@@ -738,6 +781,8 @@ where
         .into_iter()
         .flatten()
         .collect();
+
+    trim_allocator();
 
     Ok(PortResult {
         playlist_name: name,
@@ -1206,5 +1251,15 @@ mod tests {
             unique_playlist_name("Mix", &["Mix".to_string(), "Mix (2)".to_string()]),
             "Mix (3)"
         );
+    }
+
+    #[test]
+    fn parses_next_data_from_raw_bytes_with_invalid_utf8_outside_script() {
+        let mut html = b"<html>\xff\xfe<script id=\"__NEXT_DATA__\" type=\"application/json\">".to_vec();
+        html.extend_from_slice(br#"{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Raw Mix","trackList":[{"title":"One","subtitle":"Artist","duration":120000}],"totalCount":1}}}}}}"#);
+        html.extend_from_slice(b"</script>\xff</html>");
+        let parsed = parse_spotify_embed_bytes_for_kind(&html, SpotifyResourceKind::Playlist).unwrap();
+        assert_eq!(parsed.name, "Raw Mix");
+        assert_eq!(parsed.tracks.len(), 1);
     }
 }
