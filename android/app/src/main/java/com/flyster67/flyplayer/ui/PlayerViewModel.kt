@@ -312,6 +312,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Desktop: an empty search shows the cached recent mix for this source (up to 50). */
     private fun showRecents() {
+        onlineLoading = false
         lastResults = null
         canLoadMore = false
         showRetry = false
