@@ -856,6 +856,7 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
             state.playing_index = None;
             ui.set_playing_index(-1);
             ui.set_is_playing(false);
+            ui.set_is_buffering(false);
             ui.set_position_sec(0.0);
             ui.set_position_str("0:00".into());
             sync_external_media_state(state);
@@ -886,6 +887,7 @@ fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, a
     if !append {
         state.queue.clear();
         state.track_model.set_vec(Vec::new());
+        state.audio.cancel_gapless();
     }
 
     for t in tracks {
@@ -994,6 +996,36 @@ fn refresh_up_next_ui(state: &AppState, ui: &AppWindow) {
             .collect();
         state.up_next_model.set_vec(items);
     }
+}
+
+fn schedule_speculative_for_queue(state: &AppState, source: SourceMode) -> bool {
+    if !matches!(source, SourceMode::YouTube | SourceMode::SoundCloud) {
+        return false;
+    }
+    let candidates: Vec<Track> = state
+        .queue
+        .iter()
+        .filter(|t| {
+            cache::is_remote_stream_track(t) && state.cache.get_fresh_resolved_stream(t).is_none()
+        })
+        .take(3)
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    state
+        .prewarm
+        .schedule_speculative(candidates, |track, resolved| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_global_state(|rc| {
+                    let mut s = rc.borrow_mut();
+                    s.cache
+                        .set_speculative_stream(&track, resolved, STREAM_URL_TTL_SECS);
+                });
+            });
+        });
+    true
 }
 
 fn schedule_next_prewarm(state: &AppState) {
@@ -1357,6 +1389,19 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         .play_tracker
         .start_track(&track, &stats::default_stats_path());
 
+    let is_native_local =
+        !audio_ffmpeg::is_http_url(&track.url) && audio_ffmpeg::is_native_miniaudio_ext(&track.url);
+    ui.set_is_buffering(!is_native_local);
+    set_status(
+        ui,
+        &if is_native_local {
+            format!("Playing: {}", track.title)
+        } else {
+            format!("Buffering: {}", track.title)
+        },
+        false,
+    );
+
     let cached_stream = state.cache.get_fresh_resolved_stream(&track);
     state.audio.play_with_cached(
         &track.url,
@@ -1364,7 +1409,6 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         (track.duration > 0).then_some(track.duration as f64),
     );
 
-    set_status(ui, &format!("Playing: {}", track.title), false);
     sync_external_media_state(state);
     schedule_next_prewarm(state);
     if ui.get_show_lyrics_drawer() {
@@ -1435,9 +1479,11 @@ fn make_search_callback(
     source: SourceMode,
     query: String,
 ) -> Arc<dyn Fn(SearchEvent) + Send + Sync> {
+    let speculative_scheduled = Arc::new(AtomicBool::new(false));
     Arc::new(move |ev| {
         let weak = weak.clone();
         let query = query.clone();
+        let speculative_scheduled = Arc::clone(&speculative_scheduled);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
@@ -1456,6 +1502,9 @@ fn make_search_callback(
                             state.cache.record_search_results(source, &query, &tracks);
                         }
                         apply_queue_to_ui(&mut state, &ui, tracks, !replace);
+                        if replace && schedule_speculative_for_queue(&state, source) {
+                            speculative_scheduled.store(true, Ordering::Release);
+                        }
                         ui.set_show_load_more(has_more);
                         set_status(
                             &ui,
@@ -1479,6 +1528,12 @@ fn make_search_callback(
                         ui.set_is_loading(false);
                         ui.set_show_load_more(has_more);
                         let _ = state.cache.save();
+                        if !speculative_scheduled.load(Ordering::Acquire) && !state.queue.is_empty()
+                        {
+                            if schedule_speculative_for_queue(&state, source) {
+                                speculative_scheduled.store(true, Ordering::Release);
+                            }
+                        }
                         if total == 0 && state.queue.is_empty() {
                             set_status(&ui, "No tracks found", false);
                         } else {
@@ -1756,6 +1811,27 @@ fn main() {
                                 is_playing,
                                 &stats::default_stats_path(),
                             );
+                            if is_playing
+                                && audio_engine::should_trigger_gapless(pos, state.audio.duration)
+                            {
+                                let next_info = cache::peek_next_playback_track(
+                                    state.up_next.tracks(),
+                                    &state.queue,
+                                    &state.shuffle,
+                                    state.audio.repeat_mode,
+                                    state.playing_index,
+                                )
+                                .map(|next| {
+                                    (
+                                        next.url.clone(),
+                                        state.cache.get_fresh_resolved_stream(next),
+                                        (next.duration > 0).then_some(next.duration as f64),
+                                    )
+                                });
+                                if let Some((url, cached, dur)) = next_info {
+                                    state.audio.prepare_gapless(&url, cached, dur);
+                                }
+                            }
                             if let Ok(mut st) = state.remote_status.lock() {
                                 st.position = pos;
                             }
@@ -1785,11 +1861,22 @@ fn main() {
                             }
                         }
                         AudioUpdate::PlayState(playing) => {
+                            let was_buffering = ui.get_is_buffering();
+                            ui.set_is_buffering(false);
                             ui.set_is_playing(playing);
+                            if playing && was_buffering {
+                                if let Some(track) = &state.current_track {
+                                    set_status(&ui, &format!("Playing: {}", track.title), false);
+                                }
+                            }
                             sync_external_media_state(&state);
                         }
-                        AudioUpdate::Paused => sync_external_media_state(&state),
+                        AudioUpdate::Paused => {
+                            ui.set_is_buffering(false);
+                            sync_external_media_state(&state);
+                        }
                         AudioUpdate::TrackFinished => {
+                            ui.set_is_buffering(false);
                             state.play_tracker.on_finished(&stats::default_stats_path());
                             let mode = state.audio.repeat_mode;
                             let queue_len = state.queue.len();
@@ -1823,9 +1910,11 @@ fn main() {
                             let _ = state.cache.save();
                         }
                         AudioUpdate::Error(msg) => {
+                            ui.set_is_buffering(false);
                             set_status(&ui, &format!("Playback error: {msg}"), true);
                         }
                         AudioUpdate::Shutdown => {
+                            ui.set_is_buffering(false);
                             ui.set_is_playing(false);
                             sync_external_media_state(&state);
                         }
@@ -2369,6 +2458,33 @@ fn main() {
 
     // Track actions
     {
+        ui.on_track_selected(move |idx| {
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                let Ok(idx) = usize::try_from(idx) else { return };
+                let Some(track) = s.queue.get(idx).cloned() else { return };
+                if cache::is_remote_stream_track(&track)
+                    && s.cache.get_fresh_resolved_stream(&track).is_none()
+                {
+                    s.prewarm
+                        .schedule_speculative(vec![track], |track, resolved| {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_global_state(|rc| {
+                                    let mut s = rc.borrow_mut();
+                                    s.cache.set_speculative_stream(
+                                        &track,
+                                        resolved,
+                                        STREAM_URL_TTL_SECS,
+                                    );
+                                });
+                            });
+                        });
+                }
+            });
+        });
+    }
+
+    {
         let weak = ui.as_weak();
         ui.on_track_activated(move |idx| {
             let Some(ui) = weak.upgrade() else { return };
@@ -2679,6 +2795,7 @@ fn main() {
                 let current = s.playing_index;
                 let enabled = s.shuffle.toggle(queue_len, current);
                 ui.set_shuffle_enabled(enabled);
+                s.audio.cancel_gapless();
                 schedule_next_prewarm(&s);
                 set_status(
                     &ui,
@@ -2780,6 +2897,7 @@ fn main() {
                 let mut s = rc.borrow_mut();
                 let mode = s.audio.cycle_repeat();
                 ui.set_repeat_label(mode.label().into());
+                s.audio.cancel_gapless();
                 schedule_next_prewarm(&s);
                 set_status(
                     &ui,
@@ -3037,6 +3155,7 @@ fn main() {
                     ui.set_current_art(Image::default());
                     ui.set_current_is_fav(false);
                     ui.set_is_playing(false);
+                    ui.set_is_buffering(false);
                     ui.set_position_sec(0.0);
                     ui.set_duration_sec(0.0);
                     ui.set_position_str("0:00".into());
@@ -3643,6 +3762,7 @@ fn main() {
                 let title = track.title.clone();
                 s.up_next.push_back(track);
                 refresh_up_next_ui(&s, &ui);
+                s.audio.cancel_gapless();
                 schedule_next_prewarm(&s);
                 set_status(&ui, &format!("Queued: {title}"), false);
             });
@@ -3673,6 +3793,7 @@ fn main() {
                 let title = track.title.clone();
                 s.up_next.push_back(track);
                 refresh_up_next_ui(&s, &ui);
+                s.audio.cancel_gapless();
                 schedule_next_prewarm(&s);
                 set_status(&ui, &format!("Queued: {title}"), false);
             });
@@ -3723,6 +3844,7 @@ fn main() {
                 };
                 if moved {
                     refresh_up_next_ui(&s, &ui);
+                    s.audio.cancel_gapless();
                     schedule_next_prewarm(&s);
                 }
             });
@@ -3738,6 +3860,7 @@ fn main() {
                 let Ok(i) = usize::try_from(idx) else { return };
                 if s.up_next.remove(i).is_some() {
                     refresh_up_next_ui(&s, &ui);
+                    s.audio.cancel_gapless();
                     schedule_next_prewarm(&s);
                 }
             });
@@ -3752,6 +3875,7 @@ fn main() {
                 let mut s = rc.borrow_mut();
                 s.up_next.clear();
                 refresh_up_next_ui(&s, &ui);
+                s.audio.cancel_gapless();
                 schedule_next_prewarm(&s);
                 trim_allocator();
             });
