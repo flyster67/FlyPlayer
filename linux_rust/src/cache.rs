@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_ENTRIES: usize = 200;
+const MAX_SPECULATIVE_ENTRIES: usize = 24;
+const MAX_SPECULATIVE_BATCH: usize = 3;
 const SEARCH_KEEP: usize = 20;
 const PLAY_BOOST_SECS: u64 = 600;
 
@@ -54,6 +56,7 @@ impl CachedTrack {
 pub struct TrackCache {
     dir: PathBuf,
     entries: Vec<CachedTrack>,
+    speculative: Vec<(Track, crate::search::ResolvedStream, u64)>,
 }
 
 impl TrackCache {
@@ -61,6 +64,7 @@ impl TrackCache {
         Self {
             dir,
             entries: Vec::new(),
+            speculative: Vec::new(),
         }
     }
 
@@ -168,8 +172,24 @@ impl TrackCache {
     }
 
     pub fn record_play(&mut self, track: &Track) {
-        let entry = self.upsert(track, now_ts());
+        let promoted = self
+            .speculative
+            .iter()
+            .position(|(t, _, _)| t.identity_eq(track))
+            .map(|i| self.speculative.remove(i));
+        let now = now_ts();
+        let entry = self.upsert(track, now);
         entry.play_count = entry.play_count.saturating_add(1);
+        if let Some((_, stream, expires_ts)) = promoted {
+            if now < expires_ts && !stream.url.is_empty() {
+                entry.stream_url = stream.url;
+                entry.stream_user_agent = stream.user_agent;
+                entry.stream_referer = stream.referer;
+                entry.stream_duration_secs = stream.duration_secs;
+                entry.container_fmt = stream.container_fmt;
+                entry.stream_expires_ts = expires_ts;
+            }
+        }
         self.enforce_cap();
     }
 
@@ -183,6 +203,7 @@ impl TrackCache {
         stream: crate::search::ResolvedStream,
         ttl_secs: u64,
     ) {
+        self.speculative.retain(|(t, _, _)| !t.identity_eq(track));
         let now = now_ts();
         let entry = if let Some(i) = self
             .entries
@@ -214,24 +235,58 @@ impl TrackCache {
         stream: crate::search::ResolvedStream,
         ttl_secs: u64,
     ) {
-        self.set_resolved_stream(track, stream, ttl_secs);
+        let now = now_ts();
+        let expires_ts = now.saturating_add(ttl_secs);
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.track.identity_eq(track)) {
+            entry.stream_url = stream.url;
+            entry.stream_user_agent = stream.user_agent;
+            entry.stream_referer = stream.referer;
+            entry.stream_duration_secs = stream.duration_secs;
+            entry.container_fmt = stream.container_fmt;
+            entry.stream_expires_ts = expires_ts;
+            self.speculative.retain(|(t, _, _)| !t.identity_eq(track));
+            return;
+        }
+        if let Some(pos) = self
+            .speculative
+            .iter()
+            .position(|(t, _, _)| t.identity_eq(track))
+        {
+            self.speculative.remove(pos);
+        }
+        if self.speculative.len() >= MAX_SPECULATIVE_ENTRIES {
+            self.speculative.retain(|(_, _, exp)| now < *exp);
+        }
+        if self.speculative.len() >= MAX_SPECULATIVE_ENTRIES {
+            self.speculative.remove(0);
+        }
+        self.speculative.push((track.clone(), stream, expires_ts));
     }
 
     pub fn get_fresh_resolved_stream(
         &self,
         track: &Track,
     ) -> Option<crate::search::ResolvedStream> {
-        let entry = self.entries.iter().find(|e| e.track.identity_eq(track))?;
-        if now_ts() >= entry.stream_expires_ts || entry.stream_url.is_empty() {
+        let now = now_ts();
+        if let Some(entry) = self.entries.iter().find(|e| e.track.identity_eq(track)) {
+            if now < entry.stream_expires_ts && !entry.stream_url.is_empty() {
+                return Some(crate::search::ResolvedStream {
+                    url: entry.stream_url.clone(),
+                    user_agent: entry.stream_user_agent.clone(),
+                    referer: entry.stream_referer.clone(),
+                    duration_secs: entry.stream_duration_secs,
+                    container_fmt: entry.container_fmt.clone(),
+                });
+            }
+        }
+        let (_, stream, expires_ts) = self
+            .speculative
+            .iter()
+            .find(|(t, _, _)| t.identity_eq(track))?;
+        if now >= *expires_ts || stream.url.is_empty() {
             return None;
         }
-        Some(crate::search::ResolvedStream {
-            url: entry.stream_url.clone(),
-            user_agent: entry.stream_user_agent.clone(),
-            referer: entry.stream_referer.clone(),
-            duration_secs: entry.stream_duration_secs,
-            container_fmt: entry.container_fmt.clone(),
-        })
+        Some(stream.clone())
     }
 
     pub fn invalidate(&mut self, key: &str) {
@@ -245,6 +300,8 @@ impl TrackCache {
                 entry.container_fmt = None;
             }
         }
+        self.speculative
+            .retain(|(t, s, _)| !(t.url == key || t.id == key || s.url == key));
     }
 
     pub fn recent_tracks(&self, limit: usize) -> Vec<Track> {
@@ -401,11 +458,40 @@ impl PrewarmManager {
         }
     }
 
-    pub fn schedule_speculative<F>(&self, _tracks: Vec<Track>, _on_resolved: F)
+    pub fn schedule_speculative<F>(&self, tracks: Vec<Track>, on_resolved: F)
     where
         F: Fn(Track, crate::search::ResolvedStream) + Send + Sync + 'static,
     {
         self.cancel_speculative();
+        let batch: Vec<Track> = tracks
+            .into_iter()
+            .filter(is_remote_stream_track)
+            .take(MAX_SPECULATIVE_BATCH)
+            .collect();
+        if batch.is_empty() {
+            return;
+        }
+        let gen = self.speculative_gen.load(Ordering::SeqCst);
+        let gen_ref = Arc::clone(&self.speculative_gen);
+        let _ = std::thread::Builder::new()
+            .name("speculative-prewarm".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                for track in batch {
+                    if gen_ref.load(Ordering::SeqCst) != gen {
+                        break;
+                    }
+                    if let Some(resolved) =
+                        crate::search::try_resolve_fast_only(&track.url, Some((&gen_ref, gen)))
+                    {
+                        if gen_ref.load(Ordering::SeqCst) != gen {
+                            break;
+                        }
+                        on_resolved(track, resolved);
+                    }
+                }
+                crate::types::trim_allocator();
+            });
     }
 
     pub fn schedule_resolved<F>(&self, track: Track, on_resolved: F)
@@ -543,7 +629,7 @@ mod tests {
             user_agent: Some("Player UA".into()),
             referer: Some("https://youtube.com/".into()),
             duration_secs: Some(213),
-            container_fmt: None,
+            container_fmt: Some("matroska".into()),
         };
         let mut cache = TrackCache::new_in_dir(dir.clone());
         cache.set_resolved_stream(&song, stream.clone(), 3600);
@@ -864,5 +950,72 @@ mod tests {
             Some(resolved_stream("https://cdn.example/new"))
         );
         assert!(!cache.entries.iter().any(|e| e.track.id == "t0"));
+    }
+
+    #[test]
+    fn speculative_stream_isolation_invalidation_and_promotion() {
+        let dir = tmp_dir("speculative_isolation");
+        let mut cache = TrackCache::new_in_dir(dir.clone());
+        let existing = track("existing", SourceMode::YouTube);
+        let spec_only = track("spec_only", SourceMode::YouTube);
+        cache.entries.push(entry(existing.clone(), 420, 3));
+
+        let mut existing_stream = resolved_stream("https://cdn.example/existing");
+        existing_stream.container_fmt = Some("matroska".into());
+        cache.set_speculative_stream(&existing, existing_stream.clone(), 3600);
+        let e = cache.entries().iter().find(|e| e.track.id == "existing").unwrap();
+        assert_eq!(e.last_used_ts, 420);
+        assert_eq!(e.play_count, 3);
+        assert_eq!(cache.get_fresh_resolved_stream(&existing), Some(existing_stream));
+
+        let spec_stream = resolved_stream("https://cdn.example/spec");
+        cache.set_speculative_stream(&spec_only, spec_stream.clone(), 3600);
+        assert!(!cache.entries().iter().any(|e| e.track.id == "spec_only"));
+        assert!(!cache.recent_tracks(10).iter().any(|t| t.id == "spec_only"));
+        assert!(!cache.recent_mix(SourceMode::YouTube, 10).iter().any(|t| t.id == "spec_only"));
+        assert_eq!(cache.get_fresh_resolved_stream(&spec_only), Some(spec_stream.clone()));
+
+        cache.save().unwrap();
+        let reloaded = TrackCache::load_in_dir(dir.clone());
+        assert!(!reloaded.entries().iter().any(|e| e.track.id == "spec_only"));
+        assert!(reloaded.get_fresh_resolved_stream(&spec_only).is_none());
+
+        cache.invalidate("spec_only");
+        assert!(cache.get_fresh_resolved_stream(&spec_only).is_none());
+
+        cache.set_speculative_stream(&spec_only, spec_stream.clone(), 3600);
+        cache.record_play(&spec_only);
+        assert!(cache.entries().iter().any(|e| e.track.id == "spec_only"));
+        assert!(cache.speculative.is_empty());
+        assert_eq!(cache.get_fresh_resolved_stream(&spec_only), Some(spec_stream));
+
+        cache.set_speculative_stream(&track("expired", SourceMode::YouTube), resolved_stream("https://cdn.example/exp"), 0);
+        assert!(cache.get_fresh_resolved_stream(&track("expired", SourceMode::YouTube)).is_none());
+
+        for i in 0..(MAX_SPECULATIVE_ENTRIES + 5) {
+            cache.set_speculative_stream(
+                &track(&format!("s{i}"), SourceMode::YouTube),
+                resolved_stream(&format!("https://cdn.example/s{i}")),
+                3600,
+            );
+        }
+        assert!(cache.speculative.len() <= MAX_SPECULATIVE_ENTRIES);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn prewarm_schedule_speculative_cancels_without_touching_playback_gen() {
+        let mgr = PrewarmManager::new();
+        let initial_gen = mgr.gen.load(Ordering::SeqCst);
+        let initial_spec = mgr.speculative_gen.load(Ordering::SeqCst);
+
+        mgr.cancel_speculative();
+        assert_eq!(mgr.gen.load(Ordering::SeqCst), initial_gen);
+        assert_eq!(mgr.speculative_gen.load(Ordering::SeqCst), initial_spec + 1);
+
+        let local = track("local", SourceMode::Local);
+        mgr.schedule_speculative(vec![local], |_, _| {});
+        assert_eq!(mgr.gen.load(Ordering::SeqCst), initial_gen);
+        assert_eq!(mgr.speculative_gen.load(Ordering::SeqCst), initial_spec + 2);
     }
 }
