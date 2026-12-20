@@ -17,13 +17,18 @@ const BATCH_MAX_TRACKS: usize = 5;
 const BATCH_FLUSH_MS: u64 = 50;
 const STDERR_CAP: usize = 16 * 1024;
 const MAX_INNERTUBE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SOUNDCLOUD_BYTES: u64 = 512 * 1024;
+const MAX_SOUNDCLOUD_SCRIPTS: usize = 4;
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
+const SOUNDCLOUD_RESOLVE_URL: &str = "https://api-v2.soundcloud.com/resolve";
 const YOUTUBE_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const INNERTUBE_CLIENT_VERSION: &str = "2.20250101.00.00";
 const YOUTUBE_SEARCH_PARAMS: &str = "EgIQAQ==";
 
 static PLAYER_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+static SOUNDCLOUD_CLIENT_ID: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedStream {
@@ -808,17 +813,21 @@ fn innertube_continuation_body(token: &str) -> String {
     .to_string()
 }
 
-fn read_bounded_response(response: ureq::Response) -> Option<Vec<u8>> {
+fn read_bounded_response_limit(response: ureq::Response, max_bytes: u64) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     response
         .into_reader()
-        .take(MAX_INNERTUBE_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.len() as u64 > MAX_INNERTUBE_BYTES {
+    if buf.len() as u64 > max_bytes {
         return None;
     }
     Some(buf)
+}
+
+fn read_bounded_response(response: ureq::Response) -> Option<Vec<u8>> {
+    read_bounded_response_limit(response, MAX_INNERTUBE_BYTES)
 }
 
 fn fetch_innertube_page(
@@ -1512,6 +1521,457 @@ fn stream_header_value(value: &str) -> Option<String> {
         .then(|| value.to_string())
 }
 
+fn url_query_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
+    let query = url.split_once('?')?.1.split('#').next().unwrap_or("");
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        k.eq_ignore_ascii_case(name).then_some(v)
+    })
+}
+
+/// Infers an FFmpeg demuxer name (`-f <fmt>`) from a MIME type/extension hint or URL.
+/// Never forces a container format for HLS/DASH manifests.
+pub fn infer_container_fmt(mime_or_ext: &str, url: &str) -> Option<String> {
+    let hint = mime_or_ext.trim().to_ascii_lowercase();
+    let url_l = url.trim().to_ascii_lowercase();
+    if hint.contains("mpegurl")
+        || hint.contains("m3u8")
+        || hint.contains("mpd")
+        || hint.contains("dash+xml")
+        || hint.contains("vnd.apple")
+        || hint == "hls"
+        || hint == "dash"
+        || url_l.contains(".m3u8")
+        || url_l.contains(".mpd")
+        || url_l.contains("mpegurl")
+    {
+        return None;
+    }
+    if hint.contains("audio/webm") || hint == "webm" || hint == "mkv" || hint == "matroska" {
+        return Some("matroska".into());
+    }
+    if hint.contains("audio/mp4") || hint.contains("mp4a") || hint == "mp4" || hint == "m4a" {
+        return Some("mp4".into());
+    }
+    if hint.contains("audio/mpeg") || hint == "mp3" {
+        return Some("mp3".into());
+    }
+    if hint.contains("audio/ogg")
+        || hint == "ogg"
+        || hint == "oga"
+        || hint == "opus"
+        || hint.contains("opus")
+    {
+        return Some("ogg".into());
+    }
+    if let Some(itag) = url_query_param(&url_l, "itag") {
+        match itag {
+            "251" | "250" | "249" => return Some("matroska".into()),
+            "140" | "139" | "141" => return Some("mp4".into()),
+            _ => {}
+        }
+    }
+    let path = url_l
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("");
+    if path.ends_with(".webm") || path.ends_with(".mkv") {
+        Some("matroska".into())
+    } else if path.ends_with(".m4a") || path.ends_with(".mp4") {
+        Some("mp4".into())
+    } else if path.ends_with(".mp3") {
+        Some("mp3".into())
+    } else if path.ends_with(".ogg") || path.ends_with(".oga") || path.ends_with(".opus") {
+        Some("ogg".into())
+    } else {
+        None
+    }
+}
+
+fn player_http_agent() -> &'static ureq::Agent {
+    PLAYER_HTTP_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout_read(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+    })
+}
+
+fn youtube_innertube_clients() -> [(Value, &'static str); 3] {
+    [
+        (
+            serde_json::json!({
+                "client": {
+                    "clientName": "ANDROID_VR", "clientVersion": "1.60.19",
+                    "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32,
+                    "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"
+                }
+            }),
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        ),
+        (
+            serde_json::json!({
+                "client": {
+                    "clientName": "IOS", "clientVersion": "20.10.4",
+                    "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+                    "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US"
+                }
+            }),
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        ),
+        (
+            serde_json::json!({
+                "client": {
+                    "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "clientVersion": "2.0",
+                    "hl": "en", "gl": "US"
+                },
+                "thirdParty": {
+                    "embedUrl": "https://www.youtube.com/"
+                }
+            }),
+            YOUTUBE_USER_AGENT,
+        ),
+    ]
+}
+
+pub fn is_soundcloud_track_url(url: &str) -> bool {
+    let Ok(parsed) = ureq::get(url.trim()).request_url() else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = parsed.host().to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
+    ) {
+        return false;
+    }
+    let parts: Vec<&str> = parsed
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    let user = parts[0].to_ascii_lowercase();
+    let track = parts[1].to_ascii_lowercase();
+    const RESERVED_USERS: &[&str] = &[
+        "discover",
+        "search",
+        "stream",
+        "you",
+        "library",
+        "pages",
+        "terms-of-use",
+        "privacy",
+        "settings",
+        "messages",
+        "notifications",
+        "upload",
+        "pro",
+        "go",
+        "stations",
+        "charts",
+        "tags",
+        "popular",
+        "people",
+    ];
+    const RESERVED_SEGMENTS: &[&str] = &[
+        "sets",
+        "likes",
+        "reposts",
+        "tracks",
+        "albums",
+        "playlists",
+        "followers",
+        "following",
+        "comments",
+        "spotlight",
+        "popular-tracks",
+    ];
+    !RESERVED_USERS.contains(&user.as_str()) && !RESERVED_SEGMENTS.contains(&track.as_str())
+}
+
+pub fn extract_soundcloud_script_urls(html: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("<script") {
+        let after = &rest[pos + 7..];
+        let Some(tag_end) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..tag_end];
+        rest = &after[tag_end + 1..];
+        let Some(src_pos) = tag.find("src=") else {
+            continue;
+        };
+        let val = tag[src_pos + 4..].trim_start();
+        let (quote, after_q) = if let Some(s) = val.strip_prefix('"') {
+            ('"', s)
+        } else if let Some(s) = val.strip_prefix('\'') {
+            ('\'', s)
+        } else {
+            continue;
+        };
+        let Some(end_q) = after_q.find(quote) else {
+            continue;
+        };
+        let candidate = after_q[..end_q].trim();
+        let base = candidate
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("");
+        if candidate.starts_with("https://")
+            && base.contains("sndcdn.com/assets/")
+            && base.ends_with(".js")
+            && !urls.iter().any(|existing: &String| existing == candidate)
+        {
+            urls.push(candidate.to_string());
+        }
+    }
+    urls
+}
+
+pub fn extract_soundcloud_client_id(js: &str) -> Option<String> {
+    let mut rest = js;
+    while let Some(pos) = rest.find("client_id") {
+        let after = &rest[pos + 9..];
+        rest = after;
+        let after = after.trim_start_matches('"').trim_start_matches('\'');
+        let after = after.trim_start();
+        let after = if let Some(s) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')) {
+            s.trim_start()
+        } else {
+            continue;
+        };
+        let after = if let Some(s) = after.strip_prefix('"').or_else(|| after.strip_prefix('\'')) {
+            s
+        } else {
+            after
+        };
+        let id: String = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .map(|b| b as char)
+            .collect();
+        if (16..=64).contains(&id.len()) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Selects the best SoundCloud transcoding (preferring progressive audio/mpeg over HLS).
+/// Returns `(transcoding_url, container_fmt, duration_secs)`.
+pub fn select_soundcloud_transcoding(
+    track_json: &Value,
+) -> Option<(String, Option<String>, Option<u64>)> {
+    let transcodings = track_json.pointer("/media/transcodings")?.as_array()?;
+    let best = transcodings
+        .iter()
+        .filter_map(|t| {
+            let url = t.get("url").and_then(Value::as_str)?.trim();
+            if !is_http_url(url) {
+                return None;
+            }
+            let protocol = t
+                .pointer("/format/protocol")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let is_progressive = protocol.eq_ignore_ascii_case("progressive");
+            let is_hls = protocol.eq_ignore_ascii_case("hls");
+            if !is_progressive && !is_hls {
+                return None;
+            }
+            let mime = t
+                .pointer("/format/mime_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let is_snipped = t.get("snipped").and_then(Value::as_bool).unwrap_or(false);
+            let is_mpeg = mime.to_ascii_lowercase().contains("audio/mpeg");
+            let container_fmt = if is_hls {
+                None
+            } else {
+                infer_container_fmt(mime, url)
+            };
+            Some(((is_progressive, !is_snipped, is_mpeg), url, container_fmt))
+        })
+        .max_by_key(|(rank, _, _)| *rank)?;
+    let duration_secs = track_json
+        .get("duration")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+        .map(|ms| ms.saturating_add(500) / 1000);
+    Some((best.1.to_string(), best.2, duration_secs))
+}
+
+pub fn parse_soundcloud_stream_url_json(bytes: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let url = value.get("url")?.as_str()?.trim();
+    is_http_url(url).then(|| url.to_string())
+}
+
+fn clear_soundcloud_client_id() {
+    if let Some(cell) = SOUNDCLOUD_CLIENT_ID.get() {
+        if let Ok(mut guard) = cell.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn get_or_discover_soundcloud_client_id(
+    is_stale: &dyn Fn() -> bool,
+) -> Option<String> {
+    let cell = SOUNDCLOUD_CLIENT_ID.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(id) = guard.as_ref() {
+            return Some(id.clone());
+        }
+    }
+    if is_stale() {
+        return None;
+    }
+    let agent = player_http_agent();
+    let html_bytes = agent
+        .get(SOUNDCLOUD_HOME_URL)
+        .set("User-Agent", YOUTUBE_USER_AGENT)
+        .call()
+        .ok()
+        .and_then(|resp| read_bounded_response_limit(resp, MAX_SOUNDCLOUD_BYTES))?;
+    if is_stale() {
+        return None;
+    }
+    let html = String::from_utf8_lossy(&html_bytes);
+    let scripts = extract_soundcloud_script_urls(&html);
+    drop(html_bytes);
+    let mut found = None;
+    for script_url in scripts.iter().rev().take(MAX_SOUNDCLOUD_SCRIPTS) {
+        if is_stale() {
+            return None;
+        }
+        let Ok(resp) = agent
+            .get(script_url)
+            .set("User-Agent", YOUTUBE_USER_AGENT)
+            .call()
+        else {
+            continue;
+        };
+        if let Some(js_bytes) = read_bounded_response_limit(resp, MAX_SOUNDCLOUD_BYTES) {
+            let js = String::from_utf8_lossy(&js_bytes);
+            found = extract_soundcloud_client_id(&js);
+            if found.is_some() {
+                break;
+            }
+        }
+    }
+    if let Some(ref id) = found {
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some(id.clone());
+        }
+    }
+    found
+}
+
+fn soundcloud_get_bounded(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, bool> {
+    match agent
+        .get(url)
+        .set("User-Agent", YOUTUBE_USER_AGENT)
+        .call()
+    {
+        Ok(resp) => read_bounded_response_limit(resp, MAX_SOUNDCLOUD_BYTES).ok_or(false),
+        Err(ureq::Error::Status(401 | 403, _)) => Err(true),
+        Err(_) => Err(false),
+    }
+}
+
+pub fn try_resolve_soundcloud_direct(
+    url: &str,
+    generation: Option<(&AtomicU64, u64)>,
+) -> Option<ResolvedStream> {
+    let trimmed = url.trim();
+    let is_stale = || generation.is_some_and(|(g, expected)| g.load(Ordering::SeqCst) != expected);
+    if is_stale() || !is_soundcloud_track_url(trimmed) {
+        return None;
+    }
+    let result = (|| {
+        let agent = player_http_agent();
+        for attempt in 0..2 {
+            if is_stale() {
+                return None;
+            }
+            let client_id = get_or_discover_soundcloud_client_id(&is_stale)?;
+            if is_stale() {
+                return None;
+            }
+            let resolve_url = format!(
+                "{SOUNDCLOUD_RESOLVE_URL}?url={}&client_id={}",
+                percent_encode_query(trimmed),
+                percent_encode_query(&client_id)
+            );
+            let meta_bytes = match soundcloud_get_bounded(agent, &resolve_url) {
+                Ok(buf) => buf,
+                Err(true) => {
+                    clear_soundcloud_client_id();
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return None;
+                }
+                Err(false) => return None,
+            };
+            if is_stale() {
+                return None;
+            }
+            let track_json: Value = serde_json::from_slice(&meta_bytes).ok()?;
+            drop(meta_bytes);
+            let (transcoding_url, container_fmt, duration_secs) =
+                select_soundcloud_transcoding(&track_json)?;
+            let sep = if transcoding_url.contains('?') { '&' } else { '?' };
+            let media_url = format!(
+                "{transcoding_url}{sep}client_id={}",
+                percent_encode_query(&client_id)
+            );
+            let stream_bytes = match soundcloud_get_bounded(agent, &media_url) {
+                Ok(buf) => buf,
+                Err(true) => {
+                    clear_soundcloud_client_id();
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return None;
+                }
+                Err(false) => return None,
+            };
+            if is_stale() {
+                return None;
+            }
+            let stream_url = parse_soundcloud_stream_url_json(&stream_bytes)?;
+            return Some(ResolvedStream {
+                url: stream_url,
+                user_agent: Some(YOUTUBE_USER_AGENT.to_string()),
+                referer: Some("https://soundcloud.com/".to_string()),
+                duration_secs,
+                container_fmt,
+            });
+        }
+        None
+    })();
+    crate::types::trim_allocator();
+    if is_stale() {
+        return None;
+    }
+    result
+}
+
 pub fn parse_innertube_player_stream(bytes: &[u8], user_agent: &str) -> Option<ResolvedStream> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     if let Some(status) = value.pointer("/playabilityStatus/status") {
@@ -1571,12 +2031,17 @@ pub fn parse_innertube_player_stream(bytes: &[u8], user_agent: &str) -> Option<R
                 .pointer("/videoDetails/lengthSeconds")
                 .and_then(number)
         });
+    let url = format.get("url")?.as_str()?.trim();
+    let mime = format
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     Some(ResolvedStream {
-        url: format.get("url")?.as_str()?.trim().to_string(),
+        url: url.to_string(),
         user_agent: stream_header_value(user_agent),
         referer: Some("https://www.youtube.com/".to_string()),
         duration_secs,
-        container_fmt: None,
+        container_fmt: infer_container_fmt(mime, url),
     })
 }
 
@@ -1588,39 +2053,25 @@ pub fn try_resolve_youtube_innertube(
     if is_stale() || !is_youtube_video_id(video_id) {
         return None;
     }
-    let agent = PLAYER_HTTP_AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(2))
-            .timeout(Duration::from_secs(3))
-            .build()
-    });
-    for (client, user_agent) in [
-        (serde_json::json!({
-            "clientName": "ANDROID_VR", "clientVersion": "1.60.19",
-            "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32,
-            "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"
-        }), "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
-        (serde_json::json!({
-            "clientName": "IOS", "clientVersion": "20.10.4",
-            "deviceMake": "Apple", "deviceModel": "iPhone16,2",
-            "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US"
-        }), "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"),
-    ] {
+    let agent = player_http_agent();
+    for (context, user_agent) in youtube_innertube_clients() {
         if is_stale() {
             return None;
         }
         let parsed = (|| {
             let body = serde_json::json!({
-                "context": {"client": client}, "videoId": video_id,
+                "context": context, "videoId": video_id,
                 "contentCheckOk": true, "racyCheckOk": true
-            }).to_string();
-            let response = agent.post(INNERTUBE_PLAYER_URL)
+            })
+            .to_string();
+            let response = agent
+                .post(INNERTUBE_PLAYER_URL)
                 .set("Content-Type", "application/json")
                 .set("User-Agent", user_agent)
                 .set("Origin", "https://www.youtube.com")
                 .set("Referer", "https://www.youtube.com/")
-                .send_string(&body).ok()?;
+                .send_string(&body)
+                .ok()?;
             if is_stale() {
                 return None;
             }
@@ -1646,10 +2097,13 @@ pub fn try_resolve_youtube_innertube(
 
 pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
     let fields: Vec<_> = line.split('\t').map(str::trim).collect();
-    let (duration, headers, referer, url) = match fields.as_slice() {
-        [duration, headers, url] => (*duration, *headers, None, *url),
+    let (duration, headers, referer, ext, url) = match fields.as_slice() {
+        [duration, headers, url] => (*duration, *headers, None, "", *url),
         [duration, headers, referer, url] => {
-            (*duration, *headers, stream_header_value(referer), *url)
+            (*duration, *headers, stream_header_value(referer), "", *url)
+        }
+        [duration, headers, referer, ext, url] => {
+            (*duration, *headers, stream_header_value(referer), *ext, *url)
         }
         _ => return None,
     };
@@ -1681,8 +2135,31 @@ pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
             .ok()
             .filter(|d| d.is_finite() && *d >= 0.0)
             .map(|d| d.round() as u64),
-        container_fmt: None,
+        container_fmt: infer_container_fmt(ext, url),
     })
+}
+
+fn build_ytdlp_resolve_args(url: &str) -> Vec<&str> {
+    let mut args = vec![
+        "--no-config",
+        "--no-warnings",
+        "--no-playlist",
+        "--socket-timeout",
+        "8",
+    ];
+    if extract_youtube_video_id(url).is_some() {
+        args.push("--extractor-args");
+        args.push("youtube:player_client=android_vr,ios,tv");
+    }
+    args.extend([
+        "-f",
+        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+        "--print",
+        // A dotted User-Agent lookup can return "NA"; print the full header object.
+        "%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s",
+        url,
+    ]);
+    args
 }
 
 pub(crate) fn resolve_stream_via_ytdlp_with_generation(
@@ -1700,22 +2177,10 @@ pub(crate) fn resolve_stream_via_ytdlp_with_generation(
 
     let mut cmd = Command::new("yt-dlp");
     hide_window(&mut cmd);
-    cmd.args([
-        "--no-config",
-        "--no-warnings",
-        "--no-playlist",
-        "--socket-timeout",
-        "8",
-        "-f",
-        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
-        "--print",
-        // A dotted User-Agent lookup can return "NA"; print the full header object.
-        "%(duration)s\t%(http_headers)j\t%(url)s",
-        trimmed,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(build_ytdlp_resolve_args(trimmed))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let result = crate::audio_ffmpeg::output_cancellable(&mut cmd, active_pid, generation)
         .map_err(|e| format!("Failed to run yt-dlp: {e}"))
         .and_then(|output| {
@@ -1748,6 +2213,9 @@ pub fn try_resolve_fast_only(
     if let Some(video_id) = extract_youtube_video_id(trimmed) {
         return try_resolve_youtube_innertube(&video_id, generation);
     }
+    if is_soundcloud_track_url(trimmed) {
+        return try_resolve_soundcloud_direct(trimmed, generation);
+    }
     None
 }
 
@@ -1763,6 +2231,10 @@ pub(crate) fn resolve_stream_with_generation(
 
     if let Some(video_id) = extract_youtube_video_id(trimmed) {
         if let Some(stream) = try_resolve_youtube_innertube(&video_id, generation) {
+            return Ok(stream);
+        }
+    } else if is_soundcloud_track_url(trimmed) {
+        if let Some(stream) = try_resolve_soundcloud_direct(trimmed, generation) {
             return Ok(stream);
         }
     }
@@ -2036,7 +2508,7 @@ mod tests {
                 user_agent: Some("Player UA".into()),
                 referer: Some("https://www.youtube.com/".into()),
                 duration_secs: Some(214),
-                container_fmt: None,
+                container_fmt: Some("matroska".into()),
             })
         );
     }
@@ -2112,7 +2584,193 @@ mod tests {
         .is_err());
         assert!(resolve_stream(" ").is_err());
         assert!(resolve_stream_cancellable(" ", &pid).is_err());
+        assert!(try_resolve_fast_only(" ", None).is_none());
+        assert!(try_resolve_fast_only("https://example.com/audio.mp3", None).is_none());
+        assert!(try_resolve_fast_only("https://youtu.be/dQw4w9WgXcQ", Some((&generation, 1))).is_none());
+        assert!(try_resolve_soundcloud_direct(
+            "https://soundcloud.com/artist/track",
+            Some((&generation, 1))
+        )
+        .is_none());
         assert_eq!(*pid.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn infers_container_fmt_and_skips_manifests() {
+        assert_eq!(infer_container_fmt("audio/webm; codecs=\"opus\"", "https://x/a"), Some("matroska".into()));
+        assert_eq!(infer_container_fmt("webm", "https://x/a"), Some("matroska".into()));
+        assert_eq!(infer_container_fmt("mkv", "https://x/a"), Some("matroska".into()));
+        assert_eq!(infer_container_fmt("matroska", "https://x/a"), Some("matroska".into()));
+        for itag in ["251", "250", "249"] {
+            assert_eq!(infer_container_fmt("", &format!("https://gv.test/videoplayback?itag={itag}&x=1")), Some("matroska".into()));
+        }
+        assert_eq!(infer_container_fmt("audio/mp4; codecs=\"mp4a.40.2\"", "https://x/a"), Some("mp4".into()));
+        assert_eq!(infer_container_fmt("m4a", "https://x/a"), Some("mp4".into()));
+        assert_eq!(infer_container_fmt("mp4", "https://x/a"), Some("mp4".into()));
+        for itag in ["140", "139", "141"] {
+            assert_eq!(infer_container_fmt("", &format!("https://gv.test/videoplayback?a=1&itag={itag}")), Some("mp4".into()));
+        }
+        assert_eq!(infer_container_fmt("audio/mpeg", "https://x/a"), Some("mp3".into()));
+        assert_eq!(infer_container_fmt("mp3", "https://x/a"), Some("mp3".into()));
+        assert_eq!(infer_container_fmt("", "https://x/song.mp3?token=1"), Some("mp3".into()));
+        assert_eq!(infer_container_fmt("audio/ogg; codecs=opus", "https://x/a"), Some("ogg".into()));
+        assert_eq!(infer_container_fmt("oga", "https://x/a"), Some("ogg".into()));
+        assert_eq!(infer_container_fmt("opus", "https://x/a"), Some("ogg".into()));
+        assert_eq!(infer_container_fmt("application/vnd.apple.mpegurl", "https://x/a"), None);
+        assert_eq!(infer_container_fmt("mp3", "https://x/stream.m3u8?foo=bar"), None);
+        assert_eq!(infer_container_fmt("mp4", "https://x/manifest.mpd"), None);
+        assert_eq!(infer_container_fmt("hls", "https://x/a.mp3"), None);
+        assert_eq!(infer_container_fmt("NA", "https://x/videoplayback?itag=999"), None);
+    }
+
+    #[test]
+    fn youtube_innertube_clients_has_three_clients_in_order() {
+        let clients = youtube_innertube_clients();
+        assert_eq!(clients.len(), 3);
+        assert_eq!(clients[0].0.pointer("/client/clientName").and_then(Value::as_str), Some("ANDROID_VR"));
+        assert_eq!(clients[1].0.pointer("/client/clientName").and_then(Value::as_str), Some("IOS"));
+        assert_eq!(clients[2].0.pointer("/client/clientName").and_then(Value::as_str), Some("TVHTML5_SIMPLY_EMBEDDED_PLAYER"));
+        assert_eq!(clients[2].0.pointer("/client/clientVersion").and_then(Value::as_str), Some("2.0"));
+        assert_eq!(clients[2].0.pointer("/thirdParty/embedUrl").and_then(Value::as_str), Some("https://www.youtube.com/"));
+        assert!(!clients[2].1.is_empty());
+    }
+
+    #[test]
+    fn ytdlp_resolve_args_adds_extractor_args_for_youtube_only() {
+        let yt = build_ytdlp_resolve_args("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        let idx = yt.iter().position(|a| *a == "--extractor-args").expect("missing --extractor-args");
+        assert_eq!(yt.get(idx + 1), Some(&"youtube:player_client=android_vr,ios,tv"));
+        assert!(yt.contains(&"%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s"));
+
+        let sc = build_ytdlp_resolve_args("https://soundcloud.com/artist/track");
+        assert!(!sc.contains(&"--extractor-args"));
+    }
+
+    #[test]
+    fn parses_ytdlp_five_field_line_with_ext() {
+        let stream = parse_ytdlp_print_line(
+            "180.2\t{\"User-Agent\":\"UA\"}\thttps://www.youtube.com/\twebm\thttps://stream.test/audio",
+        )
+        .unwrap();
+        assert_eq!(stream.duration_secs, Some(180));
+        assert_eq!(stream.user_agent.as_deref(), Some("UA"));
+        assert_eq!(stream.referer.as_deref(), Some("https://www.youtube.com/"));
+        assert_eq!(stream.container_fmt.as_deref(), Some("matroska"));
+
+        let hls = parse_ytdlp_print_line(
+            "90\tNA\tNA\tm3u8\thttps://stream.test/index.m3u8",
+        )
+        .unwrap();
+        assert_eq!(hls.container_fmt, None);
+    }
+
+    #[test]
+    fn detects_soundcloud_track_urls() {
+        assert!(is_soundcloud_track_url("https://soundcloud.com/artist/my-track"));
+        assert!(is_soundcloud_track_url("https://www.soundcloud.com/artist/track?in=artist/sets/foo"));
+        assert!(is_soundcloud_track_url("https://m.soundcloud.com/artist/track/"));
+        for rejected in [
+            "https://soundcloud.com/artist/sets/playlist",
+            "https://soundcloud.com/artist/sets",
+            "https://soundcloud.com/artist/likes",
+            "https://soundcloud.com/artist/reposts",
+            "https://soundcloud.com/search/tracks",
+            "https://soundcloud.com/search",
+            "https://soundcloud.com/discover",
+            "https://soundcloud.com/artist",
+            "https://on.soundcloud.com/short",
+            "https://youtube.com/artist/track",
+            "ftp://soundcloud.com/artist/track",
+        ] {
+            assert!(!is_soundcloud_track_url(rejected), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn parses_soundcloud_html_js_and_transcodings() {
+        let html = r#"
+            <html><head>
+            <script src="https://example.com/other.js"></script>
+            <script crossorigin src="https://a-v2.sndcdn.com/assets/0-11111111.js"></script>
+            <script crossorigin src='https://a-v2.sndcdn.com/assets/50-22222222.js?v=1'></script>
+            <script crossorigin src="https://a-v2.sndcdn.com/assets/0-11111111.js"></script>
+            </head></html>
+        "#;
+        assert_eq!(
+            extract_soundcloud_script_urls(html),
+            vec![
+                "https://a-v2.sndcdn.com/assets/0-11111111.js",
+                "https://a-v2.sndcdn.com/assets/50-22222222.js?v=1",
+            ]
+        );
+        assert_eq!(
+            extract_soundcloud_client_id(r#"foo,client_id:"AbCdEf0123456789GhIjKlMnOpQrStUv",bar"#),
+            Some("AbCdEf0123456789GhIjKlMnOpQrStUv".into())
+        );
+        assert_eq!(
+            extract_soundcloud_client_id("x?client_id=ZyXwVu9876543210abcd&fmt=json"),
+            Some("ZyXwVu9876543210abcd".into())
+        );
+        assert_eq!(extract_soundcloud_client_id("client_id: e"), None);
+
+        let track_json = serde_json::json!({
+            "duration": 213600,
+            "media": {
+                "transcodings": [
+                    {
+                        "url": "https://api-v2.soundcloud.com/media/1/stream/hls",
+                        "snipped": false,
+                        "format": {"protocol": "hls", "mime_type": "audio/mpeg"}
+                    },
+                    {
+                        "url": "https://api-v2.soundcloud.com/media/1/stream/progressive",
+                        "snipped": false,
+                        "format": {"protocol": "progressive", "mime_type": "audio/mpeg"}
+                    },
+                    {
+                        "url": "https://api-v2.soundcloud.com/media/1/stream/encrypted",
+                        "snipped": false,
+                        "format": {"protocol": "ctr-encrypted-hls", "mime_type": "audio/mp4"}
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            select_soundcloud_transcoding(&track_json),
+            Some((
+                "https://api-v2.soundcloud.com/media/1/stream/progressive".into(),
+                Some("mp3".into()),
+                Some(214),
+            ))
+        );
+
+        let hls_only = serde_json::json!({
+            "duration": 10000,
+            "media": {
+                "transcodings": [
+                    {
+                        "url": "https://api-v2.soundcloud.com/media/2/stream/hls",
+                        "snipped": false,
+                        "format": {"protocol": "hls", "mime_type": "audio/mpeg"}
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            select_soundcloud_transcoding(&hls_only),
+            Some((
+                "https://api-v2.soundcloud.com/media/2/stream/hls".into(),
+                None,
+                Some(10),
+            ))
+        );
+
+        assert_eq!(
+            parse_soundcloud_stream_url_json(br#"{"url":"https://cf-media.sndcdn.com/track.mp3"}"#),
+            Some("https://cf-media.sndcdn.com/track.mp3".into())
+        );
+        assert_eq!(parse_soundcloud_stream_url_json(br#"{"url":"ftp://bad"}"#), None);
+        assert_eq!(parse_soundcloud_stream_url_json(br#"{}"#), None);
     }
 
     #[test]
