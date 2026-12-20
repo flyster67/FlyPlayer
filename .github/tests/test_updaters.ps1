@@ -27,10 +27,19 @@ function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
     }
 }
 function Get-Process($Name, $ErrorAction) {
-    Assert ($Name -eq 'flyplayer') 'Wrong process name.'
-    [pscustomobject]@{ Id = 101; Path = (Join-Path $testState.target 'flyplayer.exe') }
-    [pscustomobject]@{ Id = 202; Path = (Join-Path ($testState.target + '-other') 'flyplayer.exe') }
-    [pscustomobject]@{ Id = 303; Path = $null }
+    $names = @($Name)
+    if (($names -join ',') -eq 'flyplayer') {
+        [pscustomobject]@{ Id = 101; Path = (Join-Path $testState.target 'flyplayer.exe') }
+        [pscustomobject]@{ Id = 202; Path = (Join-Path ($testState.target + '-other') 'flyplayer.exe') }
+        [pscustomobject]@{ Id = 303; Path = $null }
+    } elseif (($names -join ',') -eq 'ffmpeg,yt-dlp') {
+        [pscustomobject]@{ Id = 102; Path = (Join-Path $testState.target 'ffmpeg.exe') }
+        [pscustomobject]@{ Id = 103; Path = (Join-Path $testState.target 'yt-dlp.exe') }
+        [pscustomobject]@{ Id = 203; Path = (Join-Path ($testState.target + '-other') 'ffmpeg.exe') }
+        [pscustomobject]@{ Id = 304; Path = $null }
+    } else {
+        Assert $false "Wrong process name: $($names -join ',')"
+    }
 }
 function Stop-Process {
     param([Parameter(ValueFromPipeline)]$InputObject, [switch]$Force)
@@ -43,7 +52,7 @@ function Wait-Process {
             Assert ($Id -eq 404 -and $Timeout -eq 15) 'Wrong parent wait.'
             $testState.waited = $true
         } else {
-            Assert ($InputObject.Id -eq 101 -and $Timeout -eq 5) 'Wrong stopped process wait.'
+            Assert (($InputObject.Id -in @(101, 102, 103)) -and $Timeout -eq 5) 'Wrong stopped process wait.'
         }
     }
 }
@@ -113,13 +122,13 @@ try {
             $expectedConfig = if ($preserve) { 'personal settings' } else { 'release config.config' }
             Assert ((Get-Content -LiteralPath $config -Raw).Trim() -eq $expectedConfig) "$scriptName changed config incorrectly."
             Assert ((Get-Content -LiteralPath (Join-Path $testState.target 'version.txt') -Raw).Trim() -eq 'v2.0.0') 'Version fallback failed.'
-            Assert (($testState.stopped -join ',') -eq '101') 'Stopped a process outside the install directory.'
+            Assert (($testState.stopped -join ',') -eq '101,102,103') 'Stopped wrong processes.'
             Assert $testState.launched 'Player did not relaunch.'
+            Assert (Test-Path -LiteralPath (Join-Path $testState.target 'extra.txt')) "$scriptName omitted a release file."
             if ($scriptName -eq 'update.ps1') {
                 Assert $testState.waited 'Parent process was not awaited.'
             } else {
                 Assert $testState.shortcutSaved 'Shortcut was not saved.'
-                Assert (Test-Path -LiteralPath (Join-Path $testState.target 'extra.txt')) 'Installer omitted a release file.'
             }
             Assert (@(Get-ChildItem -LiteralPath $env:TEMP -Force).Count -eq 0) 'Temporary files were left after success.'
             Set-Content -LiteralPath (Join-Path $testState.target 'version.txt') -Value 'v1.0.0'

@@ -29,35 +29,30 @@ try {
         throw 'The FlyPlayer download is missing or empty.'
     }
     Expand-Archive -LiteralPath $zipPath -DestinationPath $stagingDir -Force
-    $files = @('flyplayer.exe', 'ffmpeg.exe', 'yt-dlp.exe', 'update.ps1', 'Update-FlyPlayer.bat', 'WINDOWS_README.txt')
-    foreach ($file in $files) {
-        if (-not (Test-Path -LiteralPath (Join-Path $stagingDir $file) -PathType Leaf)) {
-            throw "The FlyPlayer archive is missing $file."
-        }
+    if (-not (Test-Path -LiteralPath (Join-Path $stagingDir 'flyplayer.exe') -PathType Leaf)) {
+        throw 'The FlyPlayer archive is missing flyplayer.exe.'
     }
 
     if ($WaitPid -gt 0) { Wait-Process -Id $WaitPid -Timeout 15 -ErrorAction SilentlyContinue }
-    $processes = @(Get-Process -Name flyplayer -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -and $_.Path.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)
-    })
-    if ($processes.Count -gt 0) {
-        $processes | Stop-Process -Force
-        $processes | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    foreach ($names in @(@('flyplayer'), @('ffmpeg', 'yt-dlp'))) {
+        $processes = @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -and $_.Path.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($processes.Count -gt 0) {
+            $processes | Stop-Process -Force
+            $processes | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        }
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    foreach ($file in $files) {
-        Copy-Item -LiteralPath (Join-Path $stagingDir $file) -Destination $InstallDir -Force
+    $configPath = Join-Path $InstallDir 'config.config'
+    Get-ChildItem -LiteralPath $stagingDir -Force | ForEach-Object {
+        if ($_.Name -ne 'config.config' -or -not (Test-Path -LiteralPath $configPath)) {
+            Copy-Item -LiteralPath $_.FullName -Destination $InstallDir -Recurse -Force
+        }
     }
     Remove-Item -LiteralPath (Join-Path $InstallDir 'libmpv-2.dll') -Force -ErrorAction SilentlyContinue
-    $configPath = Join-Path $InstallDir 'config.config'
-    if (-not (Test-Path -LiteralPath $configPath)) {
-        Copy-Item -LiteralPath (Join-Path $stagingDir 'config.config') -Destination $configPath -Force
-    }
-    $stagedVersion = Join-Path $stagingDir 'version.txt'
-    if (Test-Path -LiteralPath $stagedVersion) {
-        Copy-Item -LiteralPath $stagedVersion -Destination $versionPath -Force
-    } else {
+    if (-not (Test-Path -LiteralPath (Join-Path $stagingDir 'version.txt'))) {
         $release.tag_name | Set-Content -LiteralPath $versionPath -Encoding utf8
     }
 } finally {

@@ -20,12 +20,14 @@ try {
         throw 'The FlyPlayer archive is missing flyplayer.exe.'
     }
 
-    $processes = @(Get-Process -Name flyplayer -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -and $_.Path.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)
-    })
-    if ($processes.Count -gt 0) {
-        $processes | Stop-Process -Force
-        $processes | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    foreach ($names in @(@('flyplayer'), @('ffmpeg', 'yt-dlp'))) {
+        $processes = @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -and $_.Path.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($processes.Count -gt 0) {
+            $processes | Stop-Process -Force
+            $processes | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        }
     }
 
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
