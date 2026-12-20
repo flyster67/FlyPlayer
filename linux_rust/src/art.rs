@@ -2,10 +2,11 @@
 
 use image::imageops::FilterType;
 use image::{GenericImageView, ImageFormat, RgbaImage};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -91,11 +92,13 @@ impl ArtLruCache {
 pub struct ArtManager {
     cache: Arc<Mutex<ArtLruCache>>,
     in_flight: Arc<Mutex<HashSet<(String, bool)>>>,
-    tx: Option<mpsc::Sender<(String, bool)>>,
+    invalidate_gen: Arc<AtomicU64>,
+    url_gens: Arc<Mutex<HashMap<String, u64>>>,
+    tx: Option<mpsc::Sender<(String, bool, u64)>>,
     on_art: Arc<dyn Fn(ArtResult) + Send + Sync>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     spawn_once: Once,
-    rx: Arc<Mutex<mpsc::Receiver<(String, bool)>>>,
+    rx: Arc<Mutex<mpsc::Receiver<(String, bool, u64)>>>,
     cache_dir: PathBuf,
     agent: Arc<std::sync::OnceLock<ureq::Agent>>,
 }
@@ -122,13 +125,17 @@ impl ArtManager {
     ) -> Self {
         let cache = Arc::new(Mutex::new(ArtLruCache::new(MAX_MEMORY_ENTRIES)));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
-        let (tx, rx) = mpsc::channel::<(String, bool)>();
+        let invalidate_gen = Arc::new(AtomicU64::new(0));
+        let url_gens = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::channel::<(String, bool, u64)>();
         let rx = Arc::new(Mutex::new(rx));
         let agent: Arc<std::sync::OnceLock<ureq::Agent>> = Arc::new(std::sync::OnceLock::new());
 
         Self {
             cache,
             in_flight,
+            invalidate_gen,
+            url_gens,
             tx: Some(tx),
             on_art,
             workers: Arc::new(Mutex::new(Vec::new())),
@@ -146,6 +153,7 @@ impl ArtManager {
                 let rx_ref = Arc::clone(&self.rx);
                 let cache_ref = Arc::clone(&self.cache);
                 let in_flight_ref = Arc::clone(&self.in_flight);
+                let url_gens_ref = Arc::clone(&self.url_gens);
                 let on_art_ref = Arc::clone(&self.on_art);
                 let cache_dir_ref = self.cache_dir.clone();
                 let agent_ref = Arc::clone(&self.agent);
@@ -158,9 +166,20 @@ impl ArtManager {
                             let Ok(guard) = rx_ref.lock() else { break };
                             guard.recv()
                         };
-                        let Ok((url, include_cover)) = job else { break };
+                        let Ok((url, include_cover, gen)) = job else { break };
 
-                        let result =
+                        let is_stale = |url: &str| {
+                            url_gens_ref
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.get(url).copied())
+                                .unwrap_or(0)
+                                > gen
+                        };
+
+                        let result = if is_stale(&url) {
+                            None
+                        } else {
                             load_from_disk(&cache_dir_ref, &url, include_cover).or_else(|| {
                                 let bytes =
                                     if let Some(local_path) = url.strip_prefix("local-art://") {
@@ -178,6 +197,9 @@ impl ArtManager {
                                 let decoded = process_image_bytes(&bytes).ok();
                                 drop(bytes);
                                 crate::types::trim_allocator();
+                                if is_stale(&url) {
+                                    return None;
+                                }
                                 let decoded = decoded?;
                                 save_to_disk(&cache_dir_ref, &url, &decoded.thumb, &decoded.cover);
                                 Some(result_from_images(
@@ -185,19 +207,25 @@ impl ArtManager {
                                     decoded.thumb,
                                     include_cover.then_some(decoded.cover),
                                 ))
-                            });
+                            })
+                        };
 
-                        if let Some(art) = &result {
-                            if let Ok(mut guard) = cache_ref.lock() {
-                                guard.insert(url.clone(), art);
+                        let stale = is_stale(&url);
+                        if !stale {
+                            if let Some(art) = &result {
+                                if let Ok(mut guard) = cache_ref.lock() {
+                                    guard.insert(url.clone(), art);
+                                }
                             }
                         }
                         if let Ok(mut guard) = in_flight_ref.lock() {
                             guard.remove(&(url, include_cover));
                         }
 
-                        if let Some(art) = result {
-                            on_art_ref(art);
+                        if !stale {
+                            if let Some(art) = result {
+                                on_art_ref(art);
+                            }
                         }
                     })
                 {
@@ -239,6 +267,10 @@ impl ArtManager {
         if key.is_empty() {
             return;
         }
+        let next_gen = self.invalidate_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.url_gens.lock() {
+            guard.insert(key.to_string(), next_gen);
+        }
         if let Ok(mut guard) = self.cache.lock() {
             guard.remove(key);
         }
@@ -263,19 +295,20 @@ impl ArtManager {
             return;
         }
         self.ensure_workers();
-        let job = (key.to_string(), include_cover);
+        let gen = self.invalidate_gen.load(Ordering::SeqCst);
+        let job_key = (key.to_string(), include_cover);
         {
             let Ok(mut guard) = self.in_flight.lock() else {
                 return;
             };
-            if !guard.insert(job.clone()) {
+            if !guard.insert(job_key.clone()) {
                 return;
             }
         }
         if let Some(tx) = &self.tx {
-            if tx.send(job.clone()).is_err() {
+            if tx.send((job_key.0.clone(), job_key.1, gen)).is_err() {
                 if let Ok(mut guard) = self.in_flight.lock() {
-                    guard.remove(&job);
+                    guard.remove(&job_key);
                 }
             }
         }
@@ -672,6 +705,40 @@ mod tests {
 
         // Calling invalidate again when files are already absent should be a no-op.
         manager.invalidate(url);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn worker_drops_stale_art_queued_before_invalidate() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("flyplayer_art_stale_gen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let delivered_cb = Arc::clone(&delivered);
+        let url = "https://example.com/stale.png";
+        let thumb = RgbaImage::new(THUMB_SIZE, THUMB_SIZE);
+        let cover = RgbaImage::new(COVER_SIZE, COVER_SIZE);
+        save_to_disk(&tmp_dir, url, &thumb, &cover);
+
+        let manager = ArtManager::with_cache_dir(
+            tmp_dir.clone(),
+            Arc::new(move |art| {
+                delivered_cb.lock().unwrap().push(art.url);
+            }),
+        );
+        // Send a pre-invalidate job directly with gen = 0, then invalidate before spawning workers.
+        {
+            let tx = manager.tx.as_ref().unwrap().clone();
+            tx.send((url.to_string(), false, 0)).unwrap();
+        }
+        manager.invalidate(url);
+        // Re-save disk image to prove the stale job is skipped via generation check (not missing file).
+        save_to_disk(&tmp_dir, url, &thumb, &cover);
+        manager.ensure_workers();
+        drop(manager);
+
+        assert!(delivered.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -62,6 +62,7 @@ use crate::types::{
 slint::include_modules!();
 
 const STREAM_URL_TTL_SECS: u64 = 2 * 3600;
+const ART_CACHE_MAX: usize = 64;
 
 struct AppState {
     config: AppConfig,
@@ -153,6 +154,12 @@ fn home_hour() -> u32 {
 }
 
 fn home_thumb(state: &AppState, track: &Track) -> Option<Image> {
+    if track.art_url.is_empty() {
+        return None;
+    }
+    if let Some((img, _)) = state.art_cache.get(&track.art_url) {
+        return Some(img.clone());
+    }
     let art = state.art.get_cached(&track.art_url)?;
     (!art.thumb_rgba.is_empty()).then(|| {
         rgba_to_slint_image(&art.thumb_rgba, art.thumb_w, art.thumb_h)
@@ -165,12 +172,23 @@ fn matches_wrapped(track: &Track, top: &stats::WrappedTrack) -> bool {
         && (top.source.is_empty() || track.source.eq_ignore_ascii_case(&top.source))
 }
 
-fn find_wrapped<'a>(state: &'a AppState, cached: &'a [Track], top: &stats::WrappedTrack) -> Option<&'a Track> {
-    cached.iter()
-        .chain(state.storage.favorites())
-        .chain(state.storage.playlists().iter().flat_map(|pl| &pl.tracks))
-        .chain(&state.local_tracks)
-        .find(|t| !t.url.is_empty() && matches_wrapped(t, top))
+fn find_wrapped<'a>(state: &'a AppState, top: &stats::WrappedTrack) -> Option<&'a Track> {
+    state
+        .cache
+        .entries()
+        .iter()
+        .filter(|e| !e.track.url.is_empty() && matches_wrapped(&e.track, top))
+        .max_by_key(|e| (e.last_used_ts, e.play_count))
+        .map(|e| &e.track)
+        .or_else(|| {
+            state
+                .storage
+                .favorites()
+                .iter()
+                .chain(state.storage.playlists().iter().flat_map(|pl| &pl.tracks))
+                .chain(&state.local_tracks)
+                .find(|t| !t.url.is_empty() && matches_wrapped(t, top))
+        })
 }
 
 fn sync_home_greeting(ui: &AppWindow, cfg: &AppConfig) {
@@ -187,9 +205,8 @@ fn refresh_home(state: &mut AppState, ui: &AppWindow) {
     ).into());
     state.home_top_tracks = summary.top_tracks.into_iter().take(6).collect();
     state.home_recent_tracks = state.cache.recent_tracks(4);
-    let cached = state.cache.recent_tracks(cache::MAX_ENTRIES);
     ui.set_home_top_tracks(list_model(state.home_top_tracks.iter().map(|top| {
-        let track = find_wrapped(state, &cached, top);
+        let track = find_wrapped(state, top);
         let art = track.and_then(|t| home_thumb(state, t));
         HomeTrackItem {
             id: track.map_or("", |t| t.id.as_str()).into(),
@@ -446,7 +463,7 @@ fn load_wallpaper_image(path: &str) -> Option<Image> {
     } else {
         img
     };
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     Some(rgba_to_slint_image(rgba.as_raw(), w, h))
 }
@@ -486,6 +503,7 @@ fn apply_theme(
                 theme.set_has_wallpaper(false);
                 loaded_wallpaper_path.clear();
             }
+            trim_allocator();
         }
     } else if !loaded_wallpaper_path.is_empty() || theme.get_has_wallpaper() {
         theme.set_wallpaper_image(Image::default());
@@ -538,6 +556,61 @@ fn ensure_track_art(
     } else {
         art.request(&t.art_url);
     }
+}
+
+fn prune_art_cache(state: &mut AppState) {
+    if state.art_cache.len() <= ART_CACHE_MAX {
+        return;
+    }
+    let mut keep: HashSet<&str> = HashSet::new();
+    if let Some(cur) = &state.current_track {
+        if !cur.art_url.is_empty() {
+            keep.insert(&cur.art_url);
+        }
+    }
+    for t in state
+        .queue
+        .iter()
+        .chain(state.up_next.tracks())
+        .chain(&state.home_recent_tracks)
+    {
+        if !t.art_url.is_empty() {
+            keep.insert(&t.art_url);
+        }
+    }
+    for pl in state.storage.playlists() {
+        if state.expanded_playlists.contains(&pl.id) {
+            for t in &pl.tracks {
+                if !t.art_url.is_empty() {
+                    keep.insert(&t.art_url);
+                }
+            }
+        }
+    }
+    state.art_cache.retain(|k, _| keep.contains(k.as_str()));
+    if state.art_cache.len() > ART_CACHE_MAX {
+        let cur_url = state.current_track.as_ref().map(|t| t.art_url.clone());
+        let mut to_drop = state.art_cache.len() - ART_CACHE_MAX;
+        state.art_cache.retain(|k, _| {
+            if to_drop == 0 || cur_url.as_deref() == Some(k.as_str()) {
+                true
+            } else {
+                to_drop -= 1;
+                false
+            }
+        });
+    }
+    state.art_cache.shrink_to_fit();
+}
+
+fn playlist_storage_index(state: &AppState, card_idx: i32) -> Option<usize> {
+    let idx = usize::try_from(card_idx).ok()?;
+    let card = state.playlist_cards_model.row_data(idx)?;
+    state
+        .storage
+        .playlists()
+        .iter()
+        .position(|p| p.id == card.id.as_str())
 }
 
 fn filtered_playlist_tracks(pl: &Playlist, query: &str, sort_mode: PlaylistSortMode) -> Vec<Track> {
@@ -843,6 +916,7 @@ fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, a
         state.shuffle.sync_replaced(state.queue.len(), playing_idx);
     }
     ui.set_playing_index(playing_idx.map(|i| i as i32).unwrap_or(-1));
+    prune_art_cache(state);
 }
 
 fn refresh_playlist_names(state: &mut AppState, ui: &AppWindow) {
@@ -860,36 +934,41 @@ fn refresh_playlist_names(state: &mut AppState, ui: &AppWindow) {
 }
 
 fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
-    let pls = state.storage.playlists().to_vec();
-    let playing_pl_idx = state
-        .playing_playlist_id
-        .as_ref()
-        .and_then(|pid| pls.iter().position(|p| p.id == *pid))
-        .map(|i| i as i32)
-        .unwrap_or(-1);
-    ui.set_playing_playlist_index(playing_pl_idx);
+    let playlists = state.storage.playlists();
+    let playing_pl_id = state.playing_playlist_id.as_deref();
+    let current_track = state.current_track.as_ref();
+    let sort_modes = &state.playlist_sort_modes;
+    let expanded_playlists = &state.expanded_playlists;
+    let art_cache = &mut state.art_cache;
+    let art = &state.art;
 
-    let mut cards = Vec::with_capacity(pls.len());
+    let mut cards = Vec::with_capacity(playlists.len());
+    let mut playing_pl_card_idx: i32 = -1;
+    let mut playing_row_idx: i32 = -1;
     let q = query.trim();
-    for pl in &pls {
-        let sort_mode = state
-            .playlist_sort_modes
-            .get(&pl.id)
-            .copied()
-            .unwrap_or_default();
+    for pl in playlists {
+        let sort_mode = sort_modes.get(&pl.id).copied().unwrap_or_default();
         let filtered = filtered_playlist_tracks(pl, q, sort_mode);
         if !q.is_empty() && filtered.is_empty() && !matches_filter(&pl.name, q) {
             continue;
         }
-        let expanded = state.expanded_playlists.contains(&pl.id);
+        let card_idx = cards.len() as i32;
+        if playing_pl_id == Some(pl.id.as_str()) {
+            playing_pl_card_idx = card_idx;
+            playing_row_idx = current_track
+                .and_then(|cur| filtered.iter().position(|t| t.identity_eq(cur)))
+                .map(|i| i as i32)
+                .unwrap_or(-1);
+        }
+        let expanded = expanded_playlists.contains(&pl.id);
         let count = filtered.len() as i32;
         let can_reorder = q.is_empty() && sort_mode == PlaylistSortMode::Added;
         let tracks_model = if expanded {
             let mut items = Vec::with_capacity(filtered.len());
             for t in &filtered {
                 let is_fav = state.storage.is_favorite(t);
-                ensure_track_art(t, &mut state.art_cache, &state.art);
-                items.push(track_to_item(t, is_fav, &state.art_cache));
+                ensure_track_art(t, art_cache, art);
+                items.push(track_to_item(t, is_fav, art_cache));
             }
             ModelRc::from(Rc::new(VecModel::from(items)))
         } else {
@@ -905,7 +984,12 @@ fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
             tracks: tracks_model,
         });
     }
+    ui.set_playing_playlist_index(playing_pl_card_idx);
+    if state.active_source == SourceMode::Playlists {
+        ui.set_playing_index(playing_row_idx);
+    }
     state.playlist_cards_model.set_vec(cards);
+    prune_art_cache(state);
 }
 
 fn refresh_up_next_ui(state: &AppState, ui: &AppWindow) {
@@ -1603,24 +1687,28 @@ fn spawn_startup_prefetch(candidates: Vec<Track>) {
     if candidates.is_empty() {
         return;
     }
-    std::thread::spawn(move || {
-        for t in candidates {
-            if t.url.is_empty() {
-                continue;
-            }
-            if let Ok(resolved) = search::resolve_stream(&t.url) {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_global_state(|rc| {
-                        let mut state = rc.borrow_mut();
-                        state
-                            .cache
-                            .set_resolved_stream(&t, resolved, STREAM_URL_TTL_SECS);
-                        let _ = state.cache.save();
+    let _ = std::thread::Builder::new()
+        .name("startup-prefetch".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            for t in candidates {
+                if t.url.is_empty() {
+                    continue;
+                }
+                if let Ok(resolved) = search::resolve_stream(&t.url) {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_global_state(|rc| {
+                            let mut state = rc.borrow_mut();
+                            state
+                                .cache
+                                .set_resolved_stream(&t, resolved, STREAM_URL_TTL_SECS);
+                            let _ = state.cache.save();
+                        });
                     });
-                });
+                }
             }
-        }
-    });
+            trim_allocator();
+        });
 }
 
 fn main() {
@@ -1773,6 +1861,7 @@ fn main() {
                     state
                         .art_cache
                         .insert(res.url.clone(), (thumb.clone(), res.ambient_rgb));
+                    prune_art_cache(&mut state);
 
                     for i in 0..state.queue.len() {
                         if state.queue[i].art_url == res.url {
@@ -2036,8 +2125,7 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Some(top) = s.home_top_tracks.get(idx as usize) else { return };
-                let cached = s.cache.recent_tracks(cache::MAX_ENTRIES);
-                if let Some(track) = find_wrapped(&s, &cached, top).cloned() {
+                if let Some(track) = find_wrapped(&s, top).cloned() {
                     play_home_track(&mut s, &ui, track);
                     return;
                 }
@@ -2372,7 +2460,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(pi) = usize::try_from(pidx) else { return };
+                let Some(pi) = playlist_storage_index(&s, pidx) else { return };
                 let Some(id) = s.storage.playlists().get(pi).map(|p| p.id.clone()) else {
                     return;
                 };
@@ -2391,7 +2479,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                let (Some(pi), Ok(ti)) = (playlist_storage_index(&s, pidx), usize::try_from(tidx))
+                else {
                     return;
                 };
                 let q = ui.get_search_query().to_string();
@@ -2424,7 +2513,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                let (Some(pi), Ok(ti)) = (playlist_storage_index(&s, pidx), usize::try_from(tidx))
+                else {
                     return;
                 };
                 let q = ui.get_search_query().to_string();
@@ -2455,7 +2545,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                let (Some(pi), Ok(ti)) = (playlist_storage_index(&s, pidx), usize::try_from(tidx))
+                else {
                     return;
                 };
                 let q = ui.get_search_query().to_string();
@@ -2502,7 +2593,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                let (Some(pi), Ok(ti)) = (playlist_storage_index(&s, pidx), usize::try_from(tidx))
+                else {
                     return;
                 };
                 let to_i64 = tidx as i64 + delta as i64;
@@ -2539,7 +2631,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(pi) = usize::try_from(pidx) else { return };
+                let Some(pi) = playlist_storage_index(&s, pidx) else { return };
                 let Some(pl_id) = s.storage.playlists().get(pi).map(|p| p.id.clone()) else {
                     return;
                 };
@@ -2604,7 +2696,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(pi) = usize::try_from(pidx) else { return };
+                let Some(pi) = playlist_storage_index(&s, pidx) else { return };
                 let q = ui.get_search_query().to_string();
                 let Some((pl_id, tracks)) = s.storage.playlists().get(pi).map(|pl| {
                     let sort_mode = s
@@ -2757,25 +2849,31 @@ fn main() {
         });
     }
 
-    ui.on_key_shortcut(move |cmd| {
-        with_global_state(|rc| {
-            let mut s = rc.borrow_mut();
-            let delta = match cmd.as_str() {
-                "seek_back" => -5.0,
-                "seek_fwd" => 5.0,
-                _ => return,
-            };
-            let previous = s.audio.position;
-            s.audio.seek_relative(delta);
-            s.audio.position = (previous + delta).max(0.0);
-            if s.audio.duration > 0.0 {
-                s.audio.position = s.audio.position.min(s.audio.duration);
-            }
-            if (s.audio.position - previous).abs() > 2.0 {
-                push_discord_rpc(&s);
-            }
+    {
+        let weak = ui.as_weak();
+        ui.on_key_shortcut(move |cmd| {
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let delta = match cmd.as_str() {
+                    "seek_back" => -5.0,
+                    "seek_fwd" => 5.0,
+                    _ => return,
+                };
+                let previous = s.audio.position;
+                s.audio.seek_relative(delta);
+                s.audio.position = (previous + delta).max(0.0);
+                if s.audio.duration > 0.0 {
+                    s.audio.position = s.audio.position.min(s.audio.duration);
+                }
+                if let Some(ui) = weak.upgrade() {
+                    preview_seek(&ui, s.audio.position as f32);
+                }
+                if (s.audio.position - previous).abs() > 2.0 {
+                    push_discord_rpc(&s);
+                }
+            });
         });
-    });
+    }
 
     // Playlist actions
     {
@@ -2803,7 +2901,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(idx) = usize::try_from(pidx) else { return };
+                let Some(idx) = playlist_storage_index(&s, pidx) else { return };
                 if s.storage.rename_playlist(idx, name.as_str()).unwrap_or(false) {
                     refresh_playlist_names(&mut s, &ui);
                     if s.active_source == SourceMode::Playlists {
@@ -2926,6 +3024,9 @@ fn main() {
                     ui.set_duration_str("0:00".into());
                     let theme = ui.global::<Theme>();
                     theme.set_ambient_color(theme.get_accent_color());
+                    state.prewarm.cancel();
+                    state.play_tracker.flush_remaining(&stats::default_stats_path());
+                    sync_external_media_state(&state);
                 }
                 if let Err(err) = std::fs::remove_file(&track.url) {
                     if err.kind() != std::io::ErrorKind::NotFound {
@@ -3135,7 +3236,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(idx) = usize::try_from(pidx) else { return };
+                let Some(idx) = playlist_storage_index(&s, pidx) else { return };
                 let deleted_id = s.storage.playlists().get(idx).map(|p| p.id.clone());
                 if s.storage.delete_playlist(idx).unwrap_or(false) {
                     if let Some(id) = deleted_id {
@@ -3166,15 +3267,17 @@ fn main() {
                 let track = if track_idx < 0 {
                     s.current_track.clone()
                 } else if src_pl_idx >= 0 {
-                    s.storage.playlists().get(src_pl_idx as usize).and_then(|pl| {
-                        let sort_mode = s
-                            .playlist_sort_modes
-                            .get(&pl.id)
-                            .copied()
-                            .unwrap_or_default();
-                        filtered_playlist_tracks(pl, &q, sort_mode)
-                            .into_iter()
-                            .nth(track_idx as usize)
+                    playlist_storage_index(&s, src_pl_idx).and_then(|spi| {
+                        s.storage.playlists().get(spi).and_then(|pl| {
+                            let sort_mode = s
+                                .playlist_sort_modes
+                                .get(&pl.id)
+                                .copied()
+                                .unwrap_or_default();
+                            filtered_playlist_tracks(pl, &q, sort_mode)
+                                .into_iter()
+                                .nth(track_idx as usize)
+                        })
                     })
                 } else {
                     s.queue.get(track_idx as usize).cloned()
@@ -3220,8 +3323,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let s = rc.borrow();
-                let Some(pl) = usize::try_from(pidx)
-                    .ok()
+                let Some(pl) = playlist_storage_index(&s, pidx)
                     .and_then(|i| s.storage.playlists().get(i))
                 else {
                     set_status(&ui, "Select a playlist to share", true);
@@ -3363,7 +3465,10 @@ fn main() {
                     ui.set_is_loading(true);
                     set_status(&ui, "Extracting playlist from URL...", false);
                     let weak_bg = weak.clone();
-                    std::thread::spawn(move || {
+                    let _ = std::thread::Builder::new()
+                        .name("playlist-url-import".into())
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
                         let result = search::resolve_playlist_url(&url);
                         let _ = slint::invoke_from_event_loop(move || {
                             let Some(ui) = weak_bg.upgrade() else { return };
@@ -3401,7 +3506,10 @@ fn main() {
                     let weak_done = weak.clone();
                     let progress_cancel = cancel.clone();
                     let done_cancel = cancel.clone();
-                    std::thread::spawn(move || {
+                    let _ = std::thread::Builder::new()
+                        .name("spotify-port".into())
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
                         let result = spotify_port::port_spotify_playlist(
                             &input,
                             cancel,
@@ -3529,7 +3637,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                let (Some(pi), Ok(ti)) = (playlist_storage_index(&s, pidx), usize::try_from(tidx))
+                else {
                     return;
                 };
                 let q = ui.get_search_query().to_string();
@@ -3666,7 +3775,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let s = rc.borrow();
-                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                let (Some(pi), Ok(ti)) = (playlist_storage_index(&s, pidx), usize::try_from(tidx))
+                else {
                     return;
                 };
                 let q = ui.get_search_query().to_string();
@@ -3751,11 +3861,27 @@ fn main() {
                     clear_lyrics_state(&mut s, &ui);
                     clear_share_qr(&ui);
                     ui.set_show_share_modal(false);
+                    if ui.get_active_tab() == "home" {
+                        clear_home_models(&mut s, &ui);
+                    }
+                    if !ui.get_show_settings_modal() {
+                        clear_settings_fonts(&mut s, &ui);
+                    }
+                    if !ui.get_show_stats_modal() {
+                        s.stats_tracks_model.set_vec(Vec::new());
+                        s.stats_artists_model.set_vec(Vec::new());
+                    }
+                    if !ui.get_show_tag_editor_modal() {
+                        ui.set_tag_editor_cover_image(Image::default());
+                    }
                     ui.set_mini_mode(true);
                     ui.window().set_size(slint::LogicalSize::new(400.0, 92.0));
                     trim_allocator();
                 } else {
                     ui.set_mini_mode(false);
+                    if ui.get_active_tab() == "home" {
+                        refresh_home(&mut s, &ui);
+                    }
                     let target = s
                         .saved_full_size
                         .take()
@@ -3780,7 +3906,10 @@ fn main() {
             ui.set_updater_status_text("Checking...".into());
             with_global_state(|rc| rc.borrow_mut().latest_release_url = None);
             let weak = weak.clone();
-            std::thread::spawn(move || {
+            let _ = std::thread::Builder::new()
+                .name("update-check".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
                 let result = updater::check_latest();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = weak.upgrade() else { return };
@@ -4334,14 +4463,14 @@ fn main() {
                                     }
                                     let q = ui.get_search_query().to_string();
                                     refresh_view_for_source(&mut s, &ui, &q);
-                                    refresh_playlist_cards(&mut s, &ui, &q);
                                     if !refreshed.art_url.is_empty() {
-                                        s.art.request(&refreshed.art_url);
                                         if s.current_track
                                             .as_ref()
                                             .is_some_and(|t| t.url == target_str)
                                         {
                                             s.art.request_cover(&refreshed.art_url);
+                                        } else {
+                                            s.art.request(&refreshed.art_url);
                                         }
                                     }
                                     s.tag_editor_path = None;

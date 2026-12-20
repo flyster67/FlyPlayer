@@ -170,6 +170,10 @@ impl TrackCache {
         self.enforce_cap();
     }
 
+    pub fn entries(&self) -> &[CachedTrack] {
+        &self.entries
+    }
+
     pub fn set_resolved_stream(
         &mut self,
         track: &Track,
@@ -177,7 +181,15 @@ impl TrackCache {
         ttl_secs: u64,
     ) {
         let now = now_ts();
-        let entry = self.upsert(track, now);
+        let entry = if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.track.identity_eq(track))
+        {
+            &mut self.entries[i]
+        } else {
+            self.upsert(track, 0)
+        };
         entry.stream_url = stream.url;
         entry.stream_user_agent = stream.user_agent;
         entry.stream_referer = stream.referer;
@@ -759,5 +771,28 @@ mod tests {
         assert!(select_next_prewarm_track(&[], &queue, &shuffle, RepeatMode::Off, Some(0), &cache).is_none());
 
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn set_resolved_stream_preserves_last_used_ts_and_recency() {
+        let mut cache = TrackCache::new_in_dir(PathBuf::new());
+        let older = track("older", SourceMode::YouTube);
+        let newer = track("newer", SourceMode::YouTube);
+        let unplayed = track("unplayed", SourceMode::YouTube);
+        cache.entries = vec![
+            entry(older.clone(), 100, 1),
+            entry(newer.clone(), 500, 1),
+        ];
+
+        cache.set_resolved_stream(&older, resolved_stream("https://cdn.example/older"), 3600);
+        cache.set_resolved_stream(&unplayed, resolved_stream("https://cdn.example/unplayed"), 3600);
+
+        let older_entry = cache.entries().iter().find(|e| e.track.id == "older").unwrap();
+        assert_eq!(older_entry.last_used_ts, 100);
+        let unplayed_entry = cache.entries().iter().find(|e| e.track.id == "unplayed").unwrap();
+        assert_eq!(unplayed_entry.last_used_ts, 0);
+
+        let ids: Vec<String> = cache.recent_tracks(3).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["newer", "older", "unplayed"]);
     }
 }

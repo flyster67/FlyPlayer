@@ -339,7 +339,11 @@ impl AppConfig {
     }
 
     pub fn clamp(&mut self) {
-        self.accent_hex = normalize_hex_color(&self.accent_hex, "#38BDF8");
+        let ice = GLASS_THEME_PRESETS[0];
+        self.bg_hex = normalize_hex_color(&self.bg_hex, ice.bg_hex);
+        self.card_hex = normalize_hex_color(&self.card_hex, ice.card_hex);
+        self.border_hex = normalize_hex_color(&self.border_hex, ice.border_hex);
+        self.accent_hex = normalize_hex_color(&self.accent_hex, ice.accent_hex);
         self.font_family = self.font_family.trim().to_string();
         self.display_name = self.display_name.trim().replace(['\r', '\n'], " ");
         self.opacity = if self.opacity.is_finite() {
@@ -540,6 +544,7 @@ fn volume_config_path() -> PathBuf {
     #[cfg(unix)]
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_default();
     base.join("flyplayer/volume")
@@ -1270,5 +1275,40 @@ mod tests {
         assert!(reloaded.slider_center_out);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clamp_normalizes_all_theme_hex_colors() {
+        let mut cfg = AppConfig {
+            bg_hex: "invalid".into(),
+            card_hex: "#zzz".into(),
+            border_hex: "".into(),
+            accent_hex: "aabbcc".into(),
+            ..AppConfig::default()
+        };
+        cfg.clamp();
+        let ice = GLASS_THEME_PRESETS[0];
+        assert_eq!(cfg.bg_hex, ice.bg_hex);
+        assert_eq!(cfg.card_hex, ice.card_hex);
+        assert_eq!(cfg.border_hex, ice.border_hex);
+        assert_eq!(cfg.accent_hex, "#AABBCC");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn volume_config_path_ignores_empty_xdg_config_home() {
+        const CHECK_ENV: &str = "FLYPLAYER_TEST_CHECK_VOLUME_PATH";
+        if let Some(expected) = env::var_os(CHECK_ENV) {
+            assert_eq!(volume_config_path(), PathBuf::from(expected));
+            return;
+        }
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHECK_ENV, "/tmp/fly-home/.config/flyplayer/volume")
+            .env("XDG_CONFIG_HOME", "")
+            .env("HOME", "/tmp/fly-home")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 }
