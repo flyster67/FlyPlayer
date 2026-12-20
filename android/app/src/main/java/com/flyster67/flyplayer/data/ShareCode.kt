@@ -143,8 +143,9 @@ object ShareCode {
                 fun mix(byte: Int) {
                     hash = (hash xor (byte.toLong() and 0xff)) * 0x100000001b3L
                 }
-                fun hashRange(offset: Long, length: Int) {
-                    val buffer = ByteBuffer.allocate(length)
+                fun hashRange(offset: Long, length: Int, buffer: ByteBuffer) {
+                    buffer.clear()
+                    buffer.limit(length)
                     channel.position(offset)
                     while (buffer.hasRemaining() && channel.read(buffer) > 0) {
                         // Keep reading: one read() may return fewer bytes than asked.
@@ -155,11 +156,13 @@ object ShareCode {
                     }
                 }
                 if (size <= 196_608) {
-                    hashRange(0, size.toInt())
+                    val length = size.toInt()
+                    hashRange(0, length, ByteBuffer.allocate(length))
                 } else {
-                    hashRange(0, 65_536)
-                    hashRange(size / 2 - 32_768, 65_536)
-                    hashRange(size - 65_536, 65_536)
+                    val buffer = ByteBuffer.allocate(65_536)
+                    hashRange(0, 65_536, buffer)
+                    hashRange(size / 2 - 32_768, 65_536, buffer)
+                    hashRange(size - 65_536, 65_536, buffer)
                     for (shift in 0 until 64 step 8) {
                         mix((size ushr shift).toInt())
                     }

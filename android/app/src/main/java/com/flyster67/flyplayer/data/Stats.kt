@@ -67,8 +67,8 @@ class ActivePlayTracker(private val statsFile: File) {
         }
         lastPos = positionSec
         if (!counted && accumulatedSecs >= 30.0) {
-            counted = true
             persist(countPlay = true)
+            counted = true
             flushedSecs = accumulatedSecs
         }
     }
@@ -76,8 +76,8 @@ class ActivePlayTracker(private val statsFile: File) {
     fun onFinished() {
         if (trackKey.isEmpty()) return
         if (!counted && durationSecs > 0.0 && accumulatedSecs >= durationSecs * 0.5) {
-            counted = true
             persist(countPlay = true)
+            counted = true
             flushedSecs = accumulatedSecs
         } else {
             flushRemaining()

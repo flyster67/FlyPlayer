@@ -8,6 +8,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.flyster67.flyplayer.ui.FlyApp
 import com.flyster67.flyplayer.ui.FlyTheme
+import com.flyster67.flyplayer.ui.trimArtCache
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -19,5 +20,10 @@ class MainActivity : ComponentActivity() {
                 FlyApp(viewModel())
             }
         }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        trimArtCache(level)
     }
 }
