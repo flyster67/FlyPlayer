@@ -57,10 +57,70 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+internal const val SPECULATIVE_PREWARM_LIMIT = 3
+
+internal data class BufferingState(
+    val isBuffering: Boolean,
+    val pendingTrackId: String?,
+    val statusText: String?,
+)
+
+internal fun selectSpeculativePrewarmUrls(
+    tracks: List<Track>,
+    limit: Int = SPECULATIVE_PREWARM_LIMIT,
+): List<String> = tracks.asSequence()
+    .filter { !it.isLocal && it.url.isNotBlank() }
+    .map { it.url }
+    .distinct()
+    .take(limit.coerceAtLeast(0))
+    .toList()
+
+internal fun runSpeculativePrewarm(
+    urls: List<String>,
+    expectedGeneration: Long,
+    currentGeneration: () -> Long,
+    isActive: () -> Boolean = { true },
+    prewarmOne: (String) -> Boolean,
+): Int {
+    var attempted = 0
+    for (url in urls) {
+        if (!isActive() || currentGeneration() != expectedGeneration) break
+        prewarmOne(url)
+        attempted++
+    }
+    return attempted
+}
+
+internal fun computeBufferingState(
+    currentId: String?,
+    currentTitle: String?,
+    playbackState: Int,
+    isPlaying: Boolean,
+    pendingTrackId: String?,
+    hasError: Boolean = false,
+    isLocal: Boolean = false,
+): BufferingState {
+    if (hasError || playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
+        return BufferingState(isBuffering = false, pendingTrackId = null, statusText = null)
+    }
+    if (playbackState == Player.STATE_READY) {
+        val playingStatus = if (isPlaying && !currentTitle.isNullOrBlank()) "Playing: $currentTitle" else null
+        return BufferingState(isBuffering = false, pendingTrackId = null, statusText = playingStatus)
+    }
+    if (playbackState == Player.STATE_BUFFERING) {
+        val stillPending = if (pendingTrackId != null && currentId == pendingTrackId) pendingTrackId else null
+        val status = if (!currentTitle.isNullOrBlank() && !isLocal) "Buffering: $currentTitle" else null
+        return BufferingState(isBuffering = !isLocal, pendingTrackId = stillPending, statusText = status)
+    }
+    return BufferingState(isBuffering = false, pendingTrackId = null, statusText = null)
+}
 
 /** Desktop tab order. */
 enum class Source(val online: OnlineSource?) {
@@ -151,6 +211,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var lastQuery = ""
     private var searchJob: Job? = null
     private var searchGeneration = 0L
+    private var speculativeJob: Job? = null
+    private val speculativeGeneration = AtomicLong(0L)
 
     var portProgress by mutableStateOf<String?>(null)
         private set
@@ -165,6 +227,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var isPlaying by mutableStateOf(false)
         private set
+    var isBuffering by mutableStateOf(false)
+        private set
+    private var pendingPlayTrackId: String? = null
+    private var startingPlayback = false
     var repeatMode by mutableIntStateOf(Player.REPEAT_MODE_OFF)
         private set
     var durationMs by mutableLongStateOf(0L)
@@ -205,15 +271,22 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            isBuffering = false
+            pendingPlayTrackId = null
             setStatus("Playback error: ${error.cause?.message ?: error.errorCodeName}", isError = true)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val player = controller ?: return
             if (playbackState == Player.STATE_ENDED && !player.hasNextMediaItem()) {
+                isBuffering = false
+                pendingPlayTrackId = null
                 playTracker.onFinished()
                 trackedId = null
                 setStatus("Queue finished.")
+            } else if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
+                isBuffering = false
+                pendingPlayTrackId = null
             }
         }
     }
@@ -236,11 +309,29 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun sync(player: Player) {
+        if (startingPlayback) return
         currentId = player.currentMediaItem?.mediaId
         metadata = player.mediaMetadata
         isPlaying = player.isPlaying
         repeatMode = player.repeatMode
         durationMs = player.duration.coerceAtLeast(0L)
+        val active = findTrack(currentId)
+        val buffering = computeBufferingState(
+            currentId = currentId,
+            currentTitle = active?.title ?: metadata.title?.toString(),
+            playbackState = player.playbackState,
+            isPlaying = isPlaying,
+            pendingTrackId = pendingPlayTrackId,
+            isLocal = active?.isLocal == true,
+        )
+        isBuffering = buffering.isBuffering
+        pendingPlayTrackId = buffering.pendingTrackId
+        val bufferingStatus = buffering.statusText
+        if (bufferingStatus != null && player.playbackState == Player.STATE_READY && isPlaying && status.startsWith("Buffering:")) {
+            setStatus(bufferingStatus)
+        } else if (bufferingStatus != null && player.playbackState == Player.STATE_BUFFERING && !statusIsError) {
+            setStatus(bufferingStatus)
+        }
         if (trackedId != currentId && player.playbackState != Player.STATE_ENDED) {
             currentTrack()?.let {
                 playTracker.startTrack(it)
@@ -333,6 +424,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = query.trim()
         lastQuery = trimmed
         searchJob?.cancel()
+        cancelSpeculativePrewarm()
         val generation = ++searchGeneration
         if (trimmed.isEmpty()) {
             showRecents()
@@ -372,6 +464,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 if (searchGeneration == generation) {
                     showResults(results, results.tracks)
                     setStatus(if (results.tracks.isEmpty()) "No tracks found" else "${results.tracks.size} tracks")
+                    scheduleSpeculativePrewarm(results.tracks)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -530,6 +623,36 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         refreshLibrary()
     }
 
+    /** Speculative fast-only pre-resolve for tapped/selected rows; never touches recents. */
+    fun prewarmTrack(track: Track) {
+        if (track.isLocal || track.url.isBlank()) return
+        scheduleSpeculativePrewarm(listOf(track))
+    }
+
+    private fun scheduleSpeculativePrewarm(tracks: List<Track>) {
+        cancelSpeculativePrewarm()
+        val urls = selectSpeculativePrewarmUrls(tracks)
+        if (urls.isEmpty()) return
+        val generation = speculativeGeneration.get()
+        speculativeJob = viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                runSpeculativePrewarm(
+                    urls = urls,
+                    expectedGeneration = generation,
+                    currentGeneration = speculativeGeneration::get,
+                    isActive = { isActive },
+                    prewarmOne = Online::prewarmFastOnly,
+                )
+            }
+        }
+    }
+
+    private fun cancelSpeculativePrewarm() {
+        speculativeGeneration.incrementAndGet()
+        speculativeJob?.cancel()
+        speculativeJob = null
+    }
+
     /** Like desktop: the list being shown becomes the queue. */
     fun play(queue: List<Track>, index: Int) {
         val player = controller ?: return
@@ -538,12 +661,27 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         playTracker.onFinished()
         trackedId = null
         playbackTracks = applyLocalMetadata(queue)
-        setPlaybackQueue(player, playbackTracks, index, 0L)
-        player.prepare()
-        player.play()
-        setStatus("Playing: ${track.title}")
-        if (!track.isLocal) {
-            recordRecent(track)
+        val resolvedTrack = playbackTracks.getOrNull(index) ?: track
+        currentId = resolvedTrack.id
+        activeTrack = resolvedTrack
+        metadata = resolvedTrack.toMediaItem().mediaMetadata
+        durationMs = resolvedTrack.durationSec.coerceAtLeast(0) * 1000L
+        isBuffering = !resolvedTrack.isLocal
+        pendingPlayTrackId = if (!resolvedTrack.isLocal) resolvedTrack.id else null
+        setStatus(if (resolvedTrack.isLocal) "Playing: ${resolvedTrack.title}" else "Buffering: ${resolvedTrack.title}")
+        startingPlayback = true
+        try {
+            setPlaybackQueue(player, playbackTracks, index, 0L)
+            player.prepare()
+            player.play()
+        } finally {
+            startingPlayback = false
+        }
+        if (player.playbackState != Player.STATE_IDLE) {
+            sync(player)
+        }
+        if (!resolvedTrack.isLocal) {
+            recordRecent(resolvedTrack)
         }
     }
 
@@ -930,6 +1068,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        cancelSpeculativePrewarm()
         statsTicker?.cancel()
         closeLyrics()
         closeStats()

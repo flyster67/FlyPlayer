@@ -32,6 +32,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicLong
 
 /** The two streaming tabs, matching desktop SourceMode YouTube / SoundCloud. */
@@ -49,6 +50,20 @@ data class ResolvedStream(
     val durationSec: Int? = null,
 )
 
+data class InnertubeClient(
+    val clientName: String,
+    val clientVersion: String,
+    val userAgent: String,
+    val thirdPartyEmbedUrl: String? = null,
+)
+
+data class SoundCloudTranscoding(
+    val url: String,
+    val isHls: Boolean,
+    val mimeType: String?,
+    val durationSec: Int? = null,
+)
+
 /**
  * YouTube and SoundCloud through direct InnerTube fast-path + NewPipeExtractor fallback:
  * the Android stand-in for the desktop's yt-dlp calls. Every network call blocks; run off main thread.
@@ -62,13 +77,38 @@ object Online {
     private const val IOS_CLIENT_VERSION = "20.10.4"
     private const val IOS_USER_AGENT =
         "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    private const val TV_EMBEDDED_CLIENT_VERSION = "2.0"
+    private const val TV_EMBEDDED_USER_AGENT = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+    private const val TV_EMBEDDED_URL = "https://www.youtube.com/"
 
     private const val INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
     private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
     private const val INNERTUBE_CONNECT_TIMEOUT_MS = 4_000
     private const val INNERTUBE_READ_TIMEOUT_MS = 5_000
     private const val INNERTUBE_MAX_BYTES = 2 * 1024 * 1024
+    private const val SOUNDCLOUD_HOME_URL = "https://soundcloud.com/"
+    private const val SOUNDCLOUD_RESOLVE_URL = "https://api-v2.soundcloud.com/resolve"
+    private const val SOUNDCLOUD_CONNECT_TIMEOUT_MS = 4_000
+    private const val SOUNDCLOUD_READ_TIMEOUT_MS = 5_000
+    private const val SOUNDCLOUD_MAX_BYTES = 512 * 1024
+    private const val SOUNDCLOUD_MAX_SCRIPTS = 4
     private const val HTTP_DOWNLOADER_MAX_BYTES = 8 * 1024 * 1024
+
+    private val SOUNDCLOUD_SCRIPT_REGEX = Regex(
+        """<script\b[^>]*\bsrc\s*=\s*["'](https://[a-z0-9.-]*sndcdn\.com/[^"']+\.js(?:\?[^"']*)?)["']""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SOUNDCLOUD_CLIENT_ID_REGEX = Regex("""client_id\s*[:=]\s*["']?([A-Za-z0-9]{20,40})["']?""")
+    private val SOUNDCLOUD_RESERVED_FIRST = setOf(
+        "search", "discover", "stream", "upload", "you", "feed", "settings", "notifications",
+        "messages", "pages", "terms-of-use", "people", "tags", "charts", "tracks", "playlists",
+        "stations", "pro", "go", "signin", "logout", "api", "oembed", "resolve", "sets",
+        "likes", "reposts",
+    )
+    private val SOUNDCLOUD_RESERVED_SECOND = setOf(
+        "sets", "likes", "reposts", "tracks", "albums", "playlists", "followers", "following",
+        "comments", "popular-tracks", "spotlight", "recommended", "search",
+    )
 
     private const val CACHE_TTL_MS = 2L * 60 * 60 * 1000
     private const val CACHE_MAX_ENTRIES = 64
@@ -99,6 +139,9 @@ object Online {
             size > CACHE_MAX_ENTRIES
     }
     private val preferFallbackPages = LinkedHashSet<String>()
+    private val soundCloudClientIdLock = Any()
+    @Volatile
+    private var cachedSoundCloudClientId: String? = null
 
     private fun service(source: OnlineSource): StreamingService = when (source) {
         OnlineSource.YouTube -> ServiceList.YouTube
@@ -187,7 +230,8 @@ object Online {
 
     /**
      * Swaps a YouTube / SoundCloud page URL for a playable audio stream.
-     * Uses cached stream -> InnerTube ANDROID_VR -> InnerTube IOS -> NewPipeExtractor fallback.
+     * Uses cached stream -> InnerTube (ANDROID_VR -> IOS -> TVHTML5_SIMPLY_EMBEDDED_PLAYER) /
+     * direct SoundCloud -> NewPipeExtractor fallback.
      */
     fun resolve(item: MediaItem, forceFallback: Boolean = false): MediaItem {
         val pageUrl = item.localConfiguration?.uri?.toString() ?: throw IOException("No song link")
@@ -198,8 +242,7 @@ object Online {
             }
         }
 
-        val videoId = if (!useFallback) extractYoutubeVideoId(pageUrl) else null
-        val resolved = (if (videoId != null) resolveViaInnertube(videoId) else null)
+        val resolved = (if (!useFallback) resolveFastOnly(pageUrl) else null)
             ?: resolveViaNewPipe(pageUrl)
 
         cacheStream(pageUrl, resolved)
@@ -244,6 +287,125 @@ object Online {
     fun prewarm(pageUrl: String) {
         if (getCachedPage(pageUrl) != null) return
         runCatching { resolve(MediaItem.fromUri(pageUrl)) }
+    }
+
+    /**
+     * Speculative fast-only pre-resolve: tries InnerTube or direct SoundCloud ONLY.
+     * Never invokes NewPipeExtractor and only updates Online's in-memory caches.
+     */
+    fun prewarmFastOnly(pageUrl: String): Boolean {
+        if (getCachedPage(pageUrl) != null) return true
+        if (isPreferFallback(pageUrl)) return false
+        val resolved = runCatching { resolveFastOnly(pageUrl) }.getOrNull() ?: return false
+        cacheStream(pageUrl, resolved)
+        return true
+    }
+
+    fun innertubePlayerClients(): List<InnertubeClient> = listOf(
+        InnertubeClient("ANDROID_VR", ANDROID_VR_CLIENT_VERSION, ANDROID_VR_USER_AGENT),
+        InnertubeClient("IOS", IOS_CLIENT_VERSION, IOS_USER_AGENT),
+        InnertubeClient(
+            "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            TV_EMBEDDED_CLIENT_VERSION,
+            TV_EMBEDDED_USER_AGENT,
+            thirdPartyEmbedUrl = TV_EMBEDDED_URL,
+        ),
+    )
+
+    fun buildInnertubePlayerBody(client: InnertubeClient, videoId: String): String {
+        val context = JSONObject().put(
+            "client",
+            JSONObject()
+                .put("clientName", client.clientName)
+                .put("clientVersion", client.clientVersion)
+        )
+        client.thirdPartyEmbedUrl?.let { embedUrl ->
+            context.put("thirdParty", JSONObject().put("embedUrl", embedUrl))
+        }
+        return JSONObject()
+            .put("context", context)
+            .put("videoId", videoId)
+            .toString()
+    }
+
+    fun isSoundCloudTrackUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host != "soundcloud.com" && host != "www.soundcloud.com" && host != "m.soundcloud.com") {
+            return false
+        }
+        val segments = uri.pathSegments.filter { it.isNotBlank() }
+        if (segments.size != 2) return false
+        if (segments[0].lowercase() in SOUNDCLOUD_RESERVED_FIRST) return false
+        if (segments[1].lowercase() in SOUNDCLOUD_RESERVED_SECOND) return false
+        return true
+    }
+
+    fun extractSoundCloudScriptUrls(html: String, maxUrls: Int = SOUNDCLOUD_MAX_SCRIPTS): List<String> {
+        if (maxUrls <= 0 || html.isEmpty()) return emptyList()
+        return SOUNDCLOUD_SCRIPT_REGEX.findAll(html)
+            .map { it.groupValues[1] }
+            .distinct()
+            .toList()
+            .takeLast(maxUrls)
+    }
+
+    fun extractSoundCloudClientId(js: String): String? {
+        if (js.isEmpty()) return null
+        return SOUNDCLOUD_CLIENT_ID_REGEX.find(js)?.groupValues?.getOrNull(1)
+    }
+
+    fun selectSoundCloudTranscoding(resolveJson: String): SoundCloudTranscoding? {
+        val root = runCatching { JSONObject(resolveJson) }.getOrNull() ?: return null
+        val durationMs = root.optLong("duration", 0L).takeIf { it > 0L }
+            ?: root.optLong("full_duration", 0L).takeIf { it > 0L }
+        val durationSec = durationMs?.div(1000L)?.toInt()?.takeIf { it > 0 }
+        val transcodings = root.optJSONObject("media")?.optJSONArray("transcodings") ?: return null
+
+        var best: SoundCloudTranscoding? = null
+        var bestScore = Int.MIN_VALUE
+        for (i in 0 until transcodings.length()) {
+            val obj = transcodings.optJSONObject(i) ?: continue
+            val url = obj.optString("url").trim()
+            if (url.isBlank() || (!url.startsWith("https://") && !url.startsWith("http://"))) continue
+            val format = obj.optJSONObject("format")
+            val protocol = format?.optString("protocol")?.lowercase().orEmpty()
+            val mime = format?.optString("mime_type")?.lowercase().orEmpty()
+            val isProgressive = protocol == "progressive"
+            val isHls = protocol == "hls"
+            if (!isProgressive && !isHls) continue
+
+            val isMpeg = mime.contains("audio/mpeg") || mime.contains("mp3")
+            val isPreview = url.contains("/preview/") || obj.optBoolean("snipped", false)
+            val score = (if (isProgressive) 100 else 0) +
+                (if (isMpeg) 20 else 0) +
+                (if (!isPreview) 10 else 0)
+            if (score > bestScore) {
+                bestScore = score
+                best = SoundCloudTranscoding(
+                    url = url,
+                    isHls = isHls,
+                    mimeType = if (isHls) MimeTypes.APPLICATION_M3U8 else "audio/mpeg",
+                    durationSec = durationSec,
+                )
+            }
+        }
+        return best
+    }
+
+    fun parseSoundCloudStreamUrlJson(json: String): String? {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
+        return root.optString("url").trim().takeIf { it.startsWith("https://") || it.startsWith("http://") }
+    }
+
+    internal fun clearSoundCloudClientId() {
+        synchronized(soundCloudClientIdLock) {
+            cachedSoundCloudClientId = null
+        }
     }
 
     fun extractYoutubeVideoId(url: String): String? {
@@ -491,29 +653,102 @@ object Online {
         return Results(tracks = tracks, continuationToken = nextToken)
     }
 
+    private fun resolveFastOnly(pageUrl: String): ResolvedStream? {
+        val videoId = extractYoutubeVideoId(pageUrl)
+        if (videoId != null) return resolveViaInnertube(videoId)
+        if (isSoundCloudTrackUrl(pageUrl)) return resolveViaSoundCloud(pageUrl)
+        return null
+    }
+
     private fun resolveViaInnertube(videoId: String): ResolvedStream? {
-        val clients = listOf(
-            Triple("ANDROID_VR", ANDROID_VR_CLIENT_VERSION, ANDROID_VR_USER_AGENT),
-            Triple("IOS", IOS_CLIENT_VERSION, IOS_USER_AGENT),
-        )
-        for ((clientName, clientVersion, userAgent) in clients) {
-            val body = JSONObject()
-                .put(
-                    "context",
-                    JSONObject().put(
-                        "client",
-                        JSONObject()
-                            .put("clientName", clientName)
-                            .put("clientVersion", clientVersion)
-                    )
-                )
-                .put("videoId", videoId)
-                .toString()
-            val json = postInnertube(INNERTUBE_PLAYER_URL, body, userAgent) ?: continue
-            val parsed = parseInnertubePlayerJson(json, userAgent)
+        for (client in innertubePlayerClients()) {
+            val body = buildInnertubePlayerBody(client, videoId)
+            val json = postInnertube(INNERTUBE_PLAYER_URL, body, client.userAgent) ?: continue
+            val parsed = parseInnertubePlayerJson(json, client.userAgent)
             if (parsed != null) return parsed
         }
         return null
+    }
+
+    private fun resolveViaSoundCloud(pageUrl: String): ResolvedStream? {
+        val cleanUrl = pageUrl.trim().substringBefore('#')
+        var usedCachedId = synchronized(soundCloudClientIdLock) { cachedSoundCloudClientId != null }
+        var clientId = getOrDiscoverSoundCloudClientId() ?: return null
+
+        val encodedUrl = URLEncoder.encode(cleanUrl, Charsets.UTF_8.name())
+        var resolveResp = getHttp("$SOUNDCLOUD_RESOLVE_URL?url=$encodedUrl&client_id=$clientId", WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES)
+        if (resolveResp == null) return null
+        if (resolveResp.first == 401 || resolveResp.first == 403) {
+            clearSoundCloudClientId()
+            if (!usedCachedId) return null
+            usedCachedId = false
+            clientId = getOrDiscoverSoundCloudClientId() ?: return null
+            resolveResp = getHttp("$SOUNDCLOUD_RESOLVE_URL?url=$encodedUrl&client_id=$clientId", WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES)
+                ?: return null
+            if (resolveResp.first == 401 || resolveResp.first == 403) {
+                clearSoundCloudClientId()
+                return null
+            }
+        }
+        if (resolveResp.first !in 200..299) return null
+
+        val transcoding = selectSoundCloudTranscoding(resolveResp.second) ?: return null
+        val sep = if (transcoding.url.contains('?')) '&' else '?'
+        val streamResp = getHttp("${transcoding.url}${sep}client_id=$clientId", WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES)
+            ?: return null
+        if (streamResp.first == 401 || streamResp.first == 403) {
+            clearSoundCloudClientId()
+            return null
+        }
+        if (streamResp.first !in 200..299) return null
+
+        val streamUrl = parseSoundCloudStreamUrlJson(streamResp.second) ?: return null
+        return ResolvedStream(
+            url = streamUrl,
+            userAgent = WEB_USER_AGENT,
+            referer = SOUNDCLOUD_HOME_URL,
+            fromInnertube = false,
+            mimeType = transcoding.mimeType,
+            durationSec = transcoding.durationSec,
+        )
+    }
+
+    private fun getOrDiscoverSoundCloudClientId(): String? {
+        synchronized(soundCloudClientIdLock) {
+            cachedSoundCloudClientId?.let { return it }
+            val homeResp = getHttp(SOUNDCLOUD_HOME_URL, WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: return null
+            if (homeResp.first !in 200..299) return null
+            val scripts = extractSoundCloudScriptUrls(homeResp.second, SOUNDCLOUD_MAX_SCRIPTS)
+            for (scriptUrl in scripts.asReversed()) {
+                val jsResp = getHttp(scriptUrl, WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: continue
+                if (jsResp.first !in 200..299) continue
+                val found = extractSoundCloudClientId(jsResp.second)
+                if (found != null) {
+                    cachedSoundCloudClientId = found
+                    return found
+                }
+            }
+            return null
+        }
+    }
+
+    private fun getHttp(url: String, userAgent: String, maxBytes: Int): Pair<Int, String>? {
+        val connection = runCatching { URL(url).openConnection() as HttpURLConnection }.getOrNull() ?: return null
+        return try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = SOUNDCLOUD_CONNECT_TIMEOUT_MS
+            connection.readTimeout = SOUNDCLOUD_READ_TIMEOUT_MS
+            connection.instanceFollowRedirects = true
+            connection.setRequestProperty("User-Agent", userAgent)
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else null
+            val body = stream?.let { readCapped(it, maxBytes) }.orEmpty()
+            code to body
+        } catch (_: IOException) {
+            null
+        } finally {
+            connection.disconnect()
+        }
     }
 
     private fun resolveViaNewPipe(pageUrl: String): ResolvedStream {
@@ -596,6 +831,10 @@ object Online {
             }
             return entry.stream
         }
+    }
+
+    private fun isPreferFallback(pageUrl: String): Boolean = synchronized(cacheLock) {
+        pageUrl in preferFallbackPages
     }
 
     private fun consumePreferFallback(pageUrl: String): Boolean = synchronized(cacheLock) {

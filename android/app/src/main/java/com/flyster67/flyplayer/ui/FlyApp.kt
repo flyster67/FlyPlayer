@@ -709,9 +709,9 @@ private fun TrackList(vm: PlayerViewModel, tracks: List<Track>, actions: Library
                 isPlaying = vm.currentId == track.id,
                 isFavorite = vm.isFavorite(track),
                 onPlay = { vm.play(tracks, index) },
-                onLongPress = { actions.onPick(track) },
+                onLongPress = { vm.prewarmTrack(track); actions.onPick(track) },
                 onFavorite = { vm.toggleFavorite(track) },
-                onQueue = { vm.queueNext(track) },
+                onQueue = { vm.prewarmTrack(track); vm.queueNext(track) },
                 onEdit = if (track.isLocal) { { actions.onEdit(track) } } else null,
             )
         }
@@ -811,11 +811,11 @@ private fun PlaylistCards(vm: PlayerViewModel, matches: (Track) -> Boolean, acti
                             isPlaying = vm.currentId == track.id,
                             isFavorite = vm.isFavorite(track),
                             onPlay = { vm.play(shown, index) },
-                            onLongPress = { actions.onPick(track) },
+                            onLongPress = { vm.prewarmTrack(track); actions.onPick(track) },
                             onFavorite = { vm.toggleFavorite(track) },
                             onRemove = { vm.removeFromPlaylist(playlist, track) },
                             height = 54.dp,
-                            onQueue = { vm.queueNext(track) },
+                            onQueue = { vm.prewarmTrack(track); vm.queueNext(track) },
                             onEdit = if (track.isLocal) { { actions.onEdit(track) } } else null,
                         )
                     }
@@ -901,6 +901,9 @@ private fun MiniPlayer(vm: PlayerViewModel, art: ImageBitmap?, onExpand: () -> U
             Column(Modifier.weight(1f).padding(start = 2.dp)) {
                 Text(vm.metadata.title?.toString().orEmpty(), color = Color.White, fontFamily = theme.fontFamily, fontSize = 13.sp.scaled(theme.fontScale), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(vm.metadata.artist?.toString().orEmpty(), color = theme.border.a(0.66f), fontFamily = theme.fontFamily, fontSize = 11.5.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (vm.isBuffering) {
+                    Text("Buffering...", color = theme.accent.a(0.85f), fontFamily = theme.fontFamily, fontSize = 10.sp.scaled(theme.fontScale), maxLines = 1)
+                }
             }
             PlayButton(vm, size = 42)
             GlassButton(onClick = { vm.next() }, modifier = Modifier.size(38.dp), shape = CircleShape, contentDescription = "Next") {
@@ -995,6 +998,9 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
                 textAlign = if (isRtlText(artist)) TextAlign.Right else TextAlign.Center,
                 style = TextStyle(textDirection = if (isRtlText(artist)) TextDirection.Rtl else TextDirection.Ltr), modifier = Modifier.fillMaxWidth(),
             )
+            if (vm.isBuffering) {
+                Text("Buffering...", color = theme.accent.a(0.85f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale), maxLines = 1)
+            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
