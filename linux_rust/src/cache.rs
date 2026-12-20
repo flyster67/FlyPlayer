@@ -39,6 +39,8 @@ pub struct CachedTrack {
     pub stream_referer: Option<String>,
     #[serde(default)]
     pub stream_duration_secs: Option<u64>,
+    #[serde(default)]
+    pub container_fmt: Option<String>,
 }
 
 impl CachedTrack {
@@ -144,6 +146,7 @@ impl TrackCache {
             stream_user_agent: None,
             stream_referer: None,
             stream_duration_secs: None,
+            container_fmt: None,
         });
         self.entries.last_mut().expect("just pushed")
     }
@@ -201,7 +204,17 @@ impl TrackCache {
         entry.stream_user_agent = stream.user_agent;
         entry.stream_referer = stream.referer;
         entry.stream_duration_secs = stream.duration_secs;
+        entry.container_fmt = stream.container_fmt;
         entry.stream_expires_ts = now.saturating_add(ttl_secs);
+    }
+
+    pub fn set_speculative_stream(
+        &mut self,
+        track: &Track,
+        stream: crate::search::ResolvedStream,
+        ttl_secs: u64,
+    ) {
+        self.set_resolved_stream(track, stream, ttl_secs);
     }
 
     pub fn get_fresh_resolved_stream(
@@ -217,6 +230,7 @@ impl TrackCache {
             user_agent: entry.stream_user_agent.clone(),
             referer: entry.stream_referer.clone(),
             duration_secs: entry.stream_duration_secs,
+            container_fmt: entry.container_fmt.clone(),
         })
     }
 
@@ -228,6 +242,7 @@ impl TrackCache {
                 entry.stream_user_agent = None;
                 entry.stream_referer = None;
                 entry.stream_duration_secs = None;
+                entry.container_fmt = None;
             }
         }
     }
@@ -307,6 +322,25 @@ pub fn is_remote_stream_track(track: &Track) -> bool {
         && (track.url.starts_with("http://") || track.url.starts_with("https://"))
 }
 
+/// Returns the next track to play on TrackFinished (Up-Next -> Shuffle -> RepeatMode),
+/// including local tracks and tracks with already-cached stream URLs.
+pub fn peek_next_playback_track<'a>(
+    up_next: &'a [Track],
+    queue: &'a [Track],
+    shuffle: &ShuffleState,
+    repeat_mode: RepeatMode,
+    playing_index: Option<usize>,
+) -> Option<&'a Track> {
+    if repeat_mode == RepeatMode::One {
+        return None;
+    }
+    up_next.first().or_else(|| {
+        shuffle
+            .peek_next_on_finish(repeat_mode, playing_index, queue.len())
+            .and_then(|idx| queue.get(idx))
+    })
+}
+
 /// Selects the next stream track to pre-warm (Up-Next -> Shuffle -> RepeatMode),
 /// skipping Local tracks and tracks that already have a fresh stream URL.
 pub fn select_next_prewarm_track<'a>(
@@ -317,14 +351,8 @@ pub fn select_next_prewarm_track<'a>(
     playing_index: Option<usize>,
     cache: &TrackCache,
 ) -> Option<&'a Track> {
-    if repeat_mode == RepeatMode::One {
-        return None;
-    }
-    let candidate = up_next.first().or_else(|| {
-        shuffle
-            .peek_next_on_finish(repeat_mode, playing_index, queue.len())
-            .and_then(|idx| queue.get(idx))
-    })?;
+    let candidate =
+        peek_next_playback_track(up_next, queue, shuffle, repeat_mode, playing_index)?;
     if !is_remote_stream_track(candidate) || cache.get_fresh_resolved_stream(candidate).is_some() {
         return None;
     }
@@ -334,6 +362,7 @@ pub fn select_next_prewarm_track<'a>(
 /// Single-slot, generation-cancelled background stream URL pre-warmer.
 pub struct PrewarmManager {
     gen: Arc<AtomicU64>,
+    speculative_gen: Arc<AtomicU64>,
     active_pid: Arc<Mutex<Option<u32>>>,
 }
 
@@ -353,17 +382,30 @@ impl PrewarmManager {
     pub fn new() -> Self {
         Self {
             gen: Arc::new(AtomicU64::new(0)),
+            speculative_gen: Arc::new(AtomicU64::new(0)),
             active_pid: Arc::new(Mutex::new(None)),
         }
     }
 
+    pub fn cancel_speculative(&self) {
+        self.speculative_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn cancel(&self) {
         self.gen.fetch_add(1, Ordering::SeqCst);
+        self.speculative_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.active_pid.lock() {
             if let Some(pid) = guard.take() {
                 kill_prewarm_pid(pid);
             }
         }
+    }
+
+    pub fn schedule_speculative<F>(&self, _tracks: Vec<Track>, _on_resolved: F)
+    where
+        F: Fn(Track, crate::search::ResolvedStream) + Send + Sync + 'static,
+    {
+        self.cancel_speculative();
     }
 
     pub fn schedule_resolved<F>(&self, track: Track, on_resolved: F)
@@ -462,6 +504,7 @@ mod tests {
             stream_user_agent: None,
             stream_referer: None,
             stream_duration_secs: None,
+            container_fmt: None,
         }
     }
 
@@ -500,6 +543,7 @@ mod tests {
             user_agent: Some("Player UA".into()),
             referer: Some("https://youtube.com/".into()),
             duration_secs: Some(213),
+            container_fmt: None,
         };
         let mut cache = TrackCache::new_in_dir(dir.clone());
         cache.set_resolved_stream(&song, stream.clone(), 3600);
@@ -576,6 +620,7 @@ mod tests {
                     user_agent: Some("UA".into()),
                     referer: Some("https://youtube.com/".into()),
                     duration_secs: Some(60),
+                    container_fmt: None,
                 },
                 3600,
             );

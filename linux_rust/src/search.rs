@@ -31,6 +31,7 @@ pub struct ResolvedStream {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub duration_secs: Option<u64>,
+    pub container_fmt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1575,6 +1576,7 @@ pub fn parse_innertube_player_stream(bytes: &[u8], user_agent: &str) -> Option<R
         user_agent: stream_header_value(user_agent),
         referer: Some("https://www.youtube.com/".to_string()),
         duration_secs,
+        container_fmt: None,
     })
 }
 
@@ -1679,6 +1681,7 @@ pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
             .ok()
             .filter(|d| d.is_finite() && *d >= 0.0)
             .map(|d| d.round() as u64),
+        container_fmt: None,
     })
 }
 
@@ -1730,6 +1733,22 @@ pub(crate) fn resolve_stream_via_ytdlp_with_generation(
         });
     crate::types::trim_allocator();
     result
+}
+
+/// Pure-Rust fast stream resolution (YouTube InnerTube / direct SoundCloud).
+/// Never spawns subprocesses (`yt-dlp`), safe for speculative pre-resolve.
+pub fn try_resolve_fast_only(
+    url: &str,
+    generation: Option<(&AtomicU64, u64)>,
+) -> Option<ResolvedStream> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(video_id) = extract_youtube_video_id(trimmed) {
+        return try_resolve_youtube_innertube(&video_id, generation);
+    }
+    None
 }
 
 pub(crate) fn resolve_stream_with_generation(
@@ -1921,6 +1940,7 @@ mod tests {
                 user_agent: Some("Test UA".into()),
                 referer: Some("https://youtube.com/".into()),
                 duration_secs: Some(214),
+                container_fmt: None,
             }
         );
     }
@@ -1932,6 +1952,7 @@ mod tests {
             user_agent: Some("Test UA".into()),
             referer: None,
             duration_secs: Some(12),
+            container_fmt: None,
         };
         assert_eq!(
             parse_ytdlp_print_line("12.4\tTest UA\thttp://stream.test/audio"),
@@ -2015,6 +2036,7 @@ mod tests {
                 user_agent: Some("Player UA".into()),
                 referer: Some("https://www.youtube.com/".into()),
                 duration_secs: Some(214),
+                container_fmt: None,
             })
         );
     }
