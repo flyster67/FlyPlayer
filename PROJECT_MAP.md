@@ -1,6 +1,6 @@
 # FlyPlayer — Project Map
 
-> **FlyPlayer v1.3.1** · Desktop 1.3.1 · Android 1.3.1 (`versionCode 4`) · Updated 2026-12-13
+> **FlyPlayer v1.3.2** · Desktop 1.3.2 · Android 1.3.2 (`versionCode 5`) · Updated 2026-12-20
 
 ---
 
@@ -18,11 +18,11 @@
 | **Legacy backup** | `linux_baseline/` | **DO NOT EDIT.** Qt6/C++ reference. No build targets. |
 | **Benchmark script** | `measure_runs.py` | Python 3. 3 runs × 10 samples/sec, reports S3/S10/VmHWM medians. |
 
-### v1.3.1 Desktop Metrics
+### v1.3.2 Desktop Metrics
 
-- `cargo test` reported 342 passed, 0 failed, 0 warnings. `make -B -C linux` completed with 0 warnings and the same 5 `DT_NEEDED` entries as v1.3.0.
-- Across three runs per version with clean XDG directories in isolated headless Sway/Pixman at 1020×660, median S10 RSS was **27,380 kB** for v1.3.1 vs **27,504 kB** for v1.3.0.
-- v1.3.1 mapped one font (`Cantarell-VF.otf`) and averaged **0.00%** idle CPU over seconds 3–10.
+- `cargo test` reported 360 passed, 0 failed, 0 warnings. `make -B -C linux` completed with 0 warnings and the same 5 `DT_NEEDED` entries as v1.3.0.
+- Across three runs with clean XDG directories in isolated headless Sway/Pixman at 1020×660, median S3/S10/VmHWM RSS was **27,224 kB (26.59 MB)** for v1.3.2 vs **27,380 kB** for v1.3.1 (-156 kB).
+- Hardened subprocess pipe/cancel handling, filtered playlist indexing, cache/art invalidation, streaming TikTok/Spotify/HTML I/O, bounded `art_cache`, and Android memory/lifecycle parity without changing user-facing behavior.
 
 ### Historical Metrics through v1.3.0 (do not re-run)
 
@@ -40,7 +40,7 @@
 
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
-| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.3.1`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` softbuffer. `[profile.dev] debug = 0`; Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.3.2`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` softbuffer. `[profile.dev] debug = 0`; Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
 | `linux_rust/build.rs` | Compiles `vendor/miniaudio/miniaudio_shim.c` into static `miniaudio_shim` (`cc`/`ar` on Unix, `cl.exe`/`lib.exe` on Windows MSVC; zero Cargo crates) and `ui/app.slint`. On Windows only, runs MSVC `rc.exe` on `assets/flyplayer.rc` into `OUT_DIR/flyplayer.res`. | — | Build time only; zero `libmpv` linkage. |
 | `linux_rust/src/main.rs` | App entry point. Creates `AppState`, wires all Slint callbacks, runs event loop, handles Up-Next queue, next-track pre-warming, Save to Local, Synced Lyrics drawer, GP1 QR modal, and Mini glass mode. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread` for search/local-scan/prefetch/prewarm/download/lyrics. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/types.rs` | Shared domain types, zero-crate shuffle engine, Up-Next queue, playlist sort/filter helpers, and allocator trimming. | `SourceMode`, `RepeatMode`, `ShuffleState` (`peek_next_on_finish`), `UpNextQueue`, `PlaylistSortMode`, `sort_tracks()`, `matches_filter()`, `Track`, `Playlist`, `format_duration()`, `trim_allocator()` | `trim_allocator()` calls Linux `libc::malloc_trim(0)` to release unused allocator memory after transient work; no-op on other platforms. Domain types perform no I/O. |
@@ -81,7 +81,7 @@
 | `scripts/update.ps1` | Windows updater for an existing installation. | `-WaitPid`, `-InstallDir`, `-Relaunch` | Downloads and stages the latest release, replaces app files, preserves existing `config.config`, updates `version.txt`, and optionally relaunches. |
 | `scripts/Update-FlyPlayer.bat` | Windows manual update entry point. | Double-click from the installation folder | Runs adjacent `update.ps1` with `-Relaunch`. |
 | `scripts/update.sh` | Linux source-checkout updater. | `./scripts/update.sh` | Runs `git pull --ff-only` and `make -B -C linux` from the repository root. |
-| `android/` | Kotlin + Jetpack Compose + Media3 1.5.1 + NewPipeExtractor v0.27.1 + ZXing + CameraX Android port (`versionCode 4`, `versionName 1.3.1`; originally contributed by [@idanknafo](https://github.com/idanknafo)). | `data/` (`Online.kt`, `RtlText.kt`, `ShareCode.kt`, `ImportText.kt`, `QrCodec.kt`, `Lyrics.kt`, `Stats.kt`, `Library.kt`, `SpotifyPort.kt`), `playback/` (`PlaybackService.kt`, `PlaybackQueue.kt`, `ResolvingMediaSource.kt`), `ui/` (`FlyApp.kt`, `Glass.kt`, `PlayerViewModel.kt`, `QrScannerModal.kt`), `test/` (`ParityUnitTest.kt`, `HomeAndSettingsTest.kt`, `ScreenshotTest.kt`, `OnlineLiveTest.kt`) | Home screen + Keep Legacy Screen toggle, Settings sheet (`displayName`, presets, font, scale, compact density), InnerTube search/`ANDROID_VR`→`IOS`, 403 recovery, pre-warm, shuffle, Up-Next, LRCLIB lyrics, `GP1:` + QR/CameraX, Mini-Wrapped `stats.json`, lazy local metadata, RTL. `.gitignore` excludes build/APKs/keystores. |
+| `android/` | Kotlin + Jetpack Compose + Media3 1.5.1 + NewPipeExtractor v0.27.1 + ZXing + CameraX Android port (`versionCode 5`, `versionName 1.3.2`; originally contributed by [@idanknafo](https://github.com/idanknafo)). | `data/` (`Online.kt`, `RtlText.kt`, `ShareCode.kt`, `ImportText.kt`, `QrCodec.kt`, `Lyrics.kt`, `Stats.kt`, `Library.kt`, `SpotifyPort.kt`), `playback/` (`PlaybackService.kt`, `PlaybackQueue.kt`, `ResolvingMediaSource.kt`), `ui/` (`FlyApp.kt`, `Glass.kt`, `PlayerViewModel.kt`, `QrScannerModal.kt`), `test/` (`ParityUnitTest.kt`, `HomeAndSettingsTest.kt`, `ScreenshotTest.kt`, `OnlineLiveTest.kt`) | Home screen + Keep Legacy Screen toggle, Settings sheet (`displayName`, presets, font, scale, compact density), InnerTube search/`ANDROID_VR`→`IOS`, 403 recovery, pre-warm, shuffle, Up-Next, LRCLIB lyrics, `GP1:` + QR/CameraX, Mini-Wrapped `stats.json`, lazy local metadata, RTL. `.gitignore` excludes build/APKs/keystores. |
 | `measure_runs.py` | RAM benchmark harness. | `run_single()`, `main()` | Spawns binary, samples `/proc/{pid}/status` (VmRSS/VmHWM) every 1s for 10s, 3 runs, reports medians. |
 
 ---
