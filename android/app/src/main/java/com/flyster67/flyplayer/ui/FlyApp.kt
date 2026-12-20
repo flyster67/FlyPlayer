@@ -68,7 +68,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -242,9 +241,10 @@ fun FlyApp(vm: PlayerViewModel) {
     // Now-playing art: embedded bytes for local files, artwork URL for YouTube/SoundCloud.
     val artBytes = vm.metadata.artworkData
     val artKey = remember(artBytes) { artBytes?.let { it.size to it.contentHashCode() } }
-    val embeddedArt by produceState<ImageBitmap?>(initialValue = null, key1 = artKey) {
+    var embeddedArt by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(artKey) {
         val bytes = artBytes
-        value = if (bytes == null) {
+        embeddedArt = if (bytes == null) {
             null
         } else {
             withContext(Dispatchers.Default) { decodeArt(bytes)?.asImageBitmap() }
