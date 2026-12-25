@@ -28,11 +28,13 @@ import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /** The two streaming tabs, matching desktop SourceMode YouTube / SoundCloud. */
@@ -84,6 +86,7 @@ object Online {
     private const val INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
     private const val INNERTUBE_BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
     private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    private const val INNERTUBE_NEXT_URL = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
     private const val INNERTUBE_VIDEOS_TAB_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
     private const val INNERTUBE_CONNECT_TIMEOUT_MS = 4_000
     private const val INNERTUBE_READ_TIMEOUT_MS = 5_000
@@ -152,9 +155,59 @@ object Online {
             size > CACHE_MAX_ENTRIES
     }
     private val preferFallbackPages = LinkedHashSet<String>()
+    private val lastWorkingYtClient = AtomicInteger(0)
     private val soundCloudClientIdLock = Any()
     @Volatile
     private var cachedSoundCloudClientId: String? = null
+    @Volatile
+    private var soundCloudCacheFile: File? = null
+
+    fun initCacheDir(dir: File) {
+        soundCloudCacheFile = File(dir, "sc_client_id")
+    }
+
+    internal fun lastWorkingYtClientIndex(): Int = lastWorkingYtClient.get()
+
+    internal fun setLastWorkingYtClientIndex(idx: Int) {
+        lastWorkingYtClient.set(if (idx in 0..2) idx else 0)
+    }
+
+    fun ytPlayerClientOrder(preferred: Int): List<Int> {
+        val start = if (preferred in 0..2) preferred else 0
+        return listOf(start, (start + 1) % 3, (start + 2) % 3)
+    }
+
+    fun innertubePlayerClientsOrdered(): List<InnertubeClient> {
+        val clients = innertubePlayerClients()
+        return ytPlayerClientOrder(lastWorkingYtClient.get()).map { clients[it] }
+    }
+
+    fun saveSoundCloudClientIdToDisk(file: File, clientId: String): Boolean {
+        val trimmed = clientId.trim()
+        if (trimmed.length !in 20..40 || !trimmed.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' }) {
+            return false
+        }
+        return runCatching {
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(trimmed, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(trimmed, Charsets.UTF_8)
+                tmp.delete()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    fun loadSoundCloudClientIdFromDisk(file: File): String? = runCatching {
+        if (!file.exists()) return@runCatching null
+        val trimmed = file.readText(Charsets.UTF_8).trim()
+        if (trimmed.length in 20..40 && trimmed.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' }) {
+            trimmed
+        } else {
+            null
+        }
+    }.getOrNull()
 
     private fun service(source: OnlineSource): StreamingService = when (source) {
         OnlineSource.YouTube -> ServiceList.YouTube
@@ -668,6 +721,88 @@ object Online {
         synchronized(soundCloudClientIdLock) {
             cachedSoundCloudClientId = null
         }
+        runCatching { soundCloudCacheFile?.delete() }
+    }
+
+    fun parseInnertubeNextJson(
+        json: String,
+        currentVideoId: String,
+        playedIds: Set<String> = emptySet(),
+        maxTracks: Int = 20,
+    ): List<Track> {
+        if (maxTracks <= 0 || json.isBlank()) return emptyList()
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val tracks = mutableListOf<Track>()
+        val seenIds = HashSet<String>()
+        if (currentVideoId.isNotBlank()) seenIds.add(currentVideoId)
+        playedIds.forEach { if (it.isNotBlank()) seenIds.add(it) }
+        collectNextVideos(root, tracks, seenIds, maxTracks, depth = 0)
+        return tracks
+    }
+
+    private fun collectNextVideos(
+        node: Any?,
+        out: MutableList<Track>,
+        seenIds: MutableSet<String>,
+        maxTracks: Int,
+        depth: Int,
+    ) {
+        if (node == null || depth > 24 || out.size >= maxTracks) return
+        when (node) {
+            is JSONObject -> {
+                val videoObj = node.optJSONObject("playlistPanelVideoRenderer")
+                    ?: node.optJSONObject("compactVideoRenderer")
+                if (videoObj != null) {
+                    val track = parseVideoRenderer(videoObj)
+                    if (track != null && seenIds.add(track.id)) {
+                        out.add(track)
+                    }
+                    return
+                }
+                val lockupObj = node.optJSONObject("lockupViewModel")
+                if (lockupObj != null) {
+                    val track = parseLockupViewModel(lockupObj, "", null, null)
+                    if (track != null && seenIds.add(track.id)) {
+                        out.add(track)
+                    }
+                    return
+                }
+                val keys = node.keys()
+                while (keys.hasNext() && out.size < maxTracks) {
+                    collectNextVideos(node.opt(keys.next()), out, seenIds, maxTracks, depth + 1)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    if (out.size >= maxTracks) return
+                    collectNextVideos(node.opt(i), out, seenIds, maxTracks, depth + 1)
+                }
+            }
+        }
+    }
+
+    fun fetchRadioTracks(
+        videoId: String,
+        playedIds: Set<String> = emptySet(),
+        maxTracks: Int = 20,
+    ): List<Track> {
+        val trimmed = videoId.trim()
+        if (trimmed.isEmpty() || maxTracks <= 0) return emptyList()
+        val body = JSONObject()
+            .put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject()
+                        .put("clientName", "WEB")
+                        .put("clientVersion", INNERTUBE_WEB_CLIENT_VERSION)
+                )
+            )
+            .put("videoId", trimmed)
+            .put("playlistId", "RD$trimmed")
+            .toString()
+        val json = postInnertube(INNERTUBE_NEXT_URL, body, WEB_USER_AGENT) ?: return emptyList()
+        return parseInnertubeNextJson(json, trimmed, playedIds, maxTracks)
     }
 
     fun extractYoutubeVideoId(url: String): String? {
@@ -1043,11 +1178,16 @@ object Online {
     }
 
     private fun resolveViaInnertube(videoId: String): ResolvedStream? {
-        for (client in innertubePlayerClients()) {
+        val clients = innertubePlayerClients()
+        for (idx in ytPlayerClientOrder(lastWorkingYtClient.get())) {
+            val client = clients[idx]
             val body = buildInnertubePlayerBody(client, videoId)
             val json = postInnertube(INNERTUBE_PLAYER_URL, body, client.userAgent) ?: continue
             val parsed = parseInnertubePlayerJson(json, client.userAgent)
-            if (parsed != null) return parsed
+            if (parsed != null) {
+                lastWorkingYtClient.set(idx)
+                return parsed
+            }
         }
         return null
     }
@@ -1162,6 +1302,12 @@ object Online {
     private fun getOrDiscoverSoundCloudClientId(): String? {
         synchronized(soundCloudClientIdLock) {
             cachedSoundCloudClientId?.let { return it }
+            soundCloudCacheFile?.let { file ->
+                loadSoundCloudClientIdFromDisk(file)?.let { diskId ->
+                    cachedSoundCloudClientId = diskId
+                    return diskId
+                }
+            }
         }
         val homeResp = getHttp(SOUNDCLOUD_HOME_URL, WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: return null
         if (homeResp.first !in 200..299) return null
@@ -1174,6 +1320,7 @@ object Online {
                 synchronized(soundCloudClientIdLock) {
                     cachedSoundCloudClientId = found
                 }
+                soundCloudCacheFile?.let { saveSoundCloudClientIdToDisk(it, found) }
                 return found
             }
         }

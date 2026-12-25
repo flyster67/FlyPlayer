@@ -15,9 +15,12 @@ data class LyricsResult(val synced: Boolean, val lines: List<LyricLine>)
 
 object Lyrics {
     private const val LRCLIB_URL = "https://lrclib.net/api"
-    private const val USER_AGENT = "FlyPlayer/1.2.0"
+    private const val LYRICS_OVH_URL = "https://api.lyrics.ovh/v1"
+    private const val USER_AGENT = "FlyPlayer/1.6.0"
     private const val MAX_RESPONSE_BYTES = 256 * 1024
     private const val TIMEOUT_MS = 5_000
+    private const val LYRICS_OVH_TIMEOUT_MS = 4_000
+    private const val MAX_DURATION_DELTA_SECS = 8.0
 
     private val PRESENTATION_MARKERS = setOf(
         "official", "video", "audio", "lyrics", "lyric", "hd", "hq", "4k", "8k",
@@ -25,7 +28,22 @@ object Lyrics {
     )
     private val PRESENTATION_FILLERS = setOf("music", "with", "full", "version")
     private val TRAILING_SEPARATORS = listOf(" | ", " - ", " – ", " — ")
+    private val ARTIST_TITLE_SEPARATORS = listOf(" - ", " – ", " — ")
     private val BARE_SEPARATORS = setOf("|", "-", "–", "—")
+    private val GENERIC_CHANNEL_TOKENS = listOf(
+        "lyrics", "vevo", "records", "music", "topic", "official", "channel", "promo",
+    )
+    private val FEATURED_BRACKET_REGEX = Regex(
+        """[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val FEATURED_TRAILING_REGEX = Regex(
+        """\s+(?:feat\.?|ft\.?|featuring)\s+.+$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TOPIC_SUFFIX_REGEX = Regex("""\s*-\s*topic\s*$""", RegexOption.IGNORE_CASE)
+    private val VEVO_SUFFIX_REGEX = Regex("""\s*vevo\s*$""", RegexOption.IGNORE_CASE)
+    private val GENERIC_TV_REGEX = Regex("""\btv\b""", RegexOption.IGNORE_CASE)
 
     fun parseLrc(raw: String): List<LyricLine> {
         val out = mutableListOf<LyricLine>()
@@ -106,24 +124,64 @@ object Lyrics {
     }
 
     fun cleanTrackMetadata(title: String, artist: String): Pair<String, String> {
-        var cleanTitle = cleanField(title)
-        var cleanArtist = cleanField(artist)
-        if (cleanArtist.isEmpty() ||
-            cleanArtist.equals("Local", ignoreCase = true) ||
-            cleanArtist.equals("Unknown Artist", ignoreCase = true)
-        ) {
+        var cleanTitle = cleanField(stripFeatured(title))
+        var cleanArtist = cleanArtistField(artist)
+        val rawArtist = artist.trim()
+        val split = splitArtistTitle(cleanTitle)
+        if (split != null && isGenericArtist(cleanArtist, rawArtist, split.first)) {
+            cleanArtist = cleanArtistField(split.first)
+            cleanTitle = cleanField(stripFeatured(split.second))
+        } else if (isExplicitlyUnknownArtist(cleanArtist)) {
             cleanArtist = ""
-            val sep = cleanTitle.indexOf(" - ")
-            if (sep >= 0) {
-                val prefix = cleanTitle.substring(0, sep).trim()
-                val suffix = cleanTitle.substring(sep + 3).trim()
+        }
+        return cleanTitle to cleanArtist
+    }
+
+    private fun stripFeatured(raw: String): String {
+        val noBracketFeat = FEATURED_BRACKET_REGEX.replace(raw, " ")
+        return FEATURED_TRAILING_REGEX.replace(noBracketFeat, "").trim()
+    }
+
+    private fun cleanArtistField(raw: String): String {
+        var cleaned = cleanField(stripFeatured(raw))
+        cleaned = TOPIC_SUFFIX_REGEX.replace(cleaned, "").trim()
+        val withoutVevo = VEVO_SUFFIX_REGEX.replace(cleaned, "").trim()
+        if (withoutVevo.isNotEmpty() && withoutVevo.length < cleaned.length) {
+            cleaned = withoutVevo
+        }
+        return cleaned.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun isExplicitlyUnknownArtist(artist: String): Boolean =
+        artist.isEmpty() ||
+            artist.equals("Local", ignoreCase = true) ||
+            artist.equals("Unknown Artist", ignoreCase = true) ||
+            artist.equals("Various Artists", ignoreCase = true)
+
+    private fun isGenericArtist(cleanArtist: String, rawArtist: String, titlePrefix: String): Boolean {
+        if (isExplicitlyUnknownArtist(cleanArtist)) return true
+        val lowerRaw = rawArtist.lowercase()
+        val lowerClean = cleanArtist.lowercase()
+        val lowerPrefix = titlePrefix.trim().lowercase()
+        val matchesPrefix = lowerPrefix.isNotEmpty() &&
+            (lowerClean == lowerPrefix || lowerClean.startsWith(lowerPrefix) || lowerPrefix.startsWith(lowerClean))
+        if (matchesPrefix) return false
+        return GENERIC_CHANNEL_TOKENS.any { lowerRaw.contains(it) || lowerClean.contains(it) } ||
+            GENERIC_TV_REGEX.containsMatchIn(rawArtist)
+    }
+
+    private fun splitArtistTitle(title: String): Pair<String, String>? {
+        for (sep in ARTIST_TITLE_SEPARATORS) {
+            val idx = title.indexOf(sep)
+            if (idx >= 0) {
+                val prefix = title.substring(0, idx).trim()
+                val suffix = title.substring(idx + sep.length).trim()
                 if (prefix.isNotEmpty() && suffix.isNotEmpty()) {
-                    cleanArtist = prefix
-                    cleanTitle = suffix
+                    return prefix to suffix
                 }
             }
         }
-        return cleanTitle to cleanArtist
+        return null
     }
 
     private fun isPresentationTag(tag: String): Boolean {
@@ -218,18 +276,48 @@ object Lyrics {
         }
         request("$LRCLIB_URL/get?$getParams", durationSec)?.let { return it }
 
+        val query = listOf(cleanArtist, cleanTitle).filter { it.isNotEmpty() }.joinToString(" ")
+        request("$LRCLIB_URL/search?q=${enc(query)}", durationSec)?.let { return it }
+
         val searchParams = buildString {
             append("track_name=").append(enc(cleanTitle))
             if (cleanArtist.isNotEmpty()) append("&artist_name=").append(enc(cleanArtist))
         }
-        return request("$LRCLIB_URL/search?$searchParams", durationSec)
+        request("$LRCLIB_URL/search?$searchParams", durationSec)?.let { return it }
+
+        if (cleanArtist.isNotEmpty()) {
+            return fetchLyricsOvh(cleanArtist, cleanTitle)
+        }
+        return null
     }
 
-    private fun request(urlString: String, durationSec: Int): LyricsResult? = runCatching {
+    fun selectBestLrclibMatch(body: String, durationSec: Int): LyricsResult? = parseResponse(body, durationSec)
+
+    fun parseLyricsOvhResponse(body: String): LyricsResult? = runCatching {
+        val obj = JSONObject(body)
+        val raw = obj.optString("lyrics", "")
+        if (raw.isBlank()) return@runCatching null
+        val lines = parsePlainLyrics(raw)
+        if (lines.isEmpty()) null else LyricsResult(synced = false, lines = lines)
+    }.getOrNull()
+
+    private fun fetchLyricsOvh(artist: String, title: String): LyricsResult? {
+        val pathEnc = { s: String -> URLEncoder.encode(s, Charsets.UTF_8.name()).replace("+", "%20") }
+        val url = "$LYRICS_OVH_URL/${pathEnc(artist)}/${pathEnc(title)}"
+        val body = httpGet(url, LYRICS_OVH_TIMEOUT_MS) ?: return null
+        return parseLyricsOvhResponse(body)
+    }
+
+    private fun request(urlString: String, durationSec: Int): LyricsResult? {
+        val body = httpGet(urlString, TIMEOUT_MS) ?: return null
+        return parseResponse(body, durationSec)
+    }
+
+    private fun httpGet(urlString: String, timeoutMs: Int): String? = runCatching {
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = TIMEOUT_MS
-            readTimeout = TIMEOUT_MS
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
             setRequestProperty("User-Agent", USER_AGENT)
             setRequestProperty("Accept", "application/json")
         }
@@ -250,7 +338,7 @@ object Lyrics {
                 }
                 out.toByteArray()
             }
-            parseResponse(String(bytes, Charsets.UTF_8), durationSec)
+            String(bytes, Charsets.UTF_8)
         } finally {
             conn.disconnect()
         }
@@ -277,21 +365,29 @@ object Lyrics {
             is JSONObject -> parseRecord(value)
             is JSONArray -> {
                 var best: LyricsResult? = null
+                var bestGoodDuration = false
                 var bestDist = Double.POSITIVE_INFINITY
                 for (i in 0 until value.length()) {
                     val record = value.optJSONObject(i) ?: continue
                     val parsed = parseRecord(record) ?: continue
                     val rawDuration = record.optDouble("duration", Double.NaN)
-                    val dist = if (durationSec > 0 && !rawDuration.isNaN() && rawDuration >= 0.0) {
+                    val dist = if (durationSec > 0 && rawDuration.isFinite() && rawDuration >= 0.0) {
                         abs(rawDuration - durationSec.toDouble())
                     } else {
                         Double.POSITIVE_INFINITY
                     }
-                    val better = best == null ||
-                        (parsed.synced && !best.synced) ||
-                        (parsed.synced == best.synced && dist < bestDist)
+                    val goodDuration = durationSec <= 0 || dist <= MAX_DURATION_DELTA_SECS
+                    val better = when {
+                        best == null -> true
+                        goodDuration && !bestGoodDuration -> true
+                        !goodDuration && bestGoodDuration -> false
+                        parsed.synced && !best.synced -> true
+                        !parsed.synced && best.synced -> false
+                        else -> dist < bestDist
+                    }
                     if (better) {
                         best = parsed
+                        bestGoodDuration = goodDuration
                         bestDist = dist
                     }
                 }

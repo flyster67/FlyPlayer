@@ -107,6 +107,9 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.Player
+import com.flyster67.flyplayer.data.DEFAULT_JAM_RELAY_URL
+import com.flyster67.flyplayer.data.Jam
+import com.flyster67.flyplayer.data.JamRole
 import com.flyster67.flyplayer.data.Playlist
 import com.flyster67.flyplayer.data.FontChoice
 import com.flyster67.flyplayer.data.FontScale
@@ -166,6 +169,8 @@ private sealed interface Modal {
     data class Lyrics(val track: Track) : Modal
     data object Stats : Modal
     data object Settings : Modal
+    data object Jam : Modal
+    data object SleepTimer : Modal
     data class TagEditor(val track: Track) : Modal
 }
 
@@ -236,6 +241,13 @@ fun FlyApp(vm: PlayerViewModel) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var modal by remember { mutableStateOf<Modal?>(null) }
 
+    LaunchedEffect(vm.jamOpenRequested) {
+        if (vm.jamOpenRequested) {
+            modal = Modal.Jam
+            vm.consumeJamOpenRequest()
+        }
+    }
+
     BackHandler(enabled = expanded && modal == null) {
         expanded = false
     }
@@ -300,6 +312,24 @@ fun FlyApp(vm: PlayerViewModel) {
                     verticalArrangement = Arrangement.spacedBy(if (dense) 6.dp else 12.dp),
                 ) {
                     CardBar("FlyPlayer") {
+                        GlassButton(
+                            onClick = { modal = Modal.Jam },
+                            active = vm.jamRole != JamRole.Idle,
+                            modifier = Modifier.height(32.dp),
+                            contentDescription = "Jam",
+                        ) {
+                            Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (vm.jamRole != JamRole.Idle) {
+                                    Box(Modifier.size(7.dp).clip(CircleShape).background(theme.accent))
+                                }
+                                Text(
+                                    if (vm.jamRole == JamRole.Host) "Host" else if (vm.jamRole == JamRole.Guest) "Live" else "Jam",
+                                    color = if (vm.jamRole != JamRole.Idle) theme.accent else Color.White,
+                                    fontFamily = theme.fontFamily,
+                                    fontSize = 12.sp.scaled(theme.fontScale),
+                                )
+                            }
+                        }
                         GlassButton(onClick = { modal = Modal.Queue }, modifier = Modifier.height(32.dp), contentDescription = "Queue") {
                             Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Icon(QueueIcon, contentDescription = null, tint = theme.accent, modifier = Modifier.size(15.dp))
@@ -330,7 +360,7 @@ fun FlyApp(vm: PlayerViewModel) {
                             LibraryCard(vm, source, settings.displayName, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(5f).fillMaxSize())
                             Box(Modifier.weight(4f).fillMaxSize().glassCard(fillAlpha = maxOf(theme.opacity * 0.50f, 0.12f))) {
                                 NowPlaying(vm, art, ambient, onAddToPlaylist = actions.onPick,
-                                    onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onCollapse = null)
+                                    onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onSleepTimer = { modal = Modal.SleepTimer }, onCollapse = null)
                             }
                         }
                     } else {
@@ -349,7 +379,7 @@ fun FlyApp(vm: PlayerViewModel) {
                     ) {
                         Box(Modifier.fillMaxSize().padding(12.dp).glassCard(fillAlpha = maxOf(theme.opacity * 0.50f, 0.12f))) {
                             NowPlaying(vm, art, ambient, onAddToPlaylist = actions.onPick,
-                                onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onCollapse = { expanded = false })
+                                onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onSleepTimer = { modal = Modal.SleepTimer }, onCollapse = { expanded = false })
                         }
                     }
                 }
@@ -583,6 +613,36 @@ private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> U
                 GlassButton(vm::resumeRecent, Modifier.height(28.dp), enabled = summary.jumpBackIn.isNotEmpty()) { GlassText("Resume", size = 10.sp) }
                 GlassButton(vm::shuffleFavorites, Modifier.height(28.dp), enabled = vm.favorites.isNotEmpty()) { GlassText("Shuffle Favs", size = 10.sp) }
                 GlassButton(onStats, Modifier.height(28.dp)) { GlassText("Wrapped", size = 10.sp) }
+            }
+        }
+        vm.savedSession?.let { session ->
+            item {
+                Row(
+                    Modifier.fillMaxWidth().glassCard(10.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Resume session",
+                            color = theme.accent,
+                            fontFamily = theme.fontFamily,
+                            fontSize = 10.sp.scaled(theme.fontScale),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "${session.track.title} • ${formatSessionPosition(session.positionSec)}",
+                            color = Color.White,
+                            fontFamily = theme.fontFamily,
+                            fontSize = 12.sp.scaled(theme.fontScale),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    GlassButton(onClick = vm::resumeSavedSession, modifier = Modifier.height(28.dp), contentDescription = "Resume session") {
+                        GlassText("Resume", theme.accent, 11.sp)
+                    }
+                }
             }
         }
         item { CardBar("Top Songs") {} }
@@ -1048,7 +1108,7 @@ private fun PlayButton(vm: PlayerViewModel, size: Int) {
 /** Desktop right glass card. [onCollapse] is null in the wide side-by-side layout. */
 @Composable
 private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, onAddToPlaylist: (Track) -> Unit,
-    onLyrics: (Track) -> Unit, onQueue: () -> Unit, onCollapse: (() -> Unit)?) {
+    onLyrics: (Track) -> Unit, onQueue: () -> Unit, onSleepTimer: () -> Unit, onCollapse: (() -> Unit)?) {
     val theme = LocalFlyTheme.current
     val position = rememberPositionMs(vm)
     var dragFraction by remember { mutableFloatStateOf(-1f) }
@@ -1136,6 +1196,15 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
             }
             GlassButton(onClick = onQueue, modifier = Modifier.height(32.dp), contentDescription = "Queue") {
                 GlassText("Queue")
+            }
+            val sleepActive = vm.sleepTimerOption != SleepTimerOption.Off
+            val sleepLabel = when {
+                vm.sleepTimerOption == SleepTimerOption.EndOfTrack -> "End"
+                vm.sleepTimerRemainingSec > 0 -> formatSleepRemaining(vm.sleepTimerRemainingSec)
+                else -> "Sleep"
+            }
+            GlassButton(onClick = onSleepTimer, active = sleepActive, modifier = Modifier.height(32.dp), contentDescription = "Sleep Timer") {
+                GlassText(sleepLabel, if (sleepActive) theme.accent else theme.border)
             }
         }
 
@@ -1393,6 +1462,8 @@ private fun ModalHost(vm: PlayerViewModel, modal: Modal, settings: UiSettings, o
         Modal.Queue -> QueueModal(vm, onClose)
         is Modal.Lyrics -> LyricsModal(vm, modal.track, onClose)
         Modal.Stats -> StatsModal(vm, onClose)
+        Modal.Jam -> JamModal(vm, onClose)
+        Modal.SleepTimer -> SleepTimerModal(vm, onClose)
         is Modal.TagEditor -> TagEditorModal(vm, modal.track, onClose)
     }
 }
@@ -1438,6 +1509,16 @@ private fun SettingsModal(draft: UiSettings, onPreview: (UiSettings) -> Unit, on
             SettingChoices("Start Screen", listOf(true, false), draft.startOnHome, { if (it) "Home Screen" else "Keep Legacy Screen" }) {
                 onPreview(draft.copy(startOnHome = it))
             }
+            SettingChoices("Loudness Normalization", listOf(false, true), draft.loudnessNorm, { if (it) "On" else "Off" }) {
+                onPreview(draft.copy(loudnessNorm = it))
+            }
+            SettingChoices("YouTube Radio Autoplay", listOf(false, true), draft.radioAutoplay, { if (it) "On" else "Off" }) {
+                onPreview(draft.copy(radioAutoplay = it))
+            }
+            ModalTitle("Jam Relay URL")
+            Text("Default: $DEFAULT_JAM_RELAY_URL", color = theme.border.a(0.6f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
+            GlassInput(draft.jamRelayUrl, { onPreview(draft.copy(jamRelayUrl = it)) },
+                Modifier.semantics { contentDescription = "Jam Relay URL" }, singleLine = true)
         }
         ModalButtons("Cancel", onClose, "Save", { onSave(draft) }, confirmEnabled = !invalid)
     }
@@ -1541,6 +1622,127 @@ private fun LyricsModal(vm: PlayerViewModel, track: Track, onClose: () -> Unit) 
             }
         }
         GlassButton(onClick = onClose, modifier = Modifier.fillMaxWidth().height(30.dp)) { GlassText("Close") }
+    }
+}
+
+@Composable
+private fun JamModal(vm: PlayerViewModel, onClose: () -> Unit) {
+    val theme = LocalFlyTheme.current
+    val context = LocalContext.current
+    var joinInput by remember { mutableStateOf("") }
+    var copiedNotice by remember { mutableStateOf("") }
+    val copyText: (String, String) -> Unit = { label, text ->
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        copiedNotice = "$label copied"
+    }
+
+    GlassModal(onDismiss = onClose, maxWidth = 360.dp) {
+        ModalTitle("Jam")
+        if (vm.jamRole != JamRole.Idle) {
+            val code = vm.jamRoomCode.orEmpty()
+            val roleLabel = if (vm.jamRole == JamRole.Host) "Hosting" else "Listening"
+            Column(Modifier.fillMaxWidth().glassCard(10.dp).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(theme.accent))
+                    Text(
+                        "$roleLabel • ${vm.jamStatus.ifBlank { "Live" }}",
+                        color = theme.accent,
+                        fontFamily = theme.fontFamily,
+                        fontSize = 12.sp.scaled(theme.fontScale),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Text(
+                    code,
+                    color = Color.White,
+                    fontFamily = theme.fontFamily,
+                    fontSize = 14.sp.scaled(theme.fontScale),
+                    fontWeight = FontWeight.Bold,
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GlassButton(
+                        onClick = { copyText("Invite link", Jam.jamInviteLink(code)) },
+                        modifier = Modifier.weight(1f).height(32.dp),
+                    ) { GlassText("Copy Invite Link", theme.accent, 11.sp) }
+                    GlassButton(
+                        onClick = { copyText("Code", code) },
+                        modifier = Modifier.weight(1f).height(32.dp),
+                    ) { GlassText("Copy Code", size = 11.sp) }
+                }
+                if (copiedNotice.isNotEmpty()) {
+                    Text(copiedNotice, color = theme.border.a(0.75f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
+                }
+            }
+            GlassButton(
+                onClick = { vm.leaveJam() },
+                modifier = Modifier.fillMaxWidth().height(34.dp),
+            ) { GlassText("Leave Jam", theme.danger) }
+        } else {
+            Text(
+                "Listen together over HTTPS. Share a room code or invite link so friends sync automatically.",
+                color = theme.border.a(0.7f),
+                fontFamily = theme.fontFamily,
+                fontSize = 12.sp.scaled(theme.fontScale),
+            )
+            GlassButton(
+                onClick = { vm.hostJam() },
+                modifier = Modifier.fillMaxWidth().height(36.dp),
+            ) { GlassText("Host a Jam", theme.accent) }
+            Text("Join a Jam (code or link)", color = theme.border.a(0.8f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
+            GlassInput(
+                joinInput,
+                { joinInput = it },
+                Modifier.semantics { contentDescription = "Jam code or link" },
+                singleLine = true,
+                onDone = { vm.joinJam(joinInput) },
+            )
+            GlassButton(
+                onClick = { vm.joinJam(joinInput) },
+                enabled = joinInput.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().height(34.dp),
+            ) { GlassText("Join") }
+        }
+        vm.jamError?.let { err ->
+            Text(err, color = theme.danger, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
+        }
+        GlassButton(onClick = onClose, modifier = Modifier.fillMaxWidth().height(30.dp)) {
+            GlassText("Close", theme.border.a(0.8f))
+        }
+    }
+}
+
+@Composable
+private fun SleepTimerModal(vm: PlayerViewModel, onClose: () -> Unit) {
+    val theme = LocalFlyTheme.current
+    GlassModal(onDismiss = onClose, maxWidth = 300.dp) {
+        ModalTitle("Sleep Timer")
+        if (vm.sleepTimerOption != SleepTimerOption.Off && vm.sleepTimerRemainingSec > 0) {
+            Text(
+                "Remaining: ${formatSleepRemaining(vm.sleepTimerRemainingSec)}",
+                color = theme.accent,
+                fontFamily = theme.fontFamily,
+                fontSize = 12.sp.scaled(theme.fontScale),
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            SleepTimerOption.entries.forEach { option ->
+                val selected = vm.sleepTimerOption == option
+                GlassButton(
+                    onClick = {
+                        vm.setSleepTimer(option)
+                        onClose()
+                    },
+                    active = selected,
+                    modifier = Modifier.fillMaxWidth().height(34.dp),
+                ) {
+                    GlassText(option.label, if (selected) theme.accent else Color.White)
+                }
+            }
+        }
+        GlassButton(onClick = onClose, modifier = Modifier.fillMaxWidth().height(30.dp)) {
+            GlassText("Close", theme.border.a(0.8f))
+        }
     }
 }
 

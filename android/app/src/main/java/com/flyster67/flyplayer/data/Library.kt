@@ -509,6 +509,50 @@ fun normalizeHexColor(input: String, fallback: String): String {
     return "#${expanded.uppercase()}"
 }
 
+data class SavedSession(val track: Track, val positionSec: Double)
+
+class SessionStore(private val file: File) {
+    fun load(): SavedSession? {
+        return try {
+            val text = AtomicFile(file).openRead().bufferedReader().use { it.readText() }
+            val json = JSONObject(text)
+            val trackJson = json.optJSONObject("track") ?: return null
+            val track = Track.fromJson(trackJson)
+            if (track.id.isBlank() && track.url.isBlank()) return null
+            val rawPos = if (json.has("position_secs")) {
+                json.optDouble("position_secs", 0.0)
+            } else {
+                json.optDouble("positionSec", 0.0)
+            }
+            val pos = if (rawPos.isFinite()) rawPos.coerceAtLeast(0.0) else 0.0
+            SavedSession(track = track, positionSec = pos)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun save(track: Track, positionSec: Double) {
+        val safePos = if (positionSec.isFinite()) positionSec.coerceAtLeast(0.0) else 0.0
+        val json = JSONObject()
+            .put("track", track.toJson())
+            .put("position_secs", safePos)
+        file.parentFile?.mkdirs()
+        val atomic = AtomicFile(file)
+        val output = atomic.startWrite()
+        try {
+            output.write(json.toString(2).toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(output)
+        } catch (e: Exception) {
+            atomic.failWrite(output)
+            throw e
+        }
+    }
+
+    fun clear() {
+        AtomicFile(file).delete()
+    }
+}
+
 data class UiSettings(
     val fontChoice: FontChoice = FontChoice.System,
     val fontScale: FontScale = FontScale.Normal,
@@ -517,6 +561,9 @@ data class UiSettings(
     val customAccentHex: String = "",
     val startOnHome: Boolean = true,
     val displayName: String = "",
+    val loudnessNorm: Boolean = false,
+    val radioAutoplay: Boolean = false,
+    val jamRelayUrl: String = "",
 ) {
     fun effectiveAccentHex(): String = if (customAccentHex.isNotBlank()) {
         normalizeHexColor(customAccentHex, themePreset.accentHex)
@@ -537,6 +584,9 @@ class UiSettingsStore(private val file: File) {
             customAccentHex = json.optString("customAccentHex"),
             startOnHome = json.optBoolean("startOnHome", defaults.startOnHome),
             displayName = json.optString("displayName", defaults.displayName),
+            loudnessNorm = json.optBoolean("loudnessNorm", defaults.loudnessNorm),
+            radioAutoplay = json.optBoolean("radioAutoplay", defaults.radioAutoplay),
+            jamRelayUrl = json.optString("jamRelayUrl", defaults.jamRelayUrl).trim(),
         )
     } catch (_: Exception) {
         UiSettings()
@@ -551,6 +601,9 @@ class UiSettingsStore(private val file: File) {
             .put("customAccentHex", settings.customAccentHex)
             .put("startOnHome", settings.startOnHome)
             .put("displayName", settings.displayName)
+            .put("loudnessNorm", settings.loudnessNorm)
+            .put("radioAutoplay", settings.radioAutoplay)
+            .put("jamRelayUrl", settings.jamRelayUrl.trim())
         file.parentFile?.mkdirs()
         val atomic = AtomicFile(file)
         val output = atomic.startWrite()
