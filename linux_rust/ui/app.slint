@@ -853,6 +853,7 @@ export component AppWindow inherits Window {
     in-out property <int> cfg-font-scale: 1;
     in-out property <int> cfg-ui-density: 0;
     in-out property <bool> cfg-start-on-home: true;
+    in-out property <bool> cfg-launch-on-startup: false;
     in-out property <string> cfg-display-name;
     in property <string> cfg-os-user;
     in-out property <bool> show-delete-modal: false;
@@ -1038,6 +1039,7 @@ export component AppWindow inherits Window {
     callback cfg-select-font-scale(int);
     callback cfg-select-ui-density(int);
     callback cfg-select-start-on-home(bool);
+    callback cfg-toggle-launch-on-startup(bool);
     callback cfg-apply-theme-preset(int);
     callback preview-settings();
     callback save-settings();
@@ -3572,6 +3574,20 @@ export component AppWindow inherits Window {
                                         root.cfg-start-on-home = idx == 0;
                                         root.cfg-select-start-on-home(idx == 0);
                                     }
+                                }
+                                CheckBox {
+                                    height: 24px;
+                                    text: "Launch on Startup";
+                                    checked <=> root.cfg-launch-on-startup;
+                                    toggled => {
+                                        root.cfg-toggle-launch-on-startup(self.checked);
+                                    }
+                                }
+                                Text {
+                                    text: "Start automatically on login (XDG autostart / Windows Startup)";
+                                    color: Theme.border-color.with-alpha(0.6);
+                                    font-size: 11px;
+                                    overflow: elide;
                                 }
                                 HorizontalLayout {
                                     height: 30px;

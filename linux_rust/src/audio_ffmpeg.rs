@@ -190,8 +190,12 @@ pub fn build_ffmpeg_args_with_headers(
                 "1",
                 "-reconnect_streamed",
                 "1",
+                "-reconnect_at_eof",
+                "1",
                 "-reconnect_delay_max",
-                "5",
+                "2",
+                "-rw_timeout",
+                "10000000",
             ]
             .into_iter()
             .map(String::from),
@@ -1082,6 +1086,36 @@ mod tests {
     }
 
     #[test]
+    fn network_options_are_http_input_only() {
+        let flags = [
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_at_eof",
+            "1",
+            "-reconnect_delay_max",
+            "2",
+            "-rw_timeout",
+            "10000000",
+        ];
+        for url in ["http://cdn.test/a", "https://cdn.test/a"] {
+            let args = build_ffmpeg_args(url, 42.5);
+            let input = args.iter().position(|a| a == "-i").unwrap();
+            assert!(args[..input].windows(flags.len()).any(|w| w == flags));
+            assert!(args[..input].windows(2).any(|w| w == ["-ss", "42.500"]));
+        }
+        for args in [
+            build_ffmpeg_args("/music/song.mp4", 42.5),
+            build_piped_ffmpeg_args_with_loudness(42.5, true),
+        ] {
+            assert!(!args
+                .iter()
+                .any(|a| a.starts_with("-reconnect") || a == "-rw_timeout"));
+        }
+    }
+
+    #[test]
     fn http_args_enable_reconnect_before_input() {
         assert_eq!(
             build_ffmpeg_args("HTTPS://cdn.test/song?a=1&b=2", 0.0),
@@ -1100,8 +1134,12 @@ mod tests {
                 "1",
                 "-reconnect_streamed",
                 "1",
+                "-reconnect_at_eof",
+                "1",
                 "-reconnect_delay_max",
-                "5",
+                "2",
+                "-rw_timeout",
+                "10000000",
                 "-i",
                 "HTTPS://cdn.test/song?a=1&b=2",
                 "-vn",
@@ -1173,8 +1211,12 @@ mod tests {
                 "1",
                 "-reconnect_streamed",
                 "1",
+                "-reconnect_at_eof",
+                "1",
                 "-reconnect_delay_max",
-                "5",
+                "2",
+                "-rw_timeout",
+                "10000000",
                 "-user_agent",
                 "FlyPlayer/1.0",
                 "-headers",

@@ -10,7 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
-pub const PCM_RING_FRAMES: u32 = 32_768;
+pub const PCM_RING_FRAMES: u32 = 65_536;
+pub const PCM_REBUFFER_FRAMES: u32 = 12_288;
+pub const PCM_REBUFFER_BYTES: usize =
+    PCM_REBUFFER_FRAMES as usize * CHANNELS as usize * std::mem::size_of::<f32>();
+const _: () = assert!(PCM_REBUFFER_BYTES < PCM_RING_SAMPLES as usize * std::mem::size_of::<f32>());
 pub const PCM_RING_SAMPLES: u32 = PCM_RING_FRAMES * CHANNELS;
 #[allow(dead_code)]
 pub const FP_MA_MODE_NONE: i32 = 0;
@@ -247,20 +251,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pcm_rebuffer_threshold() {
+        assert_eq!(PCM_REBUFFER_FRAMES, 12_288);
+        assert_eq!(PCM_REBUFFER_BYTES, 96 * 1024);
+    }
+
+    #[test]
     fn pcm_ring_capacity_and_write_limits() {
-        assert_eq!(PCM_RING_FRAMES, 32_768);
-        assert_eq!(PCM_RING_SAMPLES, 65_536);
+        assert_eq!(PCM_RING_FRAMES, 65_536);
+        assert_eq!(PCM_RING_SAMPLES, 131_072);
         assert_eq!(
             PCM_RING_SAMPLES as usize * std::mem::size_of::<f32>(),
-            256 * 1024
+            512 * 1024
         );
         assert_eq!(pcm_write_sample_count(0), Ok(0));
         assert_eq!(pcm_write_sample_count(2), Ok(2));
-        assert_eq!(pcm_write_sample_count(65_536), Ok(65_536));
-        assert_eq!(pcm_write_sample_count(65_538), Ok(65_536));
-        assert_eq!(pcm_write_sample_count(usize::MAX - 1), Ok(65_536));
+        assert_eq!(pcm_write_sample_count(131_072), Ok(131_072));
+        assert_eq!(pcm_write_sample_count(131_074), Ok(131_072));
+        assert_eq!(pcm_write_sample_count(usize::MAX - 1), Ok(131_072));
         assert!(pcm_write_sample_count(1).is_err());
-        assert!(pcm_write_sample_count(65_537).is_err());
+        assert!(pcm_write_sample_count(131_073).is_err());
     }
 
     #[test]

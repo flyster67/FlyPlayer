@@ -3,10 +3,21 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (26.00 MiB single-buffer norm clean-XDG RSS, 3.20 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
+  A minimalist, ultra-low-RAM (25.95 MiB single-buffer norm clean-XDG RSS, 3.09 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
 </p>
 
 ## Key Features
+
+- **Desktop buffering and playback recovery (v1.6.2):**
+  - **Stream retries:** If audio stalls for over 8 seconds or ends more than 3 seconds early, FlyPlayer retries up to twice from your playback position. FFmpeg reconnects HTTP(S) streams with a 2-second maximum delay and a 10-second I/O timeout. Cached links expire 120 seconds early to avoid starting playback with a nearly expired URL.
+  - **Gapless playback and Up Next:** Editing Up Next refreshes the prepared track. After queued songs finish, playback continues from your place in the main queue. If a gapless stream delivers no new audio or end signal within 3 seconds, FlyPlayer reloads it.
+  - **Fewer interruptions:** The desktop player allocates a 512 KiB ring only for PCM streaming. After an underrun, it waits for 96 KiB of audio or the end of the stream before resuming. The playback clock stays still during silence caused by buffering.
+
+- **Built-In Launch on Startup (v1.6.2):**
+  - Zero-crate cross-platform autostart (`autostart.rs`) with an in-app **Settings -> Launch on Startup** toggle (`launch_on_startup = false` by default).
+  - **Linux:** Atomic XDG autostart entry at `$XDG_CONFIG_HOME/autostart/flyplayer.desktop` (fallback `$HOME/.config/autostart/flyplayer.desktop`) with XDG `Exec=` escaping and `Hidden=true` / `X-GNOME-Autostart-enabled=false` awareness.
+  - **Windows:** Zero-subprocess Win32 `advapi32.dll` Registry FFI (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FlyPlayer`) — no UAC/console flash, native Task Manager Startup apps integration.
+  - **Stale-Path Self-Heal & Zero Overhead:** Silently updates moved/reinstalled binary paths when enabled without resurrecting externally disabled/deleted entries; zero filesystem/registry I/O on startup when disabled.
 
 - **Playlist UX, Load More Pagination, RTL Slider & Plain Link-List Import/Export (v1.6.1):**
   - **1:1 LTR Seek & Volume Sliders:** Locked Android seek/volume sliders to LTR geometry with final-release coordinate accuracy and verified Desktop `FluidSlider` (classic & center-out) under RTL titles.
@@ -95,10 +106,11 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 
 ## Performance Benchmarks
 
-| Implementation | RSS | Private_Dirty | Idle CPU | Unit tests | Verified |
+| Implementation | RSS | `Private_Dirty` or `Anonymous` as marked | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
-| **FlyPlayer v1.6.1 (clean XDG, double-buf / norm)** | **28.57 MiB (26.00 MiB norm)** | **3.20 MiB (`Anonymous`)** | **0.00%** | **427 passed** | **2026-12-25** |
+| **FlyPlayer v1.6.2 (clean XDG, double-buf / norm)** | **28.52 MiB (25.95 MiB norm)** | **3.09 MiB (`Anonymous`)** | **0.00%** | **445 passed** | **2026-12-25** |
+| FlyPlayer v1.6.1 (clean XDG, double-buf / norm) | 28.57 MiB (26.00 MiB norm) | 3.20 MiB (`Anonymous`) | 0.00% | 427 passed | 2026-12-25 |
 | FlyPlayer v1.6.0 (clean XDG, double-buf / norm) | 28.84 MiB (26.27 MiB norm) | 3.21 MiB (`Anonymous`) | 0.00% | 417 passed | 2026-12-25 |
 | FlyPlayer v1.5.0 (clean XDG, double-buf / norm) | 28.47 MiB (25.90 MiB norm) | 3.20 MiB (`Anonymous`) | 0.00% | 384 passed | 2026-12-25 |
 | FlyPlayer v1.3.0 (Home & Legacy, normalized clean XDG) | ~25,780 kB (25.18 MiB) | 3,692 kB (3.61 MiB) | 0.00% | 336 passed | 2026-12-13 |
@@ -107,6 +119,10 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | FlyPlayer v1.0.7 (Rust + Slint, clean XDG) | 59,228 kB (57.84 MiB) | — | 0.00% | 211 passed | 2026-12-12 |
 | FlyPlayer v1.0.6 (Rust + Slint, clean XDG, Dec 9) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
 | FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% | — | — |
+
+**v1.6.2 desktop:** `cargo test` reported 445 passed, 0 failed, 0 warnings in 0.90s. The Linux release binary is 18,691,240 bytes.
+
+On clean-XDG headless Sway (1020×660 at 1×), median RSS was 29,200 kB at 3 seconds (S3) and 29,208 kB at 10 seconds (S10). Median VmHWM was also 29,208 kB (28.52 MiB). Subtracting one 2,632 kB shared-memory buffer gives 26,576 kB (25.95 MiB) normalized RSS. `Pss` was 18,753 kB and `Anonymous` was 3,168 kB (3.09 MiB). Only one font was mapped (`Cantarell-VF.otf`). Idle CPU was 0.00%, with zero ticks in each of two 5-second windows.
 
 FlyPlayer v1.1.0 clean-XDG RSS (26,336 kB / 25.72 MiB — down 54.4% from v1.0.8 after dropping `libmpv`, `Private_Dirty` 3,508 kB, `Pss` 10,360 kB, 0.00% idle CPU) and 264 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-12; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback, system libraries, and cache state.
 

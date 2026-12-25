@@ -15,6 +15,54 @@ const MAX_SPECULATIVE_BATCH: usize = 5;
 const SEARCH_KEEP: usize = 20;
 const PLAY_BOOST_SECS: u64 = 600;
 
+pub const YOUTUBE_EXPIRE_SAFETY_MARGIN_SECS: u64 = 120;
+
+pub fn extract_url_expire_ts(url: &str) -> Option<u64> {
+    fn digits(value: &str) -> Option<u64> {
+        if value.bytes().all(|b| b.is_ascii_digit()) {
+            value.parse().ok()
+        } else {
+            None
+        }
+    }
+    let url = url.split('#').next()?;
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    query
+        .split('&')
+        .find_map(|p| digits(p.strip_prefix("expire=")?))
+        .or_else(|| {
+            let mut segments = path.split('/').peekable();
+            while let Some(segment) = segments.next() {
+                if segment == "expire" {
+                    if let Some(ts) = digits(segments.peek()?) {
+                        return Some(ts);
+                    }
+                }
+            }
+            None
+        })
+}
+
+pub fn is_stream_url_fresh_at(url: &str, now_ts: u64, margin_secs: u64) -> bool {
+    extract_url_expire_ts(url).is_none_or(|exp| exp > now_ts.saturating_add(margin_secs))
+}
+
+pub fn is_stream_url_fresh(url: &str) -> bool {
+    is_stream_url_fresh_at(url, now_ts(), YOUTUBE_EXPIRE_SAFETY_MARGIN_SECS)
+}
+
+fn stream_expiry(url: &str, ttl_deadline: u64) -> u64 {
+    extract_url_expire_ts(url).map_or(ttl_deadline, |exp| {
+        ttl_deadline.min(exp.saturating_sub(YOUTUBE_EXPIRE_SAFETY_MARGIN_SECS))
+    })
+}
+
+fn usable_stream(url: &str, expires_ts: u64, now: u64) -> bool {
+    now < expires_ts
+        && !url.is_empty()
+        && is_stream_url_fresh_at(url, now, YOUTUBE_EXPIRE_SAFETY_MARGIN_SECS)
+}
+
 fn now_ts() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -282,7 +330,7 @@ impl TrackCache {
         let entry = self.upsert(track, now);
         entry.play_count = entry.play_count.saturating_add(1);
         if let Some((_, stream, expires_ts)) = promoted {
-            if now < expires_ts && !stream.url.is_empty() {
+            if usable_stream(&stream.url, expires_ts, now) {
                 entry.stream_url = stream.url;
                 entry.stream_user_agent = stream.user_agent;
                 entry.stream_referer = stream.referer;
@@ -327,7 +375,7 @@ impl TrackCache {
         entry.stream_referer = stream.referer;
         entry.stream_duration_secs = stream.duration_secs;
         entry.container_fmt = stream.container_fmt;
-        entry.stream_expires_ts = now.saturating_add(ttl_secs);
+        entry.stream_expires_ts = stream_expiry(&entry.stream_url, now.saturating_add(ttl_secs));
     }
 
     pub fn set_speculative_stream(
@@ -337,7 +385,7 @@ impl TrackCache {
         ttl_secs: u64,
     ) {
         let now = now_ts();
-        let expires_ts = now.saturating_add(ttl_secs);
+        let expires_ts = stream_expiry(&stream.url, now.saturating_add(ttl_secs));
         if let Some(entry) = self.entries.iter_mut().find(|e| e.track.identity_eq(track)) {
             entry.stream_url = stream.url;
             entry.stream_user_agent = stream.user_agent;
@@ -370,7 +418,7 @@ impl TrackCache {
     ) -> Option<crate::search::ResolvedStream> {
         let now = now_ts();
         if let Some(entry) = self.entries.iter().find(|e| e.track.identity_eq(track)) {
-            if now < entry.stream_expires_ts && !entry.stream_url.is_empty() {
+            if usable_stream(&entry.stream_url, entry.stream_expires_ts, now) {
                 return Some(crate::search::ResolvedStream {
                     url: entry.stream_url.clone(),
                     user_agent: entry.stream_user_agent.clone(),
@@ -384,7 +432,7 @@ impl TrackCache {
             .speculative
             .iter()
             .find(|(t, _, _)| t.identity_eq(track))?;
-        if now >= *expires_ts || stream.url.is_empty() {
+        if !usable_stream(&stream.url, *expires_ts, now) {
             return None;
         }
         Some(stream.clone())
@@ -1040,6 +1088,55 @@ mod tests {
     }
 
     #[test]
+    fn stream_expire_formats_and_strict_safety_margin() {
+        for (exp, fresh) in [(999, false), (1119, false), (1120, false), (1121, true)] {
+            for suffix in [
+                format!("?expire={exp}&x=1"),
+                format!("?x=1&expire={exp}"),
+                format!("/expire/{exp}/audio"),
+            ] {
+                let url = format!("https://cdn.test/a{suffix}");
+                assert_eq!(extract_url_expire_ts(&url), Some(exp));
+                assert_eq!(
+                    is_stream_url_fresh_at(&url, 1000, YOUTUBE_EXPIRE_SAFETY_MARGIN_SECS),
+                    fresh
+                );
+            }
+        }
+        assert!(is_stream_url_fresh("https://example.test/audio"));
+        assert_eq!(
+            extract_url_expire_ts("https://a/?expire=12x#&expire=1"),
+            None
+        );
+    }
+
+    #[test]
+    fn expiry_caps_and_rechecks_cached_and_speculative_streams() {
+        let mut cache = TrackCache::new_in_dir(PathBuf::new());
+        let a = track("a", SourceMode::YouTube);
+        let b = track("b", SourceMode::YouTube);
+        let exp = now_ts() + 119;
+        let stream = resolved_stream(&format!("https://cdn.test/?expire={exp}"));
+        cache.set_resolved_stream(&a, stream.clone(), 3600);
+        cache.set_speculative_stream(&b, stream, 3600);
+        assert_eq!(cache.entries[0].stream_expires_ts, exp - 120);
+        assert_eq!(cache.speculative[0].2, exp - 120);
+        // Simulate older cache entries whose stored TTL exceeds URL lifetime.
+        cache.entries[0].stream_expires_ts = u64::MAX;
+        cache.speculative[0].2 = u64::MAX;
+        assert!(cache.get_fresh_resolved_stream(&a).is_none());
+        assert!(cache.get_fresh_resolved_stream(&b).is_none());
+        cache.record_play(&b);
+        assert!(cache
+            .entries
+            .iter()
+            .find(|e| e.track.id == "b")
+            .unwrap()
+            .stream_url
+            .is_empty());
+    }
+
+    #[test]
     fn select_next_prewarm_respects_up_next_shuffle_and_repeat() {
         let dir = tmp_dir("prewarm");
         let mut cache = TrackCache::new_in_dir(dir.clone());
@@ -1064,6 +1161,16 @@ mod tests {
 
         // Main queue next track
         let picked = select_next_prewarm_track(&[], &queue, &shuffle, RepeatMode::Off, Some(0), &cache);
+        assert_eq!(picked.unwrap().id, "yt2");
+
+        let shuffled = ShuffleState {
+            enabled: true,
+            order: vec![2, 0, 1],
+            pos: 1,
+        };
+        let current = crate::effective_queue_index(None, Some(0), queue.len());
+        let picked =
+            select_next_prewarm_track(&[], &queue, &shuffled, RepeatMode::All, current, &cache);
         assert_eq!(picked.unwrap().id, "yt2");
 
         // Local track is skipped

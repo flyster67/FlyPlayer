@@ -197,6 +197,7 @@ pub struct AppConfig {
     pub font_scale: FontScale,
     pub ui_density: UiDensity,
     pub start_on_home: bool,
+    pub launch_on_startup: bool,
     pub display_name: String,
     pub frosted_grain: f32,
     pub startup_prefetch_count: usize,
@@ -228,6 +229,7 @@ impl Default for AppConfig {
             font_scale: FontScale::default(),
             ui_density: UiDensity::default(),
             start_on_home: true,
+            launch_on_startup: false,
             display_name: String::new(),
             frosted_grain: 0.04,
             startup_prefetch_count: 3,
@@ -289,6 +291,8 @@ impl AppConfig {
              font_scale = {}\n\
              ui_density = {}\n\
              start_on_home = {}\n\
+             # Launch FlyPlayer automatically on login\n\
+             launch_on_startup = {}\n\
              # Home greeting name (empty = OS username)\n\
              display_name = {}\n\
              \n\
@@ -329,6 +333,7 @@ impl AppConfig {
             config.font_scale.as_str(),
             config.ui_density.as_str(),
             config.start_on_home,
+            config.launch_on_startup,
             config.display_name,
             config.tiktok_dir,
             config.tiktok_fallback_api,
@@ -668,6 +673,11 @@ fn load_from(path: &Path) -> io::Result<AppConfig> {
             "start_on_home" => {
                 if let Ok(v) = value.parse() {
                     config.start_on_home = v;
+                }
+            }
+            "launch_on_startup" => {
+                if let Ok(v) = value.parse() {
+                    config.launch_on_startup = v;
                 }
             }
             "display_name" => config.display_name = value.into(),
@@ -1376,5 +1386,25 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn launch_on_startup_defaults_false_and_roundtrips() {
+        let dir = temp_dir("launch-on-startup");
+        let path = dir.join("config.config");
+
+        fs::write(&path, "opacity = 0.5\n").unwrap();
+        assert!(!load_from(&path).unwrap().launch_on_startup);
+
+        for enabled in [true, false] {
+            let cfg = AppConfig {
+                launch_on_startup: enabled,
+                ..AppConfig::default()
+            };
+            cfg.save(&path).unwrap();
+            assert_eq!(load_from(&path).unwrap().launch_on_startup, enabled);
+        }
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

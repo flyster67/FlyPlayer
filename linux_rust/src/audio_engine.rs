@@ -3,12 +3,17 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio_ffmpeg::{self, FfmpegPcmStream, StreamError, StreamHeaders};
 use crate::audio_miniaudio::{self, FP_MA_MODE_FILE, FP_MA_MODE_PCM};
 use crate::types::{trim_allocator, RepeatMode};
 
+pub const MAX_NETWORK_RETRIES: u8 = 2;
+pub const STREAM_STALL_TIMEOUT_SECS: f64 = 8.0;
+pub const PREMATURE_EOF_MARGIN_SECS: f64 = 3.0;
+pub const GAPLESS_HANDOFF_PCM_TIMEOUT_SECS: f64 = 3.0;
+pub const GAPLESS_MAX_AGE_SECS: f64 = 60.0;
 pub const GAPLESS_TRIGGER_REMAINING_SECS: f64 = 12.0;
 pub const PREWARM_TRIGGER_REMAINING_SECS: f64 = 30.0;
 pub const GAPLESS_PREBUFFER_BYTES: usize = 128 * 1024;
@@ -44,6 +49,7 @@ pub enum AudioUpdate {
     Position(f64),
     Duration(f64),
     PlayState(bool),
+    Buffering(bool),
     Paused,
     TrackFinished,
     Error(String),
@@ -54,21 +60,39 @@ pub enum AudioUpdate {
 
 enum EngineEvent {
     FileLoaded,
+    StreamError(String),
     Update(AudioUpdate),
     HttpForbidden { tier: u8, message: String },
     ContainerFmtRetry { message: String },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoadTier {
     Fast,
     FreshYtdlp,
     YtdlpPipe,
 }
 
+fn retry_tier(url: &str, retries: u8) -> Option<LoadTier> {
+    if !audio_ffmpeg::is_http_url(url) || retries >= MAX_NETWORK_RETRIES {
+        None
+    } else if !audio_ffmpeg::needs_ytdlp_resolve(url) {
+        Some(LoadTier::Fast)
+    } else if retries == 0 {
+        Some(LoadTier::FreshYtdlp)
+    } else {
+        Some(LoadTier::YtdlpPipe)
+    }
+}
+
+fn premature_eof(position: f64, duration: f64) -> bool {
+    duration > 0.0 && position < duration - PREMATURE_EOF_MARGIN_SECS
+}
+
 #[derive(Default)]
 struct TickState {
     playing: bool,
+    buffering: bool,
     shutdown: bool,
 }
 
@@ -92,6 +116,15 @@ struct GaplessSinkInner {
     error: Option<StreamError>,
     saw_pcm: bool,
     had_container_fmt: bool,
+}
+
+impl GaplessSinkInner {
+    fn ready(&self) -> bool {
+        self.error.is_none()
+            && matches!(&self.state,
+            GaplessSinkState::Prebuffering { buf } if !buf.is_empty() &&
+                (buf.len() * std::mem::size_of::<f32>() >= audio_ffmpeg::READY_PREBUFFER_BYTES || self.eof))
+    }
 }
 
 struct GaplessSink {
@@ -118,25 +151,15 @@ impl GaplessSink {
     }
 
     fn is_ready_for_handoff(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
-        if inner.error.is_some() {
-            return false;
-        }
-        match &inner.state {
-            GaplessSinkState::Prebuffering { buf } => !buf.is_empty() || inner.eof,
-            GaplessSinkState::Attached(_) | GaplessSinkState::Cancelled => false,
-        }
+        self.inner.lock().unwrap().ready()
     }
 
     /// Transitions from `Prebuffering` to `Attached`, returning any buffered PCM and early-EOF flag.
     fn attach(&self, target: AttachedTarget) -> Option<(Vec<f32>, bool, bool)> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.error.is_some() {
+        if !inner.ready() {
             return None;
         }
-        let GaplessSinkState::Prebuffering { .. } = &inner.state else {
-            return None;
-        };
         let prev = std::mem::replace(&mut inner.state, GaplessSinkState::Attached(target));
         let buf = match prev {
             GaplessSinkState::Prebuffering { buf } => buf,
@@ -193,11 +216,7 @@ impl GaplessSink {
             .unwrap();
         drop(state);
         let backend = backend.lock().unwrap();
-        if events.is_current() {
-            backend.pcm_push(samples).unwrap_or(0)
-        } else {
-            0
-        }
+        events.push_pcm(&backend, samples)
     }
 
     fn on_eof(&self) {
@@ -216,9 +235,7 @@ impl GaplessSink {
         };
         if let Some((backend, events)) = target {
             let mut backend = backend.lock().unwrap();
-            if events.is_current() {
-                backend.pcm_mark_eof();
-            }
+            events.mark_eof(&mut backend);
             drop(backend);
             events.wakeup();
         }
@@ -264,12 +281,15 @@ fn dispatch_stream_error(
         events.send(EngineEvent::ContainerFmtRetry {
             message: error.message(),
         });
+    } else if let StreamError::Other(message) = error {
+        events.send(EngineEvent::StreamError(message));
     } else {
         events.send(EngineEvent::Update(AudioUpdate::Error(error.message())));
     }
 }
 
 struct GaplessPrebuffer {
+    prepared_at: Instant,
     source_url: String,
     cancel: Arc<AtomicBool>,
     cancel_gen: Arc<AtomicU64>,
@@ -280,6 +300,16 @@ struct GaplessPrebuffer {
 }
 
 impl GaplessPrebuffer {
+    fn fresh(&self) -> bool {
+        self.prepared_at.elapsed().as_secs_f64() <= GAPLESS_MAX_AGE_SECS
+            && self
+                .resolved
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|stream| crate::cache::is_stream_url_fresh(&stream.url))
+    }
+
     fn stop_and_free(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.cancel_gen.fetch_add(1, Ordering::AcqRel);
@@ -297,6 +327,8 @@ impl GaplessPrebuffer {
 
 #[derive(Clone)]
 struct LoadEvents {
+    pcm_bytes_seen: Arc<AtomicU64>,
+    producer_eof: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     expected: u64,
     sender: mpsc::Sender<(u64, EngineEvent)>,
@@ -304,6 +336,25 @@ struct LoadEvents {
 }
 
 impl LoadEvents {
+    fn push_pcm(&self, backend: &audio_miniaudio::AudioEngine, samples: &[f32]) -> usize {
+        if !self.is_current() {
+            return 0;
+        }
+        let pushed = backend.pcm_push(samples).unwrap_or(0);
+        self.pcm_bytes_seen.fetch_add(
+            (pushed * std::mem::size_of::<f32>()) as u64,
+            Ordering::Release,
+        );
+        pushed
+    }
+
+    fn mark_eof(&self, backend: &mut audio_miniaudio::AudioEngine) {
+        if self.is_current() {
+            self.producer_eof.store(true, Ordering::Release);
+            backend.pcm_mark_eof();
+        }
+    }
+
     fn is_current(&self) -> bool {
         self.generation.load(Ordering::Acquire) == self.expected
     }
@@ -330,6 +381,14 @@ pub struct AudioEngine {
     resolved_stream: Arc<Mutex<Option<crate::search::ResolvedStream>>>,
     use_pipe_fallback: Arc<AtomicBool>,
     container_fmt_retried: bool,
+    network_retries: u8,
+    pcm_bytes_seen: Arc<AtomicU64>,
+    producer_eof: Arc<AtomicBool>,
+    stream_spawned: Arc<AtomicBool>,
+    last_observed_pcm_bytes: u64,
+    last_pcm_activity: Option<Instant>,
+    gapless_handoff_deadline: Option<Instant>,
+    gapless_handoff_baseline_bytes: u64,
     loudness_norm: bool,
     gapless: Option<GaplessPrebuffer>,
     event_tx: mpsc::Sender<(u64, EngineEvent)>,
@@ -361,6 +420,14 @@ impl AudioEngine {
             resolved_stream: Arc::new(Mutex::new(None)),
             use_pipe_fallback: Arc::new(AtomicBool::new(false)),
             container_fmt_retried: false,
+            network_retries: 0,
+            pcm_bytes_seen: Arc::new(AtomicU64::new(0)),
+            producer_eof: Arc::new(AtomicBool::new(false)),
+            stream_spawned: Arc::new(AtomicBool::new(false)),
+            last_observed_pcm_bytes: 0,
+            last_pcm_activity: None,
+            gapless_handoff_deadline: None,
+            gapless_handoff_baseline_bytes: 0,
             loudness_norm: false,
             gapless: None,
             event_tx,
@@ -384,6 +451,8 @@ impl AudioEngine {
 
     fn load_events(&self) -> LoadEvents {
         LoadEvents {
+            pcm_bytes_seen: Arc::clone(&self.pcm_bytes_seen),
+            producer_eof: Arc::clone(&self.producer_eof),
             generation: Arc::clone(&self.generation),
             expected: self.generation.load(Ordering::Acquire),
             sender: self.event_tx.clone(),
@@ -391,9 +460,12 @@ impl AudioEngine {
         }
     }
 
-    fn set_ticking(&self, playing: bool) {
+    fn set_ticking(&self, playing: bool, buffering: bool) {
         let (state, wake) = &*self.tick;
-        state.lock().unwrap().playing = playing;
+        let mut state = state.lock().unwrap();
+        state.playing = playing;
+        state.buffering = buffering;
+        drop(state);
         // PCM producers share this wakeup and block indefinitely while paused.
         wake.notify_all();
     }
@@ -413,7 +485,7 @@ impl AudioEngine {
                 let (state_lock, wake) = &*tick;
                 let mut state = state_lock.lock().unwrap();
                 loop {
-                    while !state.playing && !state.shutdown {
+                    while !state.playing && !state.buffering && !state.shutdown {
                         state = wake.wait(state).unwrap();
                     }
                     if state.shutdown {
@@ -423,7 +495,8 @@ impl AudioEngine {
                         .wait_timeout(state, Duration::from_millis(200))
                         .unwrap();
                     state = next;
-                    if timeout.timed_out() && state.playing && !state.shutdown {
+                    if timeout.timed_out() && (state.playing || state.buffering) && !state.shutdown
+                    {
                         drop(state);
                         on_wakeup();
                         state = state_lock.lock().unwrap();
@@ -556,6 +629,7 @@ impl AudioEngine {
 
         if worker.is_some() {
             self.gapless = Some(GaplessPrebuffer {
+                prepared_at: Instant::now(),
                 source_url: source_url.to_string(),
                 cancel,
                 cancel_gen,
@@ -577,7 +651,9 @@ impl AudioEngine {
             return None;
         }
         let ready = self.gapless.as_ref().is_some_and(|prebuf| {
-            prebuf.stream.lock().unwrap().is_some() && prebuf.sink.is_ready_for_handoff()
+            prebuf.fresh()
+                && prebuf.stream.lock().unwrap().is_some()
+                && prebuf.sink.is_ready_for_handoff()
         });
         if ready {
             self.gapless.take()
@@ -630,9 +706,11 @@ impl AudioEngine {
             // FFmpeg thread cannot race ahead of the pre-buffered samples or reset.
             let attached = {
                 let mut guard = backend.lock().unwrap();
-                let res = prebuf.sink.attach(target);
+                guard.pcm_reset();
+                let res = (guard.mode() == FP_MA_MODE_PCM)
+                    .then(|| prebuf.sink.attach(target))
+                    .flatten();
                 if let Some((buf, eof, _had_container_fmt)) = res {
-                    guard.pcm_reset();
                     let mut offset = 0;
                     while offset < buf.len() {
                         let pushed = guard.pcm_push(&buf[offset..]).unwrap_or(0);
@@ -641,8 +719,16 @@ impl AudioEngine {
                         }
                         offset += pushed;
                     }
+                    self.stream_spawned.store(true, Ordering::Release);
                     if eof {
-                        guard.pcm_mark_eof();
+                        events.mark_eof(&mut guard);
+                    } else if audio_ffmpeg::is_http_url(source_url) {
+                        self.gapless_handoff_baseline_bytes =
+                            self.pcm_bytes_seen.load(Ordering::Acquire);
+                        self.gapless_handoff_deadline = Some(
+                            Instant::now()
+                                + Duration::from_secs_f64(GAPLESS_HANDOFF_PCM_TIMEOUT_SECS),
+                        );
                     }
                     drop(guard);
                     drop(buf);
@@ -693,12 +779,19 @@ impl AudioEngine {
     }
 
     fn spawn_loader(&mut self, start_sec: f64, probe: bool, tier: LoadTier) {
+        self.set_ticking(false, self.autoplay_on_load && !self.paused);
+        let spawned = Arc::clone(&self.stream_spawned);
         let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
             return;
         };
         let input = self.current_url.clone();
         let source_url = input.clone();
-        let cached = self.resolved_stream.lock().unwrap().clone();
+        let cached = self
+            .resolved_stream
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|stream| crate::cache::is_stream_url_fresh(&stream.url));
         let resolved_cache = Arc::clone(&self.resolved_stream);
         let active_pid = Arc::clone(&self.active_pid);
         let stream_slot = Arc::clone(&self.stream);
@@ -789,6 +882,12 @@ impl AudioEngine {
                         return;
                     }
                     backend.pcm_reset();
+                    if backend.mode() != FP_MA_MODE_PCM {
+                        events.send(EngineEvent::Update(AudioUpdate::Error(
+                            "Failed to initialize PCM buffer".into(),
+                        )));
+                        return;
+                    }
                 }
                 let eof_backend = Arc::clone(&backend);
                 let ready_sent = Arc::new(AtomicBool::new(false));
@@ -823,11 +922,7 @@ impl AudioEngine {
                         drop(state);
                     }
                     let backend = backend.lock().unwrap();
-                    if push_events.is_current() {
-                        backend.pcm_push(samples).unwrap_or(0)
-                    } else {
-                        0
-                    }
+                    push_events.push_pcm(&backend, samples)
                 };
                 let on_ready = move || {
                     ready_sent.store(true, Ordering::Release);
@@ -835,9 +930,7 @@ impl AudioEngine {
                 };
                 let on_eof = move || {
                     let mut backend = eof_backend.lock().unwrap();
-                    if eof_events.is_current() {
-                        backend.pcm_mark_eof();
-                    }
+                    eof_events.mark_eof(&mut backend);
                     drop(backend);
                     eof_events.wakeup();
                 };
@@ -879,7 +972,10 @@ impl AudioEngine {
                     )
                 };
                 match stream {
-                    Ok(stream) => *slot = Some(stream),
+                    Ok(stream) => {
+                        *slot = Some(stream);
+                        spawned.store(true, Ordering::Release);
+                    }
                     Err(error) => events.send(EngineEvent::Update(AudioUpdate::Error(error))),
                 }
             });
@@ -901,6 +997,11 @@ impl AudioEngine {
         if self.current_url.is_empty() {
             return;
         }
+        if paused {
+            self.cancel_gapless();
+            self.gapless_handoff_deadline = None;
+        }
+        self.last_pcm_activity = (!paused).then(Instant::now);
         let was_paused = self.paused;
         let was_playing = self.is_playing;
         self.autoplay_on_load = !paused;
@@ -916,11 +1017,14 @@ impl AudioEngine {
                         .send(EngineEvent::Update(AudioUpdate::Error(error)));
                 }
             }
-            self.set_ticking(false);
+            self.set_ticking(false, !paused && self.loader.is_some());
         }
         let events = self.load_events();
         if was_paused != self.paused {
             events.send(EngineEvent::Update(AudioUpdate::Paused));
+            if !paused && !self.file_loaded && self.loader.is_some() {
+                events.send(EngineEvent::Update(AudioUpdate::Buffering(true)));
+            }
         }
         if was_playing != self.is_playing {
             events.send(EngineEvent::Update(AudioUpdate::PlayState(self.is_playing)));
@@ -947,13 +1051,14 @@ impl AudioEngine {
             self.load_events()
                 .send(EngineEvent::Update(AudioUpdate::Error(error)));
         }
-        self.set_ticking(self.is_playing);
+        self.last_pcm_activity = self.is_playing.then(Instant::now);
+        self.set_ticking(self.is_playing, false);
         self.is_playing
     }
 
     fn cancel_pending(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.set_ticking(false);
+        self.set_ticking(false, false);
         audio_ffmpeg::kill_active_pid(&self.active_pid);
         let stream = self.stream.lock().unwrap().take();
         if let Some(mut stream) = stream {
@@ -962,9 +1067,16 @@ impl AudioEngine {
         if let Some(loader) = self.loader.take() {
             let _ = loader.join();
         }
+        self.stream_spawned.store(false, Ordering::Release);
+        self.producer_eof.store(false, Ordering::Release);
+        self.pcm_bytes_seen.store(0, Ordering::Release);
+        self.last_observed_pcm_bytes = 0;
+        self.last_pcm_activity = None;
+        self.gapless_handoff_deadline = None;
     }
 
     pub fn stop(&mut self) {
+        self.network_retries = 0;
         self.cancel_pending();
         self.cancel_gapless();
         if let Some(backend) = &self.backend {
@@ -1057,6 +1169,95 @@ impl AudioEngine {
         self.repeat_mode
     }
 
+    fn active_http(&self) -> bool {
+        !self.paused && self.autoplay_on_load && audio_ffmpeg::is_http_url(&self.current_url)
+    }
+
+    fn reload_pcm(&mut self, resume_at: f64, tier: LoadTier) {
+        self.use_pipe_fallback
+            .store(tier == LoadTier::YtdlpPipe, Ordering::Release);
+        if let Some(backend) = &self.backend {
+            backend.lock().unwrap().pcm_reset();
+        }
+        self.position = resume_at;
+        self.pcm_seek_offset = resume_at;
+        self.file_loaded = false;
+        self.is_playing = false;
+        self.spawn_loader(resume_at, self.duration <= 0.0, tier);
+    }
+
+    fn restart_stream(&mut self, resume_at: f64, tier: LoadTier) -> Vec<AudioUpdate> {
+        self.cancel_pending();
+        self.resolved_stream.lock().unwrap().take();
+        self.reload_pcm(resume_at, tier);
+        vec![
+            AudioUpdate::CacheInvalidated(self.current_url.clone()),
+            AudioUpdate::Buffering(true),
+        ]
+    }
+
+    fn recover_network_stream(&mut self, resume_at: f64, reason: &str) -> Vec<AudioUpdate> {
+        if !self.active_http() {
+            return Vec::new();
+        }
+        if let Some(tier) = retry_tier(&self.current_url, self.network_retries) {
+            self.network_retries += 1;
+            self.restart_stream(resume_at, tier)
+        } else {
+            self.stop();
+            vec![
+                AudioUpdate::PlayState(false),
+                AudioUpdate::Error(reason.into()),
+            ]
+        }
+    }
+
+    fn check_stream_progress(&mut self, now: Instant) -> Vec<AudioUpdate> {
+        if !self.active_http() {
+            return Vec::new();
+        }
+        let bytes = self.pcm_bytes_seen.load(Ordering::Acquire);
+        let eof = self.producer_eof.load(Ordering::Acquire);
+        if bytes > self.last_observed_pcm_bytes {
+            self.last_observed_pcm_bytes = bytes;
+            self.last_pcm_activity = Some(now);
+        }
+        if eof || bytes > self.gapless_handoff_baseline_bytes {
+            self.gapless_handoff_deadline = None;
+        } else if self
+            .gapless_handoff_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return self.restart_stream(self.position, LoadTier::Fast);
+        }
+        if !eof && (self.file_loaded || self.stream_spawned.load(Ordering::Acquire)) {
+            let last = *self.last_pcm_activity.get_or_insert(now);
+            if now.saturating_duration_since(last).as_secs_f64() > STREAM_STALL_TIMEOUT_SECS {
+                return self.recover_network_stream(self.position, "Stream stalled");
+            }
+        }
+        Vec::new()
+    }
+
+    fn handle_eof(&mut self) -> Vec<AudioUpdate> {
+        if self.active_http()
+            && premature_eof(self.position, self.duration)
+            && self.network_retries < MAX_NETWORK_RETRIES
+        {
+            return self.recover_network_stream(self.position, "Premature EOF");
+        }
+        self.cancel_pending();
+        if let Some(backend) = &self.backend {
+            backend.lock().unwrap().unload_file();
+        }
+        self.file_loaded = false;
+        self.is_playing = false;
+        self.paused = false;
+        self.autoplay_on_load = false;
+        trim_allocator();
+        vec![AudioUpdate::PlayState(false), AudioUpdate::TrackFinished]
+    }
+
     pub fn drain_events(&mut self) -> Vec<AudioUpdate> {
         let mut updates = Vec::new();
         while let Ok((generation, event)) = self.event_rx.try_recv() {
@@ -1072,11 +1273,23 @@ impl AudioEngine {
                     self.duration = duration;
                     updates.push(AudioUpdate::Duration(duration));
                 }
-                EngineEvent::Update(AudioUpdate::Error(error)) => {
+                EngineEvent::StreamError(error) if self.active_http() => {
+                    let resume_at = if self.file_loaded {
+                        self.position
+                    } else {
+                        self.pcm_seek_offset
+                    };
+                    updates.extend(self.recover_network_stream(resume_at, &error));
+                }
+                EngineEvent::StreamError(error)
+                | EngineEvent::Update(AudioUpdate::Error(error)) => {
                     self.stop();
                     updates.push(AudioUpdate::PlayState(false));
                     updates.push(AudioUpdate::Error(error));
                 }
+                // FileLoaded may have been queued just before a resume request.
+                EngineEvent::Update(AudioUpdate::Buffering(true))
+                    if self.file_loaded || self.paused => {}
                 EngineEvent::Update(update) => updates.push(update),
                 EngineEvent::ContainerFmtRetry { message } => {
                     let had_fmt = self
@@ -1092,42 +1305,22 @@ impl AudioEngine {
                         updates.push(AudioUpdate::Error(message));
                         continue;
                     }
-                    let source_url = self.current_url.clone();
                     let resume_at = if self.file_loaded {
                         self.position
                     } else {
                         self.pcm_seek_offset
                     };
-                    let autoplay = self.autoplay_on_load;
-                    let paused = self.paused;
-                    let duration = self.duration;
-                    let use_pipe = self.use_pipe_fallback.load(Ordering::Acquire);
-
                     self.cancel_pending();
                     if let Some(resolved) = self.resolved_stream.lock().unwrap().as_mut() {
                         resolved.container_fmt = None;
                     }
                     self.container_fmt_retried = true;
-                    self.file_loaded = false;
-                    self.is_playing = false;
-                    self.current_url = source_url;
-                    self.position = resume_at;
-                    self.pcm_seek_offset = resume_at;
-                    self.duration = duration;
-                    self.autoplay_on_load = autoplay;
-                    self.paused = paused;
-                    if let Some(backend) = &self.backend {
-                        backend.lock().unwrap().pcm_reset();
-                    }
-                    self.spawn_loader(
-                        resume_at,
-                        duration <= 0.0,
-                        if use_pipe {
-                            LoadTier::YtdlpPipe
-                        } else {
-                            LoadTier::Fast
-                        },
-                    );
+                    let tier = if self.use_pipe_fallback.load(Ordering::Acquire) {
+                        LoadTier::YtdlpPipe
+                    } else {
+                        LoadTier::Fast
+                    };
+                    self.reload_pcm(resume_at, tier);
                 }
                 EngineEvent::HttpForbidden { tier, message } => {
                     if tier > 1 {
@@ -1137,35 +1330,16 @@ impl AudioEngine {
                         continue;
                     }
 
-                    let source_url = self.current_url.clone();
                     let resume_at = if self.file_loaded {
                         self.position
                     } else {
                         self.pcm_seek_offset
                     };
-                    let autoplay = self.autoplay_on_load;
-                    let paused = self.paused;
-                    let duration = self.duration;
-
                     self.cancel_pending();
-                    self.file_loaded = false;
-                    self.is_playing = false;
-                    self.current_url = source_url.clone();
-                    self.position = resume_at;
-                    self.pcm_seek_offset = resume_at;
-                    self.duration = duration;
-                    self.autoplay_on_load = autoplay;
-                    self.paused = paused;
                     self.resolved_stream.lock().unwrap().take();
-                    self.use_pipe_fallback.store(tier == 1, Ordering::Release);
-                    if let Some(backend) = &self.backend {
-                        backend.lock().unwrap().pcm_reset();
-                    }
-
-                    updates.push(AudioUpdate::CacheInvalidated(source_url));
-                    self.spawn_loader(
+                    updates.push(AudioUpdate::CacheInvalidated(self.current_url.clone()));
+                    self.reload_pcm(
                         resume_at,
-                        duration <= 0.0,
                         if tier == 0 {
                             LoadTier::FreshYtdlp
                         } else {
@@ -1175,35 +1349,28 @@ impl AudioEngine {
                 }
             }
         }
-        if !self.file_loaded {
-            return updates;
+        if self.file_loaded {
+            if let Some(backend) = &self.backend {
+                let (position, eof) = {
+                    let backend = backend.lock().unwrap();
+                    let offset = if backend.mode() == FP_MA_MODE_PCM {
+                        self.pcm_seek_offset
+                    } else {
+                        0.0
+                    };
+                    (offset + backend.position(), backend.take_eof())
+                };
+                if position != self.position {
+                    self.position = position;
+                    updates.push(AudioUpdate::Position(position));
+                }
+                if eof {
+                    updates.extend(self.handle_eof());
+                    return updates;
+                }
+            }
         }
-        let Some(backend) = &self.backend else {
-            return updates;
-        };
-        let (position, eof) = {
-            let backend = backend.lock().unwrap();
-            let offset = if backend.mode() == FP_MA_MODE_PCM {
-                self.pcm_seek_offset
-            } else {
-                0.0
-            };
-            (offset + backend.position(), backend.take_eof())
-        };
-        if position != self.position {
-            self.position = position;
-            updates.push(AudioUpdate::Position(position));
-        }
-        if eof {
-            self.cancel_pending();
-            let _ = self.backend.as_ref().unwrap().lock().unwrap().stop();
-            self.is_playing = false;
-            self.paused = false;
-            self.autoplay_on_load = false;
-            trim_allocator();
-            updates.push(AudioUpdate::PlayState(false));
-            updates.push(AudioUpdate::TrackFinished);
-        }
+        updates.extend(self.check_stream_progress(Instant::now()));
         updates
     }
 }
@@ -1232,6 +1399,231 @@ mod tests {
         engine.current_url = "https://www.youtube.com/watch?v=abcdefghijk".into();
         engine.autoplay_on_load = true;
         engine
+    }
+
+    #[test]
+    fn stalled_loading_and_playing_streams_retry_twice_then_stop() {
+        let mut engine = loading_engine();
+        let url = engine.current_url.clone();
+        let now = Instant::now();
+        engine.position = 42.5;
+        engine.duration = 180.0;
+        assert_eq!(MAX_NETWORK_RETRIES, 2);
+        assert_eq!(retry_tier(&url, 0), Some(LoadTier::FreshYtdlp));
+        assert_eq!(retry_tier(&url, 1), Some(LoadTier::YtdlpPipe));
+        assert_eq!(retry_tier(&url, 2), None);
+        assert_eq!(
+            retry_tier("https://cdn.test/a.mp3", 1),
+            Some(LoadTier::Fast)
+        );
+        assert_eq!(retry_tier("/local/song.mp3", 0), None);
+        for attempt in 0..=2 {
+            engine.file_loaded = attempt > 0;
+            engine.stream_spawned.store(true, Ordering::Release);
+            engine.last_pcm_activity = Some(now);
+            assert!(engine
+                .check_stream_progress(now + Duration::from_secs(8))
+                .is_empty());
+            let updates = engine.check_stream_progress(now + Duration::from_millis(8001));
+            if attempt == 2 {
+                assert_eq!(
+                    updates,
+                    [
+                        AudioUpdate::PlayState(false),
+                        AudioUpdate::Error("Stream stalled".into())
+                    ]
+                );
+                assert!(engine.current_url.is_empty());
+                assert!(!engine.tick.0.lock().unwrap().buffering);
+                assert_eq!(engine.network_retries, 0);
+            } else {
+                assert_eq!(
+                    updates,
+                    [
+                        AudioUpdate::CacheInvalidated(url.clone()),
+                        AudioUpdate::Buffering(true)
+                    ]
+                );
+                assert_eq!(engine.network_retries, attempt + 1);
+                assert_eq!(engine.pcm_seek_offset, 42.5);
+                assert_eq!(engine.duration, 180.0);
+                assert!(engine.tick.0.lock().unwrap().buffering);
+                assert_eq!(
+                    engine.use_pipe_fallback.load(Ordering::Acquire),
+                    attempt == 1
+                );
+                let args = if attempt == 1 {
+                    audio_ffmpeg::build_piped_ffmpeg_args(engine.pcm_seek_offset)
+                } else {
+                    audio_ffmpeg::build_ffmpeg_args(&url, engine.pcm_seek_offset)
+                };
+                assert!(args.windows(2).any(|w| w == ["-ss", "42.500"]));
+            }
+        }
+    }
+
+    #[test]
+    fn pcm_progress_pause_resume_and_producer_eof_suspend_stall_detection() {
+        let mut engine = loading_engine();
+        engine.spawn_loader(0.0, true, LoadTier::Fast);
+        assert!(engine.tick.0.lock().unwrap().buffering);
+        engine.set_paused(true);
+        assert!(!engine.tick.0.lock().unwrap().buffering);
+        engine.set_paused(false);
+        engine.resolve_file_loaded_autoplay();
+        let later = Instant::now() + Duration::from_secs(20);
+        engine.pcm_bytes_seen.store(8, Ordering::Release);
+        assert!(engine.check_stream_progress(later).is_empty());
+        assert_eq!(engine.last_pcm_activity, Some(later));
+        engine.set_paused(true);
+        assert!(engine.last_pcm_activity.is_none());
+        assert!(engine
+            .check_stream_progress(later + Duration::from_secs(30))
+            .is_empty());
+        assert!(!engine.tick.0.lock().unwrap().playing);
+        assert!(!engine.tick.0.lock().unwrap().buffering);
+        engine.set_paused(false);
+        assert!(engine.last_pcm_activity.is_some());
+        engine.producer_eof.store(true, Ordering::Release);
+        assert!(engine.check_stream_progress(later).is_empty());
+        assert_eq!(engine.network_retries, 0);
+    }
+
+    #[test]
+    fn premature_eof_resumes_then_advances_at_retry_cap() {
+        assert!(!premature_eof(0.0, 0.0));
+        assert!(!premature_eof(97.0, 100.0));
+        let mut engine = loading_engine();
+        engine.position = 96.99;
+        engine.duration = 100.0;
+        for retry in 1..=2 {
+            assert_eq!(
+                engine.handle_eof(),
+                [
+                    AudioUpdate::CacheInvalidated(engine.current_url.clone()),
+                    AudioUpdate::Buffering(true)
+                ]
+            );
+            assert_eq!(engine.pcm_seek_offset, 96.99);
+            assert_eq!(engine.network_retries, retry);
+        }
+        assert_eq!(
+            engine.handle_eof(),
+            [AudioUpdate::PlayState(false), AudioUpdate::TrackFinished]
+        );
+        assert!(!engine.tick.0.lock().unwrap().buffering);
+    }
+
+    #[test]
+    fn other_http_error_retries_but_no_audio_is_terminal() {
+        let mut engine = loading_engine();
+        engine.current_url = "https://cdn.test/song.mp3".into();
+        engine.file_loaded = true;
+        engine.position = 18.0;
+        dispatch_stream_error(
+            &engine.load_events(),
+            StreamError::Other("reset".into()),
+            0,
+            &engine.current_url,
+            true,
+            true,
+        );
+        assert!(engine
+            .drain_events()
+            .contains(&AudioUpdate::Buffering(true)));
+        assert_eq!(engine.pcm_seek_offset, 18.0);
+        assert_eq!(engine.network_retries, 1);
+        dispatch_stream_error(
+            &engine.load_events(),
+            StreamError::NoAudioStream,
+            0,
+            &engine.current_url,
+            false,
+            false,
+        );
+        assert!(engine
+            .drain_events()
+            .contains(&AudioUpdate::Error("No audio stream in file".into())));
+    }
+
+    #[test]
+    fn gapless_requires_nonempty_clean_pcm_and_fresh_socket() {
+        let sink = Arc::new(GaplessSink::new(false));
+        sink.on_eof();
+        assert!(!sink.is_ready_for_handoff());
+        let sink = Arc::new(GaplessSink::new(false));
+        sink.push_pcm(
+            &vec![0.5; audio_ffmpeg::READY_PREBUFFER_BYTES / 4],
+            &mut None,
+        );
+        assert!(sink.is_ready_for_handoff());
+        let mut engine = loading_engine();
+        let mut slot = GaplessPrebuffer {
+            prepared_at: Instant::now(),
+            source_url: engine.current_url.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_gen: Arc::new(AtomicU64::new(0)),
+            sink: sink.clone(),
+            stream: Arc::new(Mutex::new(None)),
+            resolved: Arc::new(Mutex::new(None)),
+            worker: None,
+        };
+        assert!(slot.fresh());
+        slot.prepared_at -= Duration::from_secs(61);
+        assert!(!slot.fresh());
+        slot.prepared_at = Instant::now();
+        *slot.resolved.lock().unwrap() = Some(crate::search::ResolvedStream {
+            url: "https://cdn.test/?expire=1".into(),
+            ..Default::default()
+        });
+        assert!(!slot.fresh());
+        sink.on_error(StreamError::Other("reset".into()), "");
+        assert!(!sink.is_ready_for_handoff());
+        let cancel = slot.cancel.clone();
+        engine.gapless = Some(slot);
+        engine.set_paused(true);
+        assert!(engine.gapless.is_none());
+        assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn gapless_deadline_falls_back_only_without_post_handoff_pcm_or_eof() {
+        let now = Instant::now();
+        for (bytes, eof) in [(0, false), (8, false), (0, true)] {
+            let mut engine = loading_engine();
+            engine.resolve_file_loaded_autoplay();
+            engine.position = 0.25;
+            let old = engine.load_events();
+            *engine.resolved_stream.lock().unwrap() = Some(Default::default());
+            engine.gapless_handoff_deadline =
+                Some(now + Duration::from_secs_f64(GAPLESS_HANDOFF_PCM_TIMEOUT_SECS));
+            old.pcm_bytes_seen.store(bytes, Ordering::Release);
+            old.producer_eof.store(eof, Ordering::Release);
+            assert!(engine
+                .check_stream_progress(now + Duration::from_millis(2999))
+                .is_empty());
+            let updates = engine.check_stream_progress(now + Duration::from_secs(3));
+            assert!(engine.gapless_handoff_deadline.is_none());
+            if bytes == 0 && !eof {
+                assert!(!old.is_current());
+                assert!(engine.resolved_stream.lock().unwrap().is_none());
+                assert_eq!(engine.pcm_seek_offset, 0.25);
+                assert_eq!(engine.network_retries, 0);
+                assert_eq!(
+                    updates,
+                    [
+                        AudioUpdate::CacheInvalidated(engine.current_url.clone()),
+                        AudioUpdate::Buffering(true)
+                    ]
+                );
+                engine.load_events().send(EngineEvent::FileLoaded);
+                assert_eq!(engine.drain_events(), [AudioUpdate::PlayState(true)]);
+                assert!(!engine.tick.0.lock().unwrap().buffering);
+            } else {
+                assert!(updates.is_empty());
+                assert!(old.is_current());
+            }
+        }
     }
 
     #[test]
@@ -1444,8 +1836,9 @@ mod tests {
         let mut target = None;
         let samples = vec![0.25_f32; 16];
         assert_eq!(sink.push_pcm(&samples, &mut target), 16);
-        assert!(sink.is_ready_for_handoff());
+        assert!(!sink.is_ready_for_handoff());
         sink.on_eof();
+        assert!(sink.is_ready_for_handoff());
 
         let engine = AudioEngine::new(|| {}).unwrap();
         let dummy_backend = {
@@ -1480,6 +1873,7 @@ mod tests {
             let mut target = None;
             sink.push_pcm(&[0.5_f32; 8], &mut target);
             GaplessPrebuffer {
+                prepared_at: Instant::now(),
                 source_url: url.into(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 cancel_gen: Arc::new(AtomicU64::new(0)),

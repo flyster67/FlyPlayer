@@ -12,8 +12,8 @@ android {
         applicationId = "com.flyster67.flyplayer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.6.1"
+        versionCode = 10
+        versionName = "1.6.2"
     }
 
     val releaseKeystore = System.getenv("FLYPLAYER_KEYSTORE").orEmpty()

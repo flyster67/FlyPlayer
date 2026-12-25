@@ -4,6 +4,7 @@ mod art;
 mod audio_engine;
 mod audio_ffmpeg;
 mod audio_miniaudio;
+mod autostart;
 mod cache;
 mod config;
 mod discord_rpc;
@@ -949,6 +950,7 @@ fn sync_settings_folders_model(
 fn sync_settings_to_ui(ui: &AppWindow, cfg: &AppConfig) {
     ui.set_start_on_home(cfg.start_on_home);
     ui.set_cfg_start_on_home(cfg.start_on_home);
+    ui.set_cfg_launch_on_startup(cfg.launch_on_startup);
     ui.set_cfg_display_name(cfg.display_name.as_str().into());
     ui.set_cfg_os_user(config::resolve_welcome_name("").unwrap_or_default().into());
     ui.set_cfg_font_family(cfg.font_family.as_str().into());
@@ -1023,6 +1025,7 @@ fn read_settings_from_ui(ui: &AppWindow, config: &AppConfig) -> AppConfig {
         font_scale: FontScale::from_index(ui.get_cfg_font_scale()),
         ui_density: UiDensity::from_index(ui.get_cfg_ui_density()),
         start_on_home: ui.get_cfg_start_on_home(),
+        launch_on_startup: ui.get_cfg_launch_on_startup(),
         display_name: ui.get_cfg_display_name().to_string(),
         frosted_grain: ui.get_cfg_frosted_grain(),
         startup_prefetch_count: ui.get_cfg_prefetch_count().max(0) as usize,
@@ -1187,8 +1190,9 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
                 play_track(state, ui, next_track, None);
                 return;
             }
-            let current = state.playing_index.or(state.last_main_queue_index);
             let queue_len = state.queue.len();
+            let current =
+                effective_queue_index(state.playing_index, state.last_main_queue_index, queue_len);
             if let Some(idx) = state.shuffle.manual_next(current, queue_len) {
                 play_track_at(state, ui, idx);
             }
@@ -1252,6 +1256,7 @@ fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, a
         state.queue.iter().position(|t| t.identity_eq(cur))
     });
     state.playing_index = playing_idx;
+    state.prewarm_triggered_url.clear();
     if append {
         state.shuffle.sync_appended(state.queue.len(), playing_idx);
     } else {
@@ -1415,6 +1420,7 @@ fn add_track_to_playlist_and_sync(
                 let queue_len = state.queue.len();
                 let current = state.playing_index;
                 state.shuffle.sync_appended(queue_len, current);
+                state.prewarm_triggered_url.clear();
             }
             refresh_playlist_names(state, ui);
             if state.active_source == SourceMode::Playlists {
@@ -1487,13 +1493,33 @@ fn schedule_speculative_for_queue(state: &mut AppState, source: SourceMode) -> b
     true
 }
 
+fn effective_queue_index(
+    playing_index: Option<usize>,
+    last_main_queue_index: Option<usize>,
+    queue_len: usize,
+) -> Option<usize> {
+    playing_index
+        .or(last_main_queue_index)
+        .filter(|&i| i < queue_len)
+}
+
+fn refresh_next_track(state: &mut AppState) {
+    state.prewarm_triggered_url.clear();
+    state.audio.cancel_gapless();
+    schedule_next_prewarm(state);
+}
+
 fn schedule_next_prewarm(state: &AppState) {
     let Some(next_track) = cache::select_next_prewarm_track(
         state.up_next.tracks(),
         &state.queue,
         &state.shuffle,
         state.audio.repeat_mode,
-        state.playing_index,
+        effective_queue_index(
+            state.playing_index,
+            state.last_main_queue_index,
+            state.queue.len(),
+        ),
         &state.cache,
     )
     .cloned() else {
@@ -2574,6 +2600,7 @@ fn main() {
     }
 
     let (config, config_path) = AppConfig::load_or_create();
+    autostart::sync_if_enabled(config.launch_on_startup);
     let watcher = ConfigWatcher::new(config_path);
     let storage = Storage::new_default();
     let cache = TrackCache::load_default();
@@ -2618,7 +2645,11 @@ fn main() {
                                     &state.queue,
                                     &state.shuffle,
                                     state.audio.repeat_mode,
-                                    state.playing_index,
+                                    effective_queue_index(
+                                        state.playing_index,
+                                        state.last_main_queue_index,
+                                        state.queue.len(),
+                                    ),
                                 )
                                 .map(|next| {
                                     (
@@ -2629,6 +2660,8 @@ fn main() {
                                 });
                                 if let Some((url, cached, dur)) = next_info {
                                     state.audio.prepare_gapless(&url, cached, dur);
+                                } else {
+                                    state.audio.cancel_gapless();
                                 }
                             }
                             if let Ok(mut st) = state.remote_status.lock() {
@@ -2659,6 +2692,7 @@ fn main() {
                                 sync_external_media_state(&state);
                             }
                         }
+                        AudioUpdate::Buffering(buffering) => ui.set_is_buffering(buffering),
                         AudioUpdate::PlayState(playing) => {
                             let was_buffering = ui.get_is_buffering();
                             ui.set_is_buffering(false);
@@ -2708,10 +2742,9 @@ fn main() {
                             }
                             let mode = state.audio.repeat_mode;
                             let queue_len = state.queue.len();
-                            let current = state
-                                .playing_index
-                                .or(state.last_main_queue_index)
-                                .filter(|&i| i < queue_len);
+                            let current = effective_queue_index(
+                                state.playing_index, state.last_main_queue_index, queue_len,
+                            );
                             if mode == RepeatMode::One && state.playing_index.is_none() {
                                 if let Some(track) = state.current_track.clone() {
                                     play_track(&mut state, &ui, track, None);
@@ -3819,8 +3852,7 @@ fn main() {
                 let title = track.title.clone();
                 s.up_next.push_back(track);
                 refresh_up_next_ui(&s, &ui);
-                s.audio.cancel_gapless();
-                schedule_next_prewarm(&s);
+                refresh_next_track(&mut s);
                 set_status(&ui, &format!("Queued: {title}"), false);
             });
         });
@@ -4003,6 +4035,7 @@ fn main() {
                 s.queue = tracks;
                 let queue_len = s.queue.len();
                 s.shuffle.sync_replaced(queue_len, Some(ti));
+                s.prewarm_triggered_url.clear();
                 ui.set_playing_playlist_index(pidx);
                 play_track_at(&mut s, &ui, ti);
             });
@@ -4077,6 +4110,7 @@ fn main() {
                                 let current = s.playing_index;
                                 let queue_len = s.queue.len();
                                 s.shuffle.sync_removed(idx, queue_len, current);
+                                s.prewarm_triggered_url.clear();
                                 ui.set_playing_index(current.map(|i| i as i32).unwrap_or(-1));
                             }
                         }
@@ -4116,6 +4150,7 @@ fn main() {
                                 s.playing_index = playing_idx;
                                 let q_len = s.queue.len();
                                 s.shuffle.sync_replaced(q_len, playing_idx);
+                                s.prewarm_triggered_url.clear();
                                 ui.set_playing_index(playing_idx.map(|i| i as i32).unwrap_or(-1));
                             }
                         }
@@ -4159,11 +4194,11 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let queue_len = s.queue.len();
-                let current = s.playing_index;
+                let current =
+                    effective_queue_index(s.playing_index, s.last_main_queue_index, queue_len);
                 let enabled = s.shuffle.toggle(queue_len, current);
                 ui.set_shuffle_enabled(enabled);
-                s.audio.cancel_gapless();
-                schedule_next_prewarm(&s);
+                refresh_next_track(&mut s);
                 set_status(
                     &ui,
                     if enabled { "Shuffle: On" } else { "Shuffle: Off" },
@@ -4264,8 +4299,7 @@ fn main() {
                 let mut s = rc.borrow_mut();
                 let mode = s.audio.cycle_repeat();
                 ui.set_repeat_label(mode.label().into());
-                s.audio.cancel_gapless();
-                schedule_next_prewarm(&s);
+                refresh_next_track(&mut s);
                 set_status(
                     &ui,
                     match mode {
@@ -4561,6 +4595,7 @@ fn main() {
                 let current = state.playing_index;
                 let queue_len = state.queue.len();
                 state.shuffle.sync_removed(i, queue_len, current);
+                state.prewarm_triggered_url.clear();
                 ui.set_playing_index(
                     state
                         .playing_index
@@ -4715,6 +4750,7 @@ fn main() {
                             .push(track_to_item(&track, is_fav, &s.art_cache));
                         s.queue.push(track.clone());
                         s.shuffle.sync_appended(s.queue.len(), s.playing_index);
+                        s.prewarm_triggered_url.clear();
                         s.queue.len() - 1
                     };
                     let queue_len = s.queue.len();
@@ -5229,8 +5265,7 @@ fn main() {
                 let title = track.title.clone();
                 s.up_next.push_back(track);
                 refresh_up_next_ui(&s, &ui);
-                s.audio.cancel_gapless();
-                schedule_next_prewarm(&s);
+                refresh_next_track(&mut s);
                 set_status(&ui, &format!("Queued: {title}"), false);
             });
         });
@@ -5260,8 +5295,7 @@ fn main() {
                 let title = track.title.clone();
                 s.up_next.push_back(track);
                 refresh_up_next_ui(&s, &ui);
-                s.audio.cancel_gapless();
-                schedule_next_prewarm(&s);
+                refresh_next_track(&mut s);
                 set_status(&ui, &format!("Queued: {title}"), false);
             });
         });
@@ -5311,8 +5345,7 @@ fn main() {
                 };
                 if moved {
                     refresh_up_next_ui(&s, &ui);
-                    s.audio.cancel_gapless();
-                    schedule_next_prewarm(&s);
+                    refresh_next_track(&mut s);
                 }
             });
         });
@@ -5327,8 +5360,7 @@ fn main() {
                 let Ok(i) = usize::try_from(idx) else { return };
                 if s.up_next.remove(i).is_some() {
                     refresh_up_next_ui(&s, &ui);
-                    s.audio.cancel_gapless();
-                    schedule_next_prewarm(&s);
+                    refresh_next_track(&mut s);
                 }
             });
         });
@@ -5342,8 +5374,7 @@ fn main() {
                 let mut s = rc.borrow_mut();
                 s.up_next.clear();
                 refresh_up_next_ui(&s, &ui);
-                s.audio.cancel_gapless();
-                schedule_next_prewarm(&s);
+                refresh_next_track(&mut s);
                 trim_allocator();
             });
         });
@@ -5582,6 +5613,8 @@ fn main() {
             ensure_frosted_grain_image(&ui);
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                let os_autostart = autostart::is_enabled();
+                s.config.launch_on_startup = os_autostart;
                 s.settings_draft_folders = s.config.local_folders.clone();
                 sync_settings_folders_model(&s.settings_local_folders_model, &s.settings_draft_folders);
                 sync_settings_to_ui(&ui, &s.config);
@@ -5636,6 +5669,55 @@ fn main() {
             if let Some(ui) = weak.upgrade() {
                 ui.set_cfg_start_on_home(val);
             }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_cfg_toggle_launch_on_startup(move |val| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let prev = s.config.launch_on_startup;
+                match autostart::set_enabled(val) {
+                    Ok(()) => {
+                        s.config.launch_on_startup = val;
+                        let path = s.watcher.path.clone();
+                        match s.config.save(&path) {
+                            Ok(()) => {
+                                s.watcher.mark_synced();
+                                ui.set_cfg_launch_on_startup(val);
+                                set_status(
+                                    &ui,
+                                    if val {
+                                        "Launch on startup enabled"
+                                    } else {
+                                        "Launch on startup disabled"
+                                    },
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                let _ = autostart::set_enabled(prev);
+                                s.config.launch_on_startup = prev;
+                                ui.set_cfg_launch_on_startup(prev);
+                                set_status(
+                                    &ui,
+                                    &format!("Failed to save startup setting: {err}"),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        ui.set_cfg_launch_on_startup(prev);
+                        set_status(
+                            &ui,
+                            &format!("Failed to update startup setting: {err}"),
+                            true,
+                        );
+                    }
+                }
+            });
         });
     }
     {
@@ -5742,6 +5824,15 @@ fn main() {
                 let mut new_cfg = read_settings_from_ui(&ui, &s.config);
                 new_cfg.local_folders = s.settings_draft_folders.clone();
                 new_cfg.clamp();
+                let autostart_changed = s.config.launch_on_startup != new_cfg.launch_on_startup;
+                if autostart_changed {
+                    if let Err(err) = autostart::set_enabled(new_cfg.launch_on_startup) {
+                        new_cfg.launch_on_startup = s.config.launch_on_startup;
+                        ui.set_cfg_launch_on_startup(s.config.launch_on_startup);
+                        set_status(&ui, &format!("Failed to update startup setting: {err}"), true);
+                        return;
+                    }
+                }
                 let folders_changed = s.config.local_folders != new_cfg.local_folders;
                 let restart_rpc = s.config.discord_rpc != new_cfg.discord_rpc
                     || s.config.discord_client_id != new_cfg.discord_client_id;
@@ -5764,6 +5855,9 @@ fn main() {
                         set_status(&ui, "Settings saved", false);
                     }
                     Err(err) => {
+                        if autostart_changed {
+                            let _ = autostart::set_enabled(s.config.launch_on_startup);
+                        }
                         set_status(&ui, &format!("Failed to save settings: {err}"), true);
                     }
                 }
@@ -5804,6 +5898,9 @@ fn main() {
         with_global_state(|rc| {
             let mut s = rc.borrow_mut();
             if let Some(new_cfg) = s.watcher.poll_changed() {
+                if s.config.launch_on_startup != new_cfg.launch_on_startup {
+                    let _ = autostart::set_enabled(new_cfg.launch_on_startup);
+                }
                 let restart_rpc = s.config.discord_rpc != new_cfg.discord_rpc
                     || s.config.discord_client_id != new_cfg.discord_client_id;
                 s.config = new_cfg;
@@ -6383,6 +6480,33 @@ mod tests {
     }
 
     #[test]
+    fn up_next_prewarm_uses_last_main_index_and_shuffle_order() {
+        let current = effective_queue_index(None, Some(1), 3);
+        assert_eq!(current, Some(1));
+        assert_eq!(effective_queue_index(Some(0), Some(1), 3), Some(0));
+        assert_eq!(effective_queue_index(Some(3), Some(1), 3), None);
+        assert_eq!(effective_queue_index(None, Some(3), 3), None);
+        let queue = ["a", "b", "c"].map(|id| Track {
+            id: id.into(),
+            url: format!("https://example.test/{id}"),
+            ..Default::default()
+        });
+        let shuffle = ShuffleState {
+            enabled: true,
+            order: vec![1, 0, 2],
+            pos: 0,
+        };
+        let cache = cache::TrackCache::new_in_dir(Default::default());
+        let pick = |up: &[Track], mode| {
+            cache::select_next_prewarm_track(up, &queue, &shuffle, mode, current, &cache)
+                .map(|track| track.id.clone())
+        };
+        assert_eq!(pick(&[], RepeatMode::All).as_deref(), Some("a"));
+        assert_eq!(pick(&queue[2..], RepeatMode::Off).as_deref(), Some("c"));
+        assert_eq!(pick(&queue[2..], RepeatMode::One), None);
+    }
+
+    #[test]
     fn frosted_grain_is_a_nonempty_normalized_base_texture() {
         let image = generate_frosted_grain_image();
         assert_eq!((image.size().width, image.size().height), (128, 128));
@@ -6396,6 +6520,30 @@ mod tests {
             .iter()
             .all(|p| p.r == p.g && p.g == p.b && matches!(p.r, 180 | 255)));
         assert!(pixels.as_slice().iter().any(|p| p.a > 0));
+    }
+
+    #[test]
+    fn launch_on_startup_defaults_false_and_round_trips_ui() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        assert!(!ui.get_cfg_launch_on_startup());
+
+        let base = AppConfig::default();
+        assert!(!base.launch_on_startup);
+        sync_settings_to_ui(&ui, &base);
+        assert!(!ui.get_cfg_launch_on_startup());
+        assert!(!read_settings_from_ui(&ui, &base).launch_on_startup);
+
+        let enabled = AppConfig {
+            launch_on_startup: true,
+            ..base.clone()
+        };
+        sync_settings_to_ui(&ui, &enabled);
+        assert!(ui.get_cfg_launch_on_startup());
+        assert!(read_settings_from_ui(&ui, &base).launch_on_startup);
+
+        ui.set_cfg_launch_on_startup(false);
+        assert!(!read_settings_from_ui(&ui, &enabled).launch_on_startup);
     }
 
     #[test]
