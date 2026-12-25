@@ -89,12 +89,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -353,6 +355,9 @@ fun FlyApp(vm: PlayerViewModel) {
                 }
             }
 
+            if (vm.artistSheetOpen) {
+                ArtistSheet(vm, onPick = actions.onPick, onEdit = actions.onEdit)
+            }
             modal?.let { current ->
                 ModalHost(vm, current, settings, onPreview = { previewSettings = it }, onClose = {
                     previewSettings = null
@@ -465,16 +470,25 @@ private fun LibraryCard(
             online = isOnline,
             onQuery = { text ->
                 onQuery(text)
+                if (isOnline) vm.updateSearchSuggestions(text, source.online)
                 if (text.isEmpty() && isOnline) {
                     vm.search("")
                 }
             },
             onSubmit = {
+                vm.clearSearchSuggestions()
                 if (isOnline) {
                     vm.search(query)
                 }
             },
         )
+        if (isOnline && vm.searchSuggestions.isNotEmpty()) {
+            SearchSuggestionsDropdown(vm.searchSuggestions) { suggestion ->
+                onQuery(suggestion)
+                vm.clearSearchSuggestions()
+                vm.search(suggestion)
+            }
+        }
         when (source) {
             Source.Playlists -> {
                 CardBar(if (vm.playlists.isEmpty()) "Playlists" else "Playlists (${vm.playlists.size})") {
@@ -574,7 +588,25 @@ private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> U
         item { CardBar("Top Songs") {} }
         if (summary.topSongs.isEmpty()) item { Text("Play music to see your top songs.", color = muted, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale)) }
         itemsIndexed(summary.topSongs) { index, song ->
-            HomeSong(song.wrapped.title, song.wrapped.artist, "${index + 1}", "${song.wrapped.plays} plays", song.track != null, song.isRtl) {
+            HomeSong(
+                title = song.wrapped.title,
+                artist = song.wrapped.artist,
+                rank = "${index + 1}",
+                detail = "${song.wrapped.plays} plays",
+                enabled = song.track != null,
+                rtl = song.isRtl,
+                onArtistClick = if (song.wrapped.artist.isNotBlank()) {
+                    {
+                        val t = song.track
+                        vm.openArtistByName(
+                            name = song.wrapped.artist,
+                            channelId = t?.channelId,
+                            channelUrl = t?.channelUrl,
+                            source = t?.source ?: song.wrapped.source,
+                        )
+                    }
+                } else null,
+            ) {
                 song.track?.let { vm.play(listOf(it), 0) }
             }
         }
@@ -601,25 +633,84 @@ private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> U
         item { CardBar("Jump Back In") {} }
         if (summary.jumpBackIn.isEmpty()) item { Text("No recent tracks yet.", color = muted, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale)) }
         itemsIndexed(summary.jumpBackIn) { index, track ->
-            HomeSong(track.title, track.artist, "", track.source) { vm.play(summary.jumpBackIn, index) }
+            HomeSong(
+                title = track.title,
+                artist = track.artist,
+                rank = "",
+                detail = track.source,
+                onArtistClick = if (track.artist.isNotBlank()) { { vm.openArtist(track) } } else null,
+            ) { vm.play(summary.jumpBackIn, index) }
         }
     }
 }
 
 @Composable
 private fun HomeSong(title: String, artist: String, rank: String, detail: String, enabled: Boolean = true,
-    rtl: Boolean = isRtlText(title), onPlay: () -> Unit) {
+    rtl: Boolean = isRtlText(title), onArtistClick: (() -> Unit)? = null, onPlay: () -> Unit) {
     val theme = LocalFlyTheme.current
     Row(Modifier.fillMaxWidth().glassCard(8.dp).clickable(enabled = enabled, onClickLabel = "Play", onClick = onPlay)
         .heightIn(min = if (theme.uiDensity == UiDensity.Compact) 28.dp else 32.dp).padding(horizontal = 7.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         if (rank.isNotEmpty()) Text(rank, color = theme.accent, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
-        Text(if (artist.isBlank()) title else "$title · $artist", modifier = Modifier.weight(1f),
-            color = theme.border.a(if (enabled) 1f else 0.55f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis,
-            textAlign = if (rtl) TextAlign.Right else TextAlign.Left,
-            style = TextStyle(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr))
+        if (artist.isBlank() || onArtistClick == null) {
+            Text(if (artist.isBlank()) title else "$title · $artist", modifier = Modifier.weight(1f),
+                color = theme.border.a(if (enabled) 1f else 0.55f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                textAlign = if (rtl) TextAlign.Right else TextAlign.Left,
+                style = TextStyle(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr))
+        } else {
+            val artistRtl = isRtlText(artist)
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, color = theme.border.a(if (enabled) 1f else 0.55f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = if (rtl) TextAlign.Right else TextAlign.Left,
+                    style = TextStyle(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr),
+                    modifier = Modifier.weight(1f, fill = false))
+                Text("·", color = theme.border.a(0.45f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
+                Text(artist, color = theme.border.a(if (enabled) 0.78f else 0.5f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = if (artistRtl) TextAlign.Right else TextAlign.Left,
+                    style = TextStyle(textDirection = if (artistRtl) TextDirection.Rtl else TextDirection.Ltr, textDecoration = TextDecoration.Underline),
+                    modifier = Modifier.clickable(role = Role.Button, onClickLabel = "Open artist", onClick = onArtistClick))
+            }
+        }
         Text(detail, color = theme.border.a(0.65f), fontFamily = theme.fontFamily, fontSize = 10.sp.scaled(theme.fontScale), maxLines = 1)
         if (enabled) Icon(PlayIcon, contentDescription = null, tint = theme.accent, modifier = Modifier.size(12.dp))
+    }
+}
+
+@Composable
+private fun SearchSuggestionsDropdown(suggestions: List<String>, onSelect: (String) -> Unit) {
+    val theme = LocalFlyTheme.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .glassCard(radius = 11.dp, fillAlpha = maxOf(theme.opacity * 0.85f, 0.30f))
+            .padding(4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        suggestions.take(SEARCH_SUGGESTION_LIMIT).forEach { suggestion ->
+            val rtl = isRtlText(suggestion)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClickLabel = "Search suggestion") { onSelect(suggestion) }
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(SearchIcon, contentDescription = null, tint = theme.accent.a(0.75f), modifier = Modifier.size(13.dp))
+                Text(
+                    suggestion,
+                    color = Color.White,
+                    fontFamily = theme.fontFamily,
+                    fontSize = 12.5.sp.scaled(theme.fontScale),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = if (rtl) TextAlign.Right else TextAlign.Left,
+                    style = TextStyle(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }
 
@@ -713,6 +804,7 @@ private fun TrackList(vm: PlayerViewModel, tracks: List<Track>, actions: Library
                 onFavorite = { vm.toggleFavorite(track) },
                 onQueue = { vm.prewarmTrack(track); vm.queueNext(track) },
                 onEdit = if (track.isLocal) { { actions.onEdit(track) } } else null,
+                onArtistClick = if (track.artist.isNotBlank()) { { vm.openArtist(track) } } else null,
             )
         }
     }
@@ -817,6 +909,7 @@ private fun PlaylistCards(vm: PlayerViewModel, matches: (Track) -> Boolean, acti
                             height = 54.dp,
                             onQueue = { vm.prewarmTrack(track); vm.queueNext(track) },
                             onEdit = if (track.isLocal) { { actions.onEdit(track) } } else null,
+                            onArtistClick = if (track.artist.isNotBlank()) { { vm.openArtist(track) } } else null,
                         )
                     }
                 }
@@ -900,7 +993,20 @@ private fun MiniPlayer(vm: PlayerViewModel, art: ImageBitmap?, onExpand: () -> U
             ArtBox(art, 42.dp, 8.dp, 16.dp, 0.38f)
             Column(Modifier.weight(1f).padding(start = 2.dp)) {
                 Text(vm.metadata.title?.toString().orEmpty(), color = Color.White, fontFamily = theme.fontFamily, fontSize = 13.sp.scaled(theme.fontScale), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(vm.metadata.artist?.toString().orEmpty(), color = theme.border.a(0.66f), fontFamily = theme.fontFamily, fontSize = 11.5.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val miniArtist = vm.metadata.artist?.toString().orEmpty()
+                val miniTrack = vm.currentTrack()
+                Text(
+                    miniArtist,
+                    color = theme.border.a(if (miniTrack != null && miniArtist.isNotBlank()) 0.78f else 0.66f),
+                    fontFamily = theme.fontFamily,
+                    fontSize = 11.5.sp.scaled(theme.fontScale),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = if (miniTrack != null && miniArtist.isNotBlank()) TextStyle(textDecoration = TextDecoration.Underline) else TextStyle.Default,
+                    modifier = if (miniTrack != null && miniArtist.isNotBlank()) {
+                        Modifier.clickable(role = Role.Button, onClickLabel = "Open artist") { vm.openArtist(miniTrack) }
+                    } else Modifier,
+                )
                 if (vm.isBuffering) {
                     Text("Buffering...", color = theme.accent.a(0.85f), fontFamily = theme.fontFamily, fontSize = 10.sp.scaled(theme.fontScale), maxLines = 1)
                 }
@@ -993,11 +1099,29 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
                 textAlign = if (rtl) TextAlign.Right else TextAlign.Center, style = TextStyle(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr),
                 modifier = Modifier.fillMaxWidth(),
             )
-            Text(
-                artist, color = theme.border.a(0.68f), fontFamily = theme.fontFamily, fontSize = 13.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                textAlign = if (isRtlText(artist)) TextAlign.Right else TextAlign.Center,
-                style = TextStyle(textDirection = if (isRtlText(artist)) TextDirection.Rtl else TextDirection.Ltr), modifier = Modifier.fillMaxWidth(),
-            )
+            val artistClickable = current != null && artist.isNotBlank()
+            val artistRtl = isRtlText(artist)
+            Box(
+                Modifier.fillMaxWidth(),
+                contentAlignment = if (artistRtl) Alignment.CenterEnd else Alignment.Center,
+            ) {
+                Text(
+                    artist,
+                    color = theme.border.a(if (artistClickable) 0.80f else 0.68f),
+                    fontFamily = theme.fontFamily,
+                    fontSize = 13.sp.scaled(theme.fontScale),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = if (artistRtl) TextAlign.Right else TextAlign.Center,
+                    style = TextStyle(
+                        textDirection = if (artistRtl) TextDirection.Rtl else TextDirection.Ltr,
+                        textDecoration = if (artistClickable) TextDecoration.Underline else TextDecoration.None,
+                    ),
+                    modifier = if (artistClickable) {
+                        Modifier.clickable(role = Role.Button, onClickLabel = "Open artist") { vm.openArtist(current!!) }
+                    } else Modifier,
+                )
+            }
             if (vm.isBuffering) {
                 Text("Buffering...", color = theme.accent.a(0.85f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale), maxLines = 1)
             }
@@ -1100,6 +1224,114 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
             GlassButton(onClick = { current?.let(onAddToPlaylist) }, modifier = Modifier.widthIn(min = 92.dp).height(30.dp), enabled = current != null, shape = RoundedCornerShape(9.dp)) {
                 GlassText("+ Playlist")
             }
+        }
+    }
+}
+
+@Composable
+private fun ArtistSheet(vm: PlayerViewModel, onPick: (Track) -> Unit, onEdit: (Track) -> Unit) {
+    val theme = LocalFlyTheme.current
+    val context = LocalContext.current
+    val rtl = isRtlText(vm.artistName)
+    val browserUrl = vm.artistBrowserUrl
+    GlassModal(onDismiss = { vm.closeArtist() }, maxWidth = 440.dp) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                vm.artistName,
+                color = Color.White,
+                fontFamily = theme.fontFamily,
+                fontSize = 15.sp.scaled(theme.fontScale),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = if (rtl) TextAlign.Right else TextAlign.Left,
+                style = TextStyle(textDirection = if (rtl) TextDirection.Rtl else TextDirection.Ltr),
+                modifier = Modifier.weight(1f),
+            )
+            if (vm.artistSource.isNotBlank()) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(theme.accent.a(0.16f))
+                        .border(1.dp, theme.accent.a(0.45f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        vm.artistSource,
+                        color = theme.accent,
+                        fontFamily = theme.fontFamily,
+                        fontSize = 10.5.sp.scaled(theme.fontScale),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            GlassButton(onClick = { vm.closeArtist() }, modifier = Modifier.size(28.dp), shape = CircleShape, contentDescription = "Close artist view") {
+                Icon(CloseIcon, contentDescription = null, tint = theme.border.a(0.8f), modifier = Modifier.size(13.dp))
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            GlassButton(
+                onClick = { vm.playArtistAll(shuffle = false) },
+                enabled = vm.artistTracks.isNotEmpty(),
+                active = true,
+                modifier = Modifier.height(32.dp),
+            ) {
+                GlassText("Play All", color = theme.accent)
+            }
+            GlassButton(
+                onClick = { vm.playArtistAll(shuffle = true) },
+                enabled = vm.artistTracks.isNotEmpty(),
+                modifier = Modifier.height(32.dp),
+            ) {
+                GlassText("Shuffle")
+            }
+            if (!browserUrl.isNullOrBlank()) {
+                GlassButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(browserUrl)))
+                        }
+                    },
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    GlassText("Open in Browser")
+                }
+            }
+        }
+        when {
+            vm.artistLoading -> RtlLabel("Loading tracks...", color = theme.border.a(0.65f))
+            vm.artistError != null -> RtlLabel(vm.artistError.orEmpty(), color = theme.border.a(0.65f))
+            vm.artistTracks.isEmpty() -> RtlLabel("No tracks found for this artist.", color = theme.border.a(0.65f))
+            else -> {
+                LazyColumn(
+                    Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    itemsIndexed(vm.artistTracks, key = { _, track -> track.id }) { index, track ->
+                        TrackRow(
+                            track = track,
+                            isPlaying = vm.currentId == track.id,
+                            isFavorite = vm.isFavorite(track),
+                            onPlay = { vm.play(vm.artistTracks, index) },
+                            onLongPress = { vm.prewarmTrack(track); onPick(track) },
+                            onFavorite = { vm.toggleFavorite(track) },
+                            onQueue = { vm.prewarmTrack(track); vm.queueNext(track) },
+                            onEdit = if (track.isLocal) { { onEdit(track) } } else null,
+                            height = 54.dp,
+                        )
+                    }
+                }
+            }
+        }
+        GlassButton(onClick = { vm.closeArtist() }, modifier = Modifier.fillMaxWidth().height(30.dp)) {
+            GlassText("Close")
         }
     }
 }

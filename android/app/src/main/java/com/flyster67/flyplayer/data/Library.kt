@@ -28,6 +28,8 @@ data class Track(
     val source: String,
     // Not persisted: only used to match GP1 local share entries by size before fingerprinting.
     val sizeBytes: Long = 0,
+    val channelId: String? = null,
+    val channelUrl: String? = null,
 ) {
     val isLocal get() = source.equals(SOURCE_LOCAL, ignoreCase = true)
 
@@ -53,6 +55,10 @@ data class Track(
         .put("art_url", artUrl)
         .put("duration", durationSec)
         .put("source", source)
+        .apply {
+            channelId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("channel_id", it) }
+            channelUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { put("channel_url", it) }
+        }
 
     companion object {
         const val SOURCE_LOCAL = "Local"
@@ -72,6 +78,8 @@ data class Track(
                 artUrl = json.optString("art_url").ifEmpty { json.optString("artUrl") },
                 durationSec = json.optInt("duration"),
                 source = json.optString("source").ifEmpty { SOURCE_LOCAL },
+                channelId = json.optString("channel_id").trim().ifEmpty { null },
+                channelUrl = json.optString("channel_url").trim().ifEmpty { null },
             )
         }
     }
