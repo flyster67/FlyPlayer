@@ -43,6 +43,7 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var loudnessEnabled: Boolean = false
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    @OptIn(UnstableApi::class)
     private var currentAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var consecutiveErrors = 0
     private val retried403MediaIds = mutableSetOf<String>()
@@ -117,6 +118,7 @@ class PlaybackService : MediaSessionService() {
         loudnessEnhancer = null
     }
 
+    @OptIn(UnstableApi::class)
     private fun applyLoudnessEnhancer(sessionId: Int, enabled: Boolean) {
         releaseLoudnessEnhancer()
         if (!enabled || sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
