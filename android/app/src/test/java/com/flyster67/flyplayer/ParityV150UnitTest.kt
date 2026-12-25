@@ -133,6 +133,173 @@ class ParityV150UnitTest {
 
         assertEquals("UC_ID_ONLY_456", tracks[1].channelId)
         assertEquals("https://www.youtube.com/channel/UC_ID_ONLY_456", tracks[1].channelUrl)
+
+        val directEndpointJson = """
+            {
+              "contents": {
+                "twoColumnSearchResultsRenderer": {
+                  "primaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [
+                        {
+                          "itemSectionRenderer": {
+                            "contents": [
+                              {
+                                "videoRenderer": {
+                                  "videoId": "vidThree003",
+                                  "title": { "simpleText": "Song Three" },
+                                  "ownerText": {
+                                    "simpleText": "Direct Artist",
+                                    "navigationEndpoint": {
+                                      "commandMetadata": {
+                                        "webCommandMetadata": { "url": "/@directartist" }
+                                      },
+                                      "browseEndpoint": { "browseId": "UC_DIRECT_789" }
+                                    }
+                                  },
+                                  "lengthText": { "simpleText": "2:00" }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val directTracks = Online.parseInnertubeSearchJson(directEndpointJson)!!.first
+        assertEquals("UC_DIRECT_789", directTracks[0].channelId)
+        assertEquals("https://www.youtube.com/@directartist", directTracks[0].channelUrl)
+    }
+
+    @Test
+    fun innertubeBrowseLockupViewModelParsing() {
+        val browseJson = """
+            {
+              "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                  "tabs": [
+                    {
+                      "tabRenderer": {
+                        "content": {
+                          "richGridRenderer": {
+                            "contents": [
+                              {
+                                "richItemRenderer": {
+                                  "content": {
+                                    "lockupViewModel": {
+                                      "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                      "contentId": "lockupVid01",
+                                      "metadata": {
+                                        "lockupMetadataViewModel": {
+                                          "title": { "content": "Lockup Video One" }
+                                        }
+                                      },
+                                      "contentImage": {
+                                        "thumbnailViewModel": {
+                                          "image": {
+                                            "sources": [
+                                              { "url": "https://i.ytimg.com/vi/lockupVid01/hqdefault.jpg", "height": 360 }
+                                            ]
+                                          },
+                                          "overlays": [
+                                            {
+                                              "thumbnailBottomOverlayViewModel": {
+                                                "badges": [
+                                                  { "thumbnailBadgeViewModel": { "text": "2:34" } }
+                                                ]
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "richItemRenderer": {
+                                  "content": {
+                                    "lockupViewModel": {
+                                      "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                                      "contentId": "PL_IGNORED",
+                                      "metadata": {
+                                        "lockupMetadataViewModel": {
+                                          "title": { "content": "Ignored Playlist" }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "tabRenderer": {
+                        "content": {
+                          "horizontalListRenderer": {
+                            "items": [
+                              {
+                                "lockupViewModel": {
+                                  "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                  "metadata": {
+                                    "lockupMetadataViewModel": {
+                                      "title": { "content": "Fallback WatchId Video" }
+                                    }
+                                  },
+                                  "rendererContext": {
+                                    "commandContext": {
+                                      "onTap": {
+                                        "innertubeCommand": {
+                                          "watchEndpoint": { "videoId": "lockupVid02" }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "lockupViewModel": {
+                                  "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                  "contentId": "lockupVid01",
+                                  "metadata": {
+                                    "lockupMetadataViewModel": {
+                                      "title": { "content": "Duplicate Lockup" }
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val tracks = Online.parseInnertubeBrowseJson(
+            json = browseJson,
+            fallbackArtist = "otuka",
+            fallbackChannelId = "UCOsWiNp00nogLqQ0x0mwdhg",
+        )
+        assertEquals(2, tracks.size)
+        assertEquals(listOf("lockupVid01", "lockupVid02"), tracks.map { it.id })
+        assertEquals("Lockup Video One", tracks[0].title)
+        assertEquals("https://i.ytimg.com/vi/lockupVid01/hqdefault.jpg", tracks[0].artUrl)
+        assertEquals(154, tracks[0].durationSec)
+        assertEquals("otuka", tracks[0].artist)
+        assertEquals("UCOsWiNp00nogLqQ0x0mwdhg", tracks[0].channelId)
+        assertEquals("https://www.youtube.com/channel/UCOsWiNp00nogLqQ0x0mwdhg", tracks[0].channelUrl)
+        assertEquals("Fallback WatchId Video", tracks[1].title)
     }
 
     @Test
@@ -236,6 +403,13 @@ class ParityV150UnitTest {
                     "permalink_url": "https://soundcloud.com/artist-two",
                     "avatar_url": "https://i1.sndcdn.com/avatars-2.jpg"
                   }
+                },
+                {
+                  "kind": "track",
+                  "title": "Cloud Anthem Duplicate",
+                  "permalink_url": "https://soundcloud.com/dj/cloud-anthem",
+                  "duration": 182400,
+                  "user": { "id": 987654, "username": "DJ Cloud", "permalink_url": "https://soundcloud.com/dj" }
                 },
                 {
                   "kind": "playlist",

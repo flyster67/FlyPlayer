@@ -1195,7 +1195,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         source: String = "",
     ) {
         val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() || trimmed.equals("Unknown Artist", ignoreCase = true)) return
         artistJob?.cancel()
         val gen = ++artistGeneration
         val resolvedSource = source.ifBlank { online.label }
@@ -1217,8 +1217,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     Online.fetchArtistTracks(trimmed, channelId, channelUrl, resolvedSource)
                 }
                 if (artistGeneration == gen) {
-                    artistTracks = tracks
-                    if (tracks.isEmpty()) {
+                    artistTracks = tracks.distinctBy { it.id }
+                    if (artistTracks.isEmpty()) {
                         artistError = "No tracks found for this artist."
                     }
                 }
