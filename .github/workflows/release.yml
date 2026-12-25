@@ -161,6 +161,11 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-m2-${{ runner.os }}-4.14.1
+
       - name: Prepare Android signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -189,7 +194,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Test and build Android release
-        run: cd android && chmod +x gradlew && ./gradlew testDebugUnitTest assembleRelease lintDebug --no-daemon
+        run: cd android && chmod +x gradlew && ./gradlew testDebugUnitTest assembleRelease lintDebug -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2/ --no-daemon
 
       - name: Package Android release
         run: cp android/app/build/outputs/apk/release/app-release.apk FlyPlayer-android.apk

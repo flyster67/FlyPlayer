@@ -64,7 +64,12 @@ android {
         // Robolectric screenshot test (ScreenshotTest) renders the real UI on the JVM.
         unitTests.isIncludeAndroidResources = true
         // OnlineLiveTest only runs with -Plive (it needs the real YouTube/SoundCloud).
-        unitTests.all { it.systemProperty("live", project.hasProperty("live").toString()) }
+        unitTests.all {
+            it.systemProperty("live", project.hasProperty("live").toString())
+            System.getProperty("robolectric.dependency.repo.url")?.let { url ->
+                it.systemProperty("robolectric.dependency.repo.url", url)
+            }
+        }
     }
 }
 
