@@ -93,6 +93,8 @@ struct AppState {
     suggestion_gen: Arc<AtomicU64>,
     recent_queries: Vec<String>,
     last_hovered_track_key: String,
+    speculative_batch_keys: HashSet<String>,
+    speculative_batch_started: Option<std::time::Instant>,
     lyrics_model: Rc<VecModel<LyricLineItem>>,
     settings_local_folders_model: Rc<VecModel<SharedString>>,
     settings_draft_folders: Vec<String>,
@@ -1006,7 +1008,7 @@ fn refresh_up_next_ui(state: &AppState, ui: &AppWindow) {
     }
 }
 
-fn schedule_speculative_for_queue(state: &AppState, source: SourceMode) -> bool {
+fn schedule_speculative_for_queue(state: &mut AppState, source: SourceMode) -> bool {
     if !matches!(source, SourceMode::YouTube | SourceMode::SoundCloud) {
         return false;
     }
@@ -1022,6 +1024,8 @@ fn schedule_speculative_for_queue(state: &AppState, source: SourceMode) -> bool 
     if candidates.is_empty() {
         return false;
     }
+    state.speculative_batch_keys = candidates.iter().map(Track::key).collect();
+    state.speculative_batch_started = Some(std::time::Instant::now());
     state
         .prewarm
         .schedule_speculative(candidates, |track, resolved| {
@@ -1073,6 +1077,20 @@ fn maybe_speculative_prewarm(state: &mut AppState, track: Track) {
     if key.is_empty() || state.last_hovered_track_key == key {
         return;
     }
+    // Don't cancel a fresh in-flight top-5 speculative batch on row hover.
+    if state.speculative_batch_keys.contains(&key)
+        && state
+            .speculative_batch_started
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    {
+        return;
+    }
+    if state
+        .speculative_batch_started
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    {
+        return;
+    }
     state.last_hovered_track_key = key;
     state
         .prewarm
@@ -1094,8 +1112,9 @@ fn open_url_in_browser(url: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", trimmed]);
+        // Use rundll32 instead of cmd /C start so `&` in query URLs is never parsed by cmd.exe.
+        let mut cmd = Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", trimmed]);
         hide_window(&mut cmd);
         let _ = cmd.spawn();
     }
@@ -1809,7 +1828,7 @@ fn make_search_callback(
                             state.cache.record_search_results(source, &query, &tracks);
                         }
                         apply_queue_to_ui(&mut state, &ui, tracks, !replace);
-                        if replace && schedule_speculative_for_queue(&state, source) {
+                        if replace && schedule_speculative_for_queue(&mut state, source) {
                             speculative_scheduled.store(true, Ordering::Release);
                         }
                         ui.set_show_load_more(has_more);
@@ -1837,7 +1856,7 @@ fn make_search_callback(
                         let _ = state.cache.save();
                         if !speculative_scheduled.load(Ordering::Acquire) && !state.queue.is_empty()
                         {
-                            if schedule_speculative_for_queue(&state, source) {
+                            if schedule_speculative_for_queue(&mut state, source) {
                                 speculative_scheduled.store(true, Ordering::Release);
                             }
                         }
@@ -2409,6 +2428,8 @@ fn main() {
         suggestion_gen: Arc::new(AtomicU64::new(0)),
         recent_queries: Vec::new(),
         last_hovered_track_key: String::new(),
+        speculative_batch_keys: HashSet::new(),
+        speculative_batch_started: None,
         lyrics_model,
         settings_local_folders_model,
         settings_draft_folders,
@@ -3028,9 +3049,7 @@ fn main() {
         });
     }
     {
-        let weak = ui.as_weak();
         ui.on_artist_open_browser(move || {
-            let _ = &weak;
             with_global_state(|rc| {
                 let s = rc.borrow();
                 if let Some(url) = s.artist_browser_url.as_deref() {
