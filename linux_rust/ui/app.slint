@@ -190,11 +190,18 @@ component HomeTrackList inherits ListView {
     in property <[HomeTrackItem]> tracks;
     in property <bool> ranked: false;
     callback play(int);
+    callback artist-clicked(int);
     for item[idx] in root.tracks : Rectangle {
         height: 36px;
         border-radius: 8px;
         background: item.is-playing ? Theme.accent-color.with-alpha(0.15)
             : touch.has-hover ? Theme.border-color.with-alpha(0.08) : transparent;
+        touch := TouchArea {
+            accessible-role: button;
+            accessible-label: "Play " + item.title;
+            mouse-cursor: pointer;
+            clicked => { root.play(idx); }
+        }
         HorizontalLayout {
             padding-left: 4px;
             padding-right: 4px;
@@ -219,12 +226,33 @@ component HomeTrackList inherits ListView {
                     font-weight: 600;
                     overflow: elide;
                 }
-                Text {
-                    text: item.artist == "" ? item.source : item.artist;
-                    horizontal-alignment: item.is-rtl ? right : left;
-                    color: Theme.border-color.with-alpha(0.65);
-                    font-size: 10.5px * Theme.font-scale;
-                    overflow: elide;
+                HorizontalLayout {
+                    alignment: item.is-rtl ? end : start;
+                    Rectangle {
+                        height: home-artist-txt.preferred-height;
+                        home-artist-txt := Text {
+                            width: 100%;
+                            text: item.artist == "" ? item.source : item.artist;
+                            horizontal-alignment: item.is-rtl ? right : left;
+                            color: home-artist-touch.has-hover && item.artist != ""
+                                ? Theme.accent-color
+                                : Theme.border-color.with-alpha(0.65);
+                            font-size: 10.5px * Theme.font-scale;
+                            overflow: elide;
+                        }
+                        if item.artist != "" && home-artist-touch.has-hover : Rectangle {
+                            x: 0;
+                            y: parent.height - 1px;
+                            width: 100%;
+                            height: 1px;
+                            background: Theme.accent-color;
+                        }
+                        home-artist-touch := TouchArea {
+                            enabled: item.artist != "";
+                            mouse-cursor: item.artist != "" ? pointer : default;
+                            clicked => { root.artist-clicked(idx); }
+                        }
+                    }
                 }
             }
             Text {
@@ -240,12 +268,6 @@ component HomeTrackList inherits ListView {
                 fill: Theme.accent-color;
                 commands: "M8 5v14l11-7z";
             }
-        }
-        touch := TouchArea {
-            accessible-role: button;
-            accessible-label: "Play " + item.title;
-            mouse-cursor: pointer;
-            clicked => { root.play(idx); }
         }
     }
 }
@@ -267,12 +289,15 @@ component TrackRow inherits Rectangle {
     in property <bool> mp4-extract-busy: false;
     in property <bool> show-save-local: false;
     in property <bool> save-local-busy: false;
+    in property <bool> show-add-playlist: false;
     in property <bool> show-reorder: false;
     in property <bool> can-move-up: false;
     in property <bool> can-move-down: false;
     callback row-clicked();
     callback row-double-clicked();
     callback row-right-clicked();
+    callback row-hovered();
+    callback artist-clicked();
     callback fav-clicked();
     callback remove-clicked();
     callback rename-track-clicked();
@@ -281,6 +306,7 @@ component TrackRow inherits Rectangle {
     callback extract-mp3-clicked();
     callback queue-clicked();
     callback save-local-clicked();
+    callback add-playlist-clicked();
     callback move-up-clicked();
     callback move-down-clicked();
 
@@ -313,6 +339,11 @@ component TrackRow inherits Rectangle {
 
         row-touch := TouchArea {
             mouse-cursor: pointer;
+            changed has-hover => {
+                if (self.has-hover) {
+                    root.row-hovered();
+                }
+            }
             clicked => { root.row-clicked(); }
             double-clicked => { root.row-double-clicked(); }
             pointer-event(ev) => {
@@ -366,12 +397,33 @@ component TrackRow inherits Rectangle {
                     font-weight: 600;
                     overflow: elide;
                 }
-                Text {
-                    text: root.track.artist;
-                    horizontal-alignment: root.track.is-rtl ? right : left;
-                    color: Theme.border-color.with-alpha(0.66);
-                    font-size: 11.5px * Theme.font-scale;
-                    overflow: elide;
+                HorizontalLayout {
+                    alignment: root.track.is-rtl ? end : start;
+                    Rectangle {
+                        height: row-artist-txt.preferred-height;
+                        row-artist-txt := Text {
+                            width: 100%;
+                            text: root.track.artist;
+                            horizontal-alignment: root.track.is-rtl ? right : left;
+                            color: row-artist-touch.has-hover && root.track.artist != "" && root.track.artist != "Unknown Artist"
+                                ? Theme.accent-color
+                                : Theme.border-color.with-alpha(0.66);
+                            font-size: 11.5px * Theme.font-scale;
+                            overflow: elide;
+                        }
+                        if row-artist-touch.has-hover && root.track.artist != "" && root.track.artist != "Unknown Artist" : Rectangle {
+                            x: 0;
+                            y: parent.height - 1px;
+                            width: 100%;
+                            height: 1px;
+                            background: Theme.accent-color;
+                        }
+                        row-artist-touch := TouchArea {
+                            enabled: root.track.artist != "" && root.track.artist != "Unknown Artist";
+                            mouse-cursor: self.enabled ? pointer : default;
+                            clicked => { root.artist-clicked(); }
+                        }
+                    }
                 }
             }
 
@@ -446,6 +498,22 @@ component TrackRow inherits Rectangle {
                     viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
                     fill: parent.has-hover ? Theme.accent-color : Theme.border-color.with-alpha(0.65);
                     commands: "M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-3v4h-4v2h4v4h2v-4h4v-2h-4v-4z";
+                }
+            }
+
+            if root.show-add-playlist : TouchArea {
+                width: 24px; height: 24px;
+                y: (parent.height - self.height) / 2;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Add to playlist";
+                clicked => { root.add-playlist-clicked(); }
+                Path {
+                    width: 14px; height: 14px;
+                    x: 5px; y: 5px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                    fill: parent.has-hover ? Theme.accent-color : Theme.border-color.with-alpha(0.60);
+                    commands: "M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z";
                 }
             }
 
@@ -659,6 +727,7 @@ export component AppWindow inherits Window {
     // Now playing properties
     in-out property <string> current-title: "Nothing playing";
     in-out property <string> current-artist: "Pick a track from the list";
+    in-out property <bool> current-artist-clickable: false;
     in-out property <bool> current-has-art: false;
     in-out property <image> current-art;
     in-out property <bool> current-is-fav: false;
@@ -680,6 +749,16 @@ export component AppWindow inherits Window {
     in-out property <bool> show-queue-overlay: false;
     in-out property <[TrackItem]> up-next-tracks: [];
     in-out property <int> up-next-count: 0;
+    in-out property <bool> show-artist-view: false;
+    in-out property <string> artist-view-name: "";
+    in-out property <string> artist-view-source: "";
+    in-out property <bool> artist-view-is-rtl: false;
+    in-out property <bool> artist-view-loading: false;
+    in-out property <string> artist-view-status: "";
+    in-out property <bool> artist-view-can-open-browser: false;
+    in-out property <[TrackItem]> artist-tracks: [];
+    in-out property <bool> show-search-suggestions: false;
+    in-out property <[string]> search-suggestions: [];
     in-out property <bool> show-lyrics-drawer: false;
     in-out property <[LyricLineItem]> lyrics-lines: [];
     in-out property <int> lyrics-active-index: -1;
@@ -782,13 +861,28 @@ export component AppWindow inherits Window {
     callback home-shuffle-playlist(string);
     callback search-changed(string);
     callback search-submitted(string);
+    callback search-suggestion-clicked(string);
+    callback dismiss-search-suggestions();
     callback retry-search();
     callback load-more();
     callback browse-local();
 
     callback track-selected(int);
+    callback track-hovered(int);
     callback track-activated(int);
+    callback track-artist-clicked(int);
     callback track-fav-toggled(int);
+    callback home-top-artist-clicked(int);
+    callback home-recent-artist-clicked(int);
+    callback current-artist-clicked();
+    callback close-artist-view();
+    callback artist-play-all();
+    callback artist-shuffle-all();
+    callback artist-open-browser();
+    callback artist-track-activated(int);
+    callback artist-track-hovered(int);
+    callback artist-track-fav-toggled(int);
+    callback artist-track-queued(int);
     callback extract-mp3(int);
     callback queue-track(int);
     callback save-track-to-local(int);
@@ -811,6 +905,7 @@ export component AppWindow inherits Window {
 
     callback playlist-toggle-expanded(int);
     callback playlist-track-activated(int, int);
+    callback playlist-track-artist-clicked(int, int);
     callback playlist-track-fav-toggled(int, int);
     callback playlist-track-remove(int, int);
     callback playlist-queue-track(int, int);
@@ -896,7 +991,7 @@ export component AppWindow inherits Window {
     private property <bool> shortcuts-blocked: root.show-playlist-picker || root.show-name-modal
         || root.show-share-modal || root.show-settings-modal || root.show-tiktok-modal
         || root.show-delete-modal || root.show-spotify-done-modal
-        || root.show-queue-overlay || root.show-lyrics-drawer
+        || root.show-queue-overlay || root.show-lyrics-drawer || root.show-artist-view
         || root.show-stats-modal || root.show-tag-editor-modal;
 
     forward-focus: key-handler;
@@ -904,6 +999,9 @@ export component AppWindow inherits Window {
     key-handler := FocusScope {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
+                if (root.show-search-suggestions) {
+                    root.dismiss-search-suggestions();
+                }
                 root.show-spotify-done-modal = false;
                 root.show-playlist-picker = false;
                 root.show-name-modal = false;
@@ -919,6 +1017,9 @@ export component AppWindow inherits Window {
                 }
                 if (root.show-lyrics-drawer) {
                     root.close-lyrics();
+                }
+                if (root.show-artist-view) {
+                    root.close-artist-view();
                 }
                 root.show-delete-modal = false;
                 if (root.show-tiktok-modal) {
@@ -1295,6 +1396,7 @@ export component AppWindow inherits Window {
                                 tracks: root.home-top-tracks;
                                 ranked: true;
                                 play(idx) => { root.home-play-top(idx); }
+                                artist-clicked(idx) => { root.home-top-artist-clicked(idx); }
                             }
                         }
                         VerticalLayout {
@@ -1330,6 +1432,7 @@ export component AppWindow inherits Window {
                                 HomeTrackList {
                                     tracks: root.home-recent-tracks;
                                     play(idx) => { root.home-play-recent(idx); }
+                                    artist-clicked(idx) => { root.home-recent-artist-clicked(idx); }
                                 }
                             }
                         }
@@ -1352,12 +1455,33 @@ export component AppWindow inherits Window {
                                     font-weight: 600;
                                     overflow: elide;
                                 }
-                                Text {
-                                    text: root.current-artist;
-                                    horizontal-alignment: root.current-is-rtl ? right : left;
-                                    color: Theme.border-color.with-alpha(0.65);
-                                    font-size: 11px * Theme.font-scale;
-                                    overflow: elide;
+                                HorizontalLayout {
+                                    alignment: root.current-is-rtl ? end : start;
+                                    Rectangle {
+                                        height: home-np-artist-txt.preferred-height;
+                                        home-np-artist-txt := Text {
+                                            width: 100%;
+                                            text: root.current-artist;
+                                            horizontal-alignment: root.current-is-rtl ? right : left;
+                                            color: home-np-artist-touch.has-hover && root.current-artist-clickable
+                                                ? Theme.accent-color
+                                                : Theme.border-color.with-alpha(0.65);
+                                            font-size: 11px * Theme.font-scale;
+                                            overflow: elide;
+                                        }
+                                        if home-np-artist-touch.has-hover && root.current-artist-clickable : Rectangle {
+                                            x: 0;
+                                            y: parent.height - 1px;
+                                            width: 100%;
+                                            height: 1px;
+                                            background: Theme.accent-color;
+                                        }
+                                        home-np-artist-touch := TouchArea {
+                                            enabled: root.current-artist-clickable;
+                                            mouse-cursor: root.current-artist-clickable ? pointer : default;
+                                            clicked => { root.current-artist-clicked(); }
+                                        }
+                                    }
                                 }
                             }
                             for action[idx] in [
@@ -1655,6 +1779,12 @@ export component AppWindow inherits Window {
                                             root.selected-index = idx;
                                             root.track-selected(idx);
                                         }
+                                        row-hovered => {
+                                            root.track-hovered(idx);
+                                        }
+                                        artist-clicked => {
+                                            root.track-artist-clicked(idx);
+                                        }
                                         row-double-clicked => {
                                             root.selected-index = idx;
                                             root.track-activated(idx);
@@ -1689,6 +1819,56 @@ export component AppWindow inherits Window {
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                     wrap: word-wrap;
+                                }
+
+                                // Debounced Search Suggestions dropdown (strictly if-gated, zero idle RAM).
+                                if !root.mini-mode && root.show-search-suggestions && root.active-tab != "home" && root.active-source < 3 && !root.shortcuts-blocked : Rectangle {
+                                    x: 0;
+                                    y: 0;
+                                    width: parent.width;
+                                    height: sug-list.preferred-height + 8px;
+                                    border-radius: 10px;
+                                    clip: true;
+                                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.94));
+                                    border-width: 1px;
+                                    border-color: Theme.border-color.with-alpha(0.20);
+
+                                    sug-list := VerticalLayout {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: parent.width - 8px;
+                                        spacing: 2px;
+                                        for sug in root.search-suggestions : Rectangle {
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            background: sug-touch.has-hover ? Theme.accent-color.with-alpha(0.18) : transparent;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                spacing: 8px;
+                                                Path {
+                                                    width: 12px; height: 12px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                                                    fill: sug-touch.has-hover ? Theme.accent-color : Theme.border-color.with-alpha(0.45);
+                                                    commands: "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: sug;
+                                                    color: sug-touch.has-hover ? #FFFFFF : Theme.border-color.with-alpha(0.88);
+                                                    font-size: 12px * Theme.font-scale;
+                                                    vertical-alignment: center;
+                                                    horizontal-alignment: root.search-is-rtl ? right : left;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            sug-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.search-suggestion-clicked(sug); }
+                                            }
+                                        }
+                                    }
                                 }
 
                                 // Stacked Collapsible Playlists View
@@ -1852,6 +2032,9 @@ export component AppWindow inherits Window {
                                                             root.selected-playlist-index = pidx;
                                                             root.selected-playlist-track-index = tidx;
                                                         }
+                                                        artist-clicked => {
+                                                            root.playlist-track-artist-clicked(pidx, tidx);
+                                                        }
                                                         row-double-clicked => {
                                                             root.selected-playlist-index = pidx;
                                                             root.selected-playlist-track-index = tidx;
@@ -1990,12 +2173,33 @@ export component AppWindow inherits Window {
                                     horizontal-alignment: root.current-is-rtl ? right : center;
                                     overflow: elide;
                                 }
-                                Text {
-                                    text: root.current-artist;
-                                    color: Theme.border-color.with-alpha(0.68);
-                                    font-size: 13px * Theme.font-scale;
-                                    horizontal-alignment: root.current-is-rtl ? right : center;
-                                    overflow: elide;
+                                HorizontalLayout {
+                                    alignment: root.current-is-rtl ? end : center;
+                                    Rectangle {
+                                        height: np-artist-txt.preferred-height;
+                                        np-artist-txt := Text {
+                                            width: 100%;
+                                            text: root.current-artist;
+                                            color: np-artist-touch.has-hover && root.current-artist-clickable
+                                                ? Theme.accent-color
+                                                : Theme.border-color.with-alpha(0.68);
+                                            font-size: 13px * Theme.font-scale;
+                                            horizontal-alignment: root.current-is-rtl ? right : center;
+                                            overflow: elide;
+                                        }
+                                        if np-artist-touch.has-hover && root.current-artist-clickable : Rectangle {
+                                            x: 0;
+                                            y: parent.height - 1px;
+                                            width: 100%;
+                                            height: 1px;
+                                            background: Theme.accent-color;
+                                        }
+                                        np-artist-touch := TouchArea {
+                                            enabled: root.current-artist-clickable;
+                                            mouse-cursor: root.current-artist-clickable ? pointer : default;
+                                            clicked => { root.current-artist-clicked(); }
+                                        }
+                                    }
                                 }
                                 if root.is-buffering : Text {
                                     text: "Buffering...";
@@ -2482,6 +2686,141 @@ export component AppWindow inherits Window {
                                     horizontal-alignment: line.is-rtl ? right : center;
                                     wrap: word-wrap;
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // On-demand In-App Artist View (strictly if-gated, zero idle RAM).
+            if !root.mini-mode && root.show-artist-view : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.32);
+
+                TouchArea { clicked => { root.close-artist-view(); } }
+
+                Rectangle {
+                    width: min(640px, parent.width - 40px);
+                    height: min(560px, parent.height - 40px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    clip: true;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.92));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            height: 34px;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.artist-view-name;
+                                horizontal-alignment: root.artist-view-is-rtl ? right : left;
+                                color: #FFFFFF;
+                                font-size: 17px * Theme.font-scale;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.artist-view-source != "" : Rectangle {
+                                width: artist-src-txt.preferred-width + 16px;
+                                height: 22px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 11px;
+                                background: Theme.accent-color.with-alpha(0.16);
+                                border-width: 1px;
+                                border-color: Theme.accent-color.with-alpha(0.42);
+                                artist-src-txt := Text {
+                                    text: root.artist-view-source;
+                                    color: Theme.accent-color;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            GlassButton {
+                                width: 54px;
+                                height: 30px;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.close-artist-view(); }
+                                Text { text: "Close"; color: Theme.border-color.with-alpha(0.8); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 8px;
+                            GlassButton {
+                                width: 78px;
+                                active: true;
+                                enabled: root.artist-tracks.length > 0;
+                                clicked => { root.artist-play-all(); }
+                                Text { text: "Play All"; color: Theme.accent-color; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            GlassButton {
+                                width: 72px;
+                                enabled: root.artist-tracks.length > 0;
+                                clicked => { root.artist-shuffle-all(); }
+                                Text { text: "Shuffle"; color: #FFFFFF; font-size: 12px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            if root.artist-view-can-open-browser : GlassButton {
+                                width: 120px;
+                                clicked => { root.artist-open-browser(); }
+                                Text { text: "Open in Browser"; color: #FFFFFF; font-size: 12px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.artist-tracks.length > 0 : Text {
+                                text: root.artist-tracks.length + (root.artist-tracks.length == 1 ? " track" : " tracks");
+                                color: Theme.border-color.with-alpha(0.55);
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+
+                            if root.artist-tracks.length > 0 : ListView {
+                                width: 100%;
+                                height: 100%;
+                                for track[idx] in root.artist-tracks : TrackRow {
+                                    track: track;
+                                    show-add-playlist: true;
+                                    row-clicked => { root.artist-track-activated(idx); }
+                                    row-double-clicked => { root.artist-track-activated(idx); }
+                                    row-hovered => { root.artist-track-hovered(idx); }
+                                    row-right-clicked => {
+                                        root.picker-playlist-index = -2;
+                                        root.picker-track-index = idx;
+                                        root.show-playlist-picker = true;
+                                    }
+                                    add-playlist-clicked => {
+                                        root.picker-playlist-index = -2;
+                                        root.picker-track-index = idx;
+                                        root.show-playlist-picker = true;
+                                    }
+                                    fav-clicked => { root.artist-track-fav-toggled(idx); }
+                                    queue-clicked => { root.artist-track-queued(idx); }
+                                }
+                            }
+
+                            if root.artist-view-loading || (root.artist-tracks.length == 0 && root.artist-view-status != "") : Text {
+                                width: 100%;
+                                height: 100%;
+                                text: root.artist-view-loading ? "Loading tracks..." : root.artist-view-status;
+                                color: Theme.border-color.with-alpha(0.60);
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
                             }
                         }
                     }

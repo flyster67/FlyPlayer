@@ -85,6 +85,14 @@ struct AppState {
     spotify_cancel: Option<Arc<AtomicBool>>,
     track_model: Rc<VecModel<TrackItem>>,
     up_next_model: Rc<VecModel<TrackItem>>,
+    artist_tracks_model: Rc<VecModel<TrackItem>>,
+    artist_tracks: Vec<Track>,
+    artist_browser_url: Option<String>,
+    artist_gen: Arc<AtomicU64>,
+    suggestion_model: Rc<VecModel<SharedString>>,
+    suggestion_gen: Arc<AtomicU64>,
+    recent_queries: Vec<String>,
+    last_hovered_track_key: String,
     lyrics_model: Rc<VecModel<LyricLineItem>>,
     settings_local_folders_model: Rc<VecModel<SharedString>>,
     settings_draft_folders: Vec<String>,
@@ -1008,7 +1016,7 @@ fn schedule_speculative_for_queue(state: &AppState, source: SourceMode) -> bool 
         .filter(|t| {
             cache::is_remote_stream_track(t) && state.cache.get_fresh_resolved_stream(t).is_none()
         })
-        .take(3)
+        .take(5)
         .cloned()
         .collect();
     if candidates.is_empty() {
@@ -1053,6 +1061,290 @@ fn schedule_next_prewarm(state: &AppState) {
                 });
             });
         });
+}
+
+fn maybe_speculative_prewarm(state: &mut AppState, track: Track) {
+    if !cache::is_remote_stream_track(&track)
+        || state.cache.get_fresh_resolved_stream(&track).is_some()
+    {
+        return;
+    }
+    let key = track.key();
+    if key.is_empty() || state.last_hovered_track_key == key {
+        return;
+    }
+    state.last_hovered_track_key = key;
+    state
+        .prewarm
+        .schedule_speculative(vec![track], |track, resolved| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_global_state(|rc| {
+                    let mut s = rc.borrow_mut();
+                    s.cache
+                        .set_speculative_stream(&track, resolved, STREAM_URL_TTL_SECS);
+                });
+            });
+        });
+}
+
+fn open_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", trimmed]);
+        hide_window(&mut cmd);
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(trimmed).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(trimmed).spawn();
+    }
+}
+
+fn clear_search_suggestions(state: &mut AppState, ui: &AppWindow, timer: &Timer) {
+    timer.stop();
+    state.suggestion_gen.fetch_add(1, Ordering::SeqCst);
+    let had = ui.get_show_search_suggestions() || state.suggestion_model.row_count() > 0;
+    state.suggestion_model.set_vec(Vec::new());
+    ui.set_show_search_suggestions(false);
+    if had {
+        trim_allocator();
+    }
+}
+
+fn push_unique_suggestion(out: &mut Vec<String>, seen: &mut HashSet<String>, cand: &str, max: usize) {
+    if out.len() >= max {
+        return;
+    }
+    let t = cand.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("Unknown Artist") {
+        return;
+    }
+    let key = t.to_lowercase();
+    if seen.insert(key) {
+        out.push(t.to_string());
+    }
+}
+
+fn classify_suggestion<'a>(
+    raw: &'a str,
+    q: &str,
+    prefix: &mut Vec<&'a str>,
+    substr: &mut Vec<&'a str>,
+) {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("Unknown Artist") {
+        return;
+    }
+    let lower = t.to_lowercase();
+    if lower == q {
+        return;
+    }
+    if lower.starts_with(q) {
+        prefix.push(t);
+    } else if lower.contains(q) {
+        substr.push(t);
+    }
+}
+
+fn compute_local_suggestions(state: &AppState, query: &str, max: usize) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || max == 0 {
+        return Vec::new();
+    }
+    let mut prefix: Vec<&str> = Vec::new();
+    let mut substr: Vec<&str> = Vec::new();
+    for rq in &state.recent_queries {
+        classify_suggestion(rq, &q, &mut prefix, &mut substr);
+    }
+    for t in &state.local_tracks {
+        classify_suggestion(&t.title, &q, &mut prefix, &mut substr);
+        classify_suggestion(&t.artist, &q, &mut prefix, &mut substr);
+    }
+    for e in state.cache.entries() {
+        classify_suggestion(&e.track.title, &q, &mut prefix, &mut substr);
+        classify_suggestion(&e.track.artist, &q, &mut prefix, &mut substr);
+    }
+    let mut out = Vec::with_capacity(max);
+    let mut seen = HashSet::new();
+    for s in prefix.into_iter().chain(substr) {
+        push_unique_suggestion(&mut out, &mut seen, s, max);
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
+fn merge_suggestions(local: Vec<String>, remote: Vec<String>, max: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(max);
+    let mut seen = HashSet::new();
+    for s in local.into_iter().chain(remote) {
+        push_unique_suggestion(&mut out, &mut seen, &s, max);
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
+fn close_artist_view(state: &mut AppState, ui: &AppWindow) {
+    state.artist_gen.fetch_add(1, Ordering::SeqCst);
+    let had = ui.get_show_artist_view() || !state.artist_tracks.is_empty();
+    state.artist_tracks.clear();
+    state.artist_browser_url = None;
+    state.artist_tracks_model.set_vec(Vec::new());
+    ui.set_show_artist_view(false);
+    ui.set_artist_view_name("".into());
+    ui.set_artist_view_source("".into());
+    ui.set_artist_view_is_rtl(false);
+    ui.set_artist_view_loading(false);
+    ui.set_artist_view_status("".into());
+    ui.set_artist_view_can_open_browser(false);
+    if had {
+        trim_allocator();
+    }
+}
+
+fn populate_artist_tracks(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>) {
+    let mut items = Vec::with_capacity(tracks.len());
+    for t in &tracks {
+        ensure_track_art(t, &mut state.art_cache, &state.art);
+        items.push(track_to_item(t, state.storage.is_favorite(t), &state.art_cache));
+    }
+    let empty = tracks.is_empty();
+    state.artist_tracks = tracks;
+    state.artist_tracks_model.set_vec(items);
+    ui.set_artist_view_loading(false);
+    ui.set_artist_view_status(if empty {
+        "No tracks found for this artist.".into()
+    } else {
+        "".into()
+    });
+}
+
+fn open_artist_view(
+    state: &mut AppState,
+    ui: &AppWindow,
+    artist_name: &str,
+    channel_id: Option<&str>,
+    channel_url: Option<&str>,
+    source: SourceMode,
+) {
+    let name = artist_name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("Unknown Artist") {
+        return;
+    }
+    let gen = state.artist_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.artist_tracks.clear();
+    state.artist_tracks_model.set_vec(Vec::new());
+
+    let effective_source = match source {
+        SourceMode::YouTube | SourceMode::SoundCloud | SourceMode::Local => source,
+        _ => SourceMode::YouTube,
+    };
+    let source_label = match effective_source {
+        SourceMode::SoundCloud => "SoundCloud",
+        SourceMode::Local => "Local",
+        _ => "YouTube",
+    };
+    let browser_url =
+        search::artist_browser_url(name, channel_id, channel_url, effective_source);
+    state.artist_browser_url = browser_url.clone();
+
+    ui.set_show_artist_view(true);
+    ui.set_artist_view_name(name.into());
+    ui.set_artist_view_source(source_label.into());
+    ui.set_artist_view_is_rtl(search::is_rtl_text(name));
+    ui.set_artist_view_can_open_browser(browser_url.is_some());
+
+    if effective_source == SourceMode::Local {
+        let mut matches: Vec<Track> = state
+            .local_tracks
+            .iter()
+            .filter(|t| t.artist.trim().eq_ignore_ascii_case(name))
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            let needle = name.to_lowercase();
+            matches = state
+                .local_tracks
+                .iter()
+                .filter(|t| t.artist.to_lowercase().contains(&needle))
+                .cloned()
+                .collect();
+        }
+        populate_artist_tracks(state, ui, matches);
+        return;
+    }
+
+    ui.set_artist_view_loading(true);
+    ui.set_artist_view_status("".into());
+    let agent_lock = state.search.http_agent();
+    let gen_arc = Arc::clone(&state.artist_gen);
+    let artist_owned = name.to_string();
+    let cid_owned = channel_id.map(str::to_string);
+    let curl_owned = channel_url.map(str::to_string);
+    let weak = ui.as_weak();
+    let _ = std::thread::Builder::new()
+        .name("flyplayer-artist".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let res = search::fetch_artist_tracks(
+                &agent_lock,
+                &artist_owned,
+                cid_owned.as_deref(),
+                curl_owned.as_deref(),
+                effective_source,
+                gen,
+                &gen_arc,
+            );
+            if gen_arc.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                with_global_state(|rc| {
+                    let mut s = rc.borrow_mut();
+                    if s.artist_gen.load(Ordering::SeqCst) != gen || !ui.get_show_artist_view() {
+                        return;
+                    }
+                    match res {
+                        Ok(tracks) => populate_artist_tracks(&mut s, &ui, tracks),
+                        Err(err) => {
+                            s.artist_tracks.clear();
+                            s.artist_tracks_model.set_vec(Vec::new());
+                            ui.set_artist_view_loading(false);
+                            ui.set_artist_view_status(err.into());
+                        }
+                    }
+                });
+            });
+        });
+}
+
+fn open_artist_for_track(state: &mut AppState, ui: &AppWindow, track: &Track) {
+    let source = if is_local_track_source(&track.source) {
+        SourceMode::Local
+    } else {
+        SourceMode::from_str_lossy(&track.source)
+    };
+    open_artist_view(
+        state,
+        ui,
+        &track.artist,
+        track.channel_id.as_deref(),
+        track.channel_url.as_deref(),
+        source,
+    );
 }
 
 fn clear_lyrics_state(state: &mut AppState, ui: &AppWindow) {
@@ -1361,6 +1653,9 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
     } else {
         track.artist.as_str().into()
     });
+    ui.set_current_artist_clickable(
+        !track.artist.trim().is_empty() && track.artist != "Unknown Artist",
+    );
     ui.set_current_is_rtl(search::is_rtl_track(&track.title, &track.artist));
     ui.set_current_can_save_local(cache::is_remote_stream_track(&track));
     ui.set_current_is_fav(state.storage.is_favorite(&track));
@@ -1433,11 +1728,22 @@ fn spawn_search(state: &mut AppState, ui: &AppWindow, query: &str) {
             art_url: String::new(),
             duration: 0,
             source: "Web".into(),
+            ..Default::default()
         };
         apply_queue_to_ui(state, ui, vec![direct], false);
         play_track_at(state, ui, 0);
         return;
     }
+
+    if let Some(pos) = state
+        .recent_queries
+        .iter()
+        .position(|r| r.eq_ignore_ascii_case(q))
+    {
+        state.recent_queries.remove(pos);
+    }
+    state.recent_queries.insert(0, q.to_string());
+    state.recent_queries.truncate(12);
 
     ui.set_is_loading(true);
     ui.set_show_retry(false);
@@ -1954,6 +2260,18 @@ fn main() {
                         }
                     }
 
+                    if ui.get_show_artist_view() {
+                        for i in 0..state.artist_tracks.len() {
+                            if state.artist_tracks[i].art_url == res.url {
+                                if let Some(mut row) = state.artist_tracks_model.row_data(i) {
+                                    row.art = thumb.clone();
+                                    row.has_art = true;
+                                    state.artist_tracks_model.set_row_data(i, row);
+                                }
+                            }
+                        }
+                    }
+
                     if state.active_source == SourceMode::Playlists {
                         let q = ui.get_search_query().to_string();
                         let q = q.trim();
@@ -2012,6 +2330,8 @@ fn main() {
 
     let track_model = Rc::new(VecModel::default());
     let up_next_model = Rc::new(VecModel::default());
+    let artist_tracks_model = Rc::new(VecModel::default());
+    let suggestion_model = Rc::new(VecModel::default());
     let lyrics_model = Rc::new(VecModel::default());
     let stats_tracks_model = Rc::new(VecModel::default());
     let stats_artists_model = Rc::new(VecModel::default());
@@ -2020,6 +2340,8 @@ fn main() {
     let playlist_cards_model = Rc::new(VecModel::default());
     ui.set_tracks(ModelRc::from(track_model.clone()));
     ui.set_up_next_tracks(ModelRc::from(up_next_model.clone()));
+    ui.set_artist_tracks(ModelRc::from(artist_tracks_model.clone()));
+    ui.set_search_suggestions(ModelRc::from(suggestion_model.clone()));
     ui.set_lyrics_lines(ModelRc::from(lyrics_model.clone()));
     ui.set_stats_top_tracks(ModelRc::from(stats_tracks_model.clone()));
     ui.set_stats_top_artists(ModelRc::from(stats_artists_model.clone()));
@@ -2053,6 +2375,8 @@ fn main() {
     let remote_server =
         remote::RemoteServer::start(Arc::clone(&remote_status), dispatch_media_cmd.clone());
     let mpris = mpris::MprisHandle::start(dispatch_media_cmd.clone());
+    // Match the desktop entry/icon on Wayland & X11 (taskbar shows the app icon).
+    let _ = slint::set_xdg_app_id("flyplayer");
     let _ = ui.show();
     let smtc = smtc::SmtcHandle::start(dispatch_media_cmd);
 
@@ -2077,6 +2401,14 @@ fn main() {
         spotify_cancel: None,
         track_model,
         up_next_model,
+        artist_tracks_model,
+        artist_tracks: Vec::new(),
+        artist_browser_url: None,
+        artist_gen: Arc::new(AtomicU64::new(0)),
+        suggestion_model,
+        suggestion_gen: Arc::new(AtomicU64::new(0)),
+        recent_queries: Vec::new(),
+        last_hovered_track_key: String::new(),
         lyrics_model,
         settings_local_folders_model,
         settings_draft_folders,
@@ -2127,8 +2459,9 @@ fn main() {
     trim_allocator();
     spawn_startup_prefetch(prefetch_list);
 
-    // Debounce timers for live search typing & volume persistence
+    // Debounce timers for live search typing, search suggestions & volume persistence
     let debounce_timer = Rc::new(Timer::default());
+    let suggestion_timer = Rc::new(Timer::default());
     let volume_timer = Rc::new(Timer::default());
     // Install the callback once; drags only restart this existing single-shot timer.
     volume_timer.start(TimerMode::SingleShot, Duration::from_millis(350), || {
@@ -2215,11 +2548,13 @@ fn main() {
     {
         let weak = ui.as_weak();
         let timer = debounce_timer.clone();
+        let stimer = suggestion_timer.clone();
         ui.on_select_home_tab(move || {
             let Some(ui) = weak.upgrade() else { return };
             timer.stop();
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                clear_search_suggestions(&mut s, &ui, &stimer);
                 s.search.cancel();
                 ui.set_is_loading(false);
                 ui.set_active_tab("home".into());
@@ -2306,11 +2641,13 @@ fn main() {
     {
         let weak = ui.as_weak();
         let timer = debounce_timer.clone();
+        let stimer = suggestion_timer.clone();
         ui.on_source_selected(move |idx| {
             timer.stop();
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                clear_search_suggestions(&mut s, &ui, &stimer);
                 ui.set_active_tab("library".into());
                 ui.set_active_source(idx);
                 clear_home_models(&mut s, &ui);
@@ -2344,26 +2681,100 @@ fn main() {
     {
         let weak = ui.as_weak();
         let timer = debounce_timer.clone();
+        let stimer = suggestion_timer.clone();
         ui.on_search_changed(move |text| {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let q = text.to_string();
                 ui.set_search_is_rtl(search::is_rtl_text(&q));
-                if matches!(s.active_source, SourceMode::Local | SourceMode::Favorites | SourceMode::Playlists) {
+                if matches!(s.active_source, SourceMode::Favorites | SourceMode::Playlists) {
+                    clear_search_suggestions(&mut s, &ui, &stimer);
+                    refresh_view_for_source(&mut s, &ui, &q);
+                    return;
+                }
+                if s.active_source == SourceMode::Local {
+                    stimer.stop();
+                    s.suggestion_gen.fetch_add(1, Ordering::SeqCst);
+                    if q.trim().is_empty() {
+                        clear_search_suggestions(&mut s, &ui, &stimer);
+                    } else {
+                        let hits = compute_local_suggestions(&s, &q, 6);
+                        let has = !hits.is_empty();
+                        s.suggestion_model
+                            .set_vec(hits.into_iter().map(SharedString::from).collect::<Vec<_>>());
+                        ui.set_show_search_suggestions(has);
+                    }
                     refresh_view_for_source(&mut s, &ui, &q);
                     return;
                 }
                 if q.trim().is_empty() {
                     timer.stop();
+                    clear_search_suggestions(&mut s, &ui, &stimer);
                     s.search.cancel();
                     ui.set_is_loading(false);
                     refresh_view_for_source(&mut s, &ui, "");
                     return;
                 }
                 if q.trim().starts_with("http") {
+                    clear_search_suggestions(&mut s, &ui, &stimer);
                     return;
                 }
+                // Instant local/cached prefix/substring suggestions (<1 ms).
+                let local_hits = compute_local_suggestions(&s, &q, 6);
+                let has_local = !local_hits.is_empty();
+                s.suggestion_model
+                    .set_vec(local_hits.iter().cloned().map(SharedString::from).collect::<Vec<_>>());
+                ui.set_show_search_suggestions(has_local);
+                // Debounce online autocomplete (180 ms SingleShot, 0 idle timers).
+                let sgen = s.suggestion_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let sgen_arc = Arc::clone(&s.suggestion_gen);
+                let agent_lock = s.search.http_agent();
+                let sq = q.clone();
+                let weak_s = weak.clone();
+                stimer.start(TimerMode::SingleShot, Duration::from_millis(180), move || {
+                    let sq_t = sq.clone();
+                    let sgen_t = Arc::clone(&sgen_arc);
+                    let agent_t = Arc::clone(&agent_lock);
+                    let weak_cb = weak_s.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("flyplayer-suggest".into())
+                        .stack_size(128 * 1024)
+                        .spawn(move || {
+                            let remote = search::fetch_search_suggestions(
+                                &agent_t, &sq_t, sgen, &sgen_t,
+                            );
+                            if sgen_t.load(Ordering::SeqCst) != sgen {
+                                return;
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                let Some(ui) = weak_cb.upgrade() else { return };
+                                if ui.get_mini_mode() || ui.get_active_tab() == "home" {
+                                    return;
+                                }
+                                with_global_state(|rc| {
+                                    let s = rc.borrow();
+                                    if s.suggestion_gen.load(Ordering::SeqCst) != sgen {
+                                        return;
+                                    }
+                                    if ui.get_search_query().trim().is_empty()
+                                        || ui.get_active_source() >= 2
+                                    {
+                                        return;
+                                    }
+                                    let merged = merge_suggestions(
+                                        compute_local_suggestions(&s, &sq_t, 6),
+                                        remote,
+                                        6,
+                                    );
+                                    let show = !merged.is_empty();
+                                    s.suggestion_model
+                                        .set_vec(merged.into_iter().map(SharedString::from).collect::<Vec<_>>());
+                                    ui.set_show_search_suggestions(show);
+                                });
+                            });
+                        });
+                });
                 s.pending_query = q;
                 let weak_t = weak.clone();
                 timer.start(TimerMode::SingleShot, Duration::from_millis(300), move || {
@@ -2383,11 +2794,13 @@ fn main() {
     {
         let weak = ui.as_weak();
         let timer = debounce_timer.clone();
+        let stimer = suggestion_timer.clone();
         ui.on_search_submitted(move |text| {
             timer.stop();
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                clear_search_suggestions(&mut s, &ui, &stimer);
                 let q = text.to_string();
                 ui.set_search_is_rtl(search::is_rtl_text(&q));
                 if matches!(s.active_source, SourceMode::YouTube | SourceMode::SoundCloud) {
@@ -2395,6 +2808,39 @@ fn main() {
                 } else {
                     refresh_view_for_source(&mut s, &ui, &q);
                 }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let timer = debounce_timer.clone();
+        let stimer = suggestion_timer.clone();
+        ui.on_search_suggestion_clicked(move |sug| {
+            timer.stop();
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                clear_search_suggestions(&mut s, &ui, &stimer);
+                let q = sug.to_string();
+                ui.set_search_is_rtl(search::is_rtl_text(&q));
+                ui.set_search_query(sug);
+                if matches!(s.active_source, SourceMode::YouTube | SourceMode::SoundCloud) {
+                    spawn_search(&mut s, &ui, &q);
+                } else {
+                    refresh_view_for_source(&mut s, &ui, &q);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let stimer = suggestion_timer.clone();
+        ui.on_dismiss_search_suggestions(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                clear_search_suggestions(&mut rc.borrow_mut(), &ui, &stimer);
             });
         });
     }
@@ -2461,26 +2907,249 @@ fn main() {
     {
         ui.on_track_selected(move |idx| {
             with_global_state(|rc| {
-                let s = rc.borrow();
+                let mut s = rc.borrow_mut();
                 let Ok(idx) = usize::try_from(idx) else { return };
                 let Some(track) = s.queue.get(idx).cloned() else { return };
-                if cache::is_remote_stream_track(&track)
-                    && s.cache.get_fresh_resolved_stream(&track).is_none()
-                {
-                    s.prewarm
-                        .schedule_speculative(vec![track], |track, resolved| {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                with_global_state(|rc| {
-                                    let mut s = rc.borrow_mut();
-                                    s.cache.set_speculative_stream(
-                                        &track,
-                                        resolved,
-                                        STREAM_URL_TTL_SECS,
-                                    );
-                                });
-                            });
-                        });
+                maybe_speculative_prewarm(&mut s, track);
+            });
+        });
+    }
+
+    {
+        ui.on_track_hovered(move |idx| {
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(idx) = usize::try_from(idx) else { return };
+                let Some(track) = s.queue.get(idx).cloned() else { return };
+                maybe_speculative_prewarm(&mut s, track);
+            });
+        });
+    }
+
+    // Clickable Artist Names & In-App Artist View
+    {
+        let weak = ui.as_weak();
+        let stimer = suggestion_timer.clone();
+        ui.on_track_artist_clicked(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(track) = s.queue.get(i).cloned() else { return };
+                clear_search_suggestions(&mut s, &ui, &stimer);
+                open_artist_for_track(&mut s, &ui, &track);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let stimer = suggestion_timer.clone();
+        ui.on_playlist_track_artist_clicked(move |pidx, tidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let (Some(pi), Ok(ti)) = (playlist_storage_index(&s, pidx), usize::try_from(tidx))
+                else {
+                    return;
+                };
+                let q = ui.get_search_query().to_string();
+                let Some(track) = s.storage.playlists().get(pi).and_then(|pl| {
+                    let sort_mode = s
+                        .playlist_sort_modes
+                        .get(&pl.id)
+                        .copied()
+                        .unwrap_or_default();
+                    filtered_playlist_tracks(pl, &q, sort_mode).into_iter().nth(ti)
+                }) else {
+                    return;
+                };
+                clear_search_suggestions(&mut s, &ui, &stimer);
+                open_artist_for_track(&mut s, &ui, &track);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let stimer = suggestion_timer.clone();
+        ui.on_home_top_artist_clicked(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Some(top) = s.home_top_tracks.get(idx as usize) else { return };
+                let matched = find_wrapped(&s, top).cloned();
+                let artist = top.artist.clone();
+                let source = if is_local_track_source(&top.source) {
+                    SourceMode::Local
+                } else {
+                    SourceMode::from_str_lossy(&top.source)
+                };
+                clear_search_suggestions(&mut s, &ui, &stimer);
+                if let Some(track) = matched {
+                    open_artist_for_track(&mut s, &ui, &track);
+                } else {
+                    open_artist_view(&mut s, &ui, &artist, None, None, source);
                 }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let stimer = suggestion_timer.clone();
+        ui.on_home_recent_artist_clicked(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Some(track) = s.home_recent_tracks.get(idx as usize).cloned() else { return };
+                clear_search_suggestions(&mut s, &ui, &stimer);
+                open_artist_for_track(&mut s, &ui, &track);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let stimer = suggestion_timer.clone();
+        ui.on_current_artist_clicked(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Some(track) = s.current_track.clone() else { return };
+                clear_search_suggestions(&mut s, &ui, &stimer);
+                open_artist_for_track(&mut s, &ui, &track);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_close_artist_view(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                close_artist_view(&mut rc.borrow_mut(), &ui);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_artist_open_browser(move || {
+            let _ = &weak;
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                if let Some(url) = s.artist_browser_url.as_deref() {
+                    open_url_in_browser(url);
+                }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_artist_play_all(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if s.artist_tracks.is_empty() {
+                    return;
+                }
+                let tracks = s.artist_tracks.clone();
+                s.playing_playlist_id = None;
+                ui.set_playing_playlist_index(-1);
+                s.shuffle.enabled = false;
+                ui.set_shuffle_enabled(false);
+                apply_queue_to_ui(&mut s, &ui, tracks, false);
+                play_track_at(&mut s, &ui, 0);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_artist_shuffle_all(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                if s.artist_tracks.is_empty() {
+                    return;
+                }
+                let tracks = s.artist_tracks.clone();
+                let len = tracks.len();
+                s.playing_playlist_id = None;
+                ui.set_playing_playlist_index(-1);
+                apply_queue_to_ui(&mut s, &ui, tracks, false);
+                let start_idx = s.shuffle.start_shuffled(len).unwrap_or(0);
+                ui.set_shuffle_enabled(true);
+                play_track_at(&mut s, &ui, start_idx);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_artist_track_activated(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(i) = usize::try_from(idx) else { return };
+                if i >= s.artist_tracks.len() {
+                    return;
+                }
+                let tracks = s.artist_tracks.clone();
+                let len = tracks.len();
+                s.playing_playlist_id = None;
+                ui.set_playing_playlist_index(-1);
+                apply_queue_to_ui(&mut s, &ui, tracks, false);
+                s.shuffle.on_user_select(i, len);
+                play_track_at(&mut s, &ui, i);
+            });
+        });
+    }
+    {
+        ui.on_artist_track_hovered(move |idx| {
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(track) = s.artist_tracks.get(i).cloned() else { return };
+                maybe_speculative_prewarm(&mut s, track);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_artist_track_fav_toggled(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(track) = s.artist_tracks.get(i).cloned() else { return };
+                let is_fav = s.storage.toggle_favorite(&track).unwrap_or(false);
+                if let Some(mut row) = s.artist_tracks_model.row_data(i) {
+                    row.is_favorite = is_fav;
+                    s.artist_tracks_model.set_row_data(i, row);
+                }
+                if let Some(qi) = s.queue.iter().position(|t| t.identity_eq(&track)) {
+                    if let Some(mut row) = s.track_model.row_data(qi) {
+                        row.is_favorite = is_fav;
+                        s.track_model.set_row_data(qi, row);
+                    }
+                }
+                if s.current_track
+                    .as_ref()
+                    .is_some_and(|cur| cur.identity_eq(&track))
+                {
+                    ui.set_current_is_fav(is_fav);
+                }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_artist_track_queued(move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Ok(i) = usize::try_from(idx) else { return };
+                let Some(track) = s.artist_tracks.get(i).cloned() else { return };
+                let title = track.title.clone();
+                s.up_next.push_back(track);
+                refresh_up_next_ui(&s, &ui);
+                s.audio.cancel_gapless();
+                schedule_next_prewarm(&s);
+                set_status(&ui, &format!("Queued: {title}"), false);
             });
         });
     }
@@ -3404,6 +4073,8 @@ fn main() {
                 let q = ui.get_search_query().to_string();
                 let track = if track_idx < 0 {
                     s.current_track.clone()
+                } else if src_pl_idx == -2 {
+                    s.artist_tracks.get(track_idx as usize).cloned()
                 } else if src_pl_idx >= 0 {
                     playlist_storage_index(&s, src_pl_idx).and_then(|spi| {
                         s.storage.playlists().get(spi).and_then(|pl| {
@@ -3983,6 +4654,7 @@ fn main() {
 
     {
         let weak = ui.as_weak();
+        let stimer = suggestion_timer.clone();
         ui.on_toggle_mini_mode(move || {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
@@ -3998,6 +4670,8 @@ fn main() {
                     if ui.window().is_maximized() {
                         ui.window().set_maximized(false);
                     }
+                    clear_search_suggestions(&mut s, &ui, &stimer);
+                    close_artist_view(&mut s, &ui);
                     ui.set_show_queue_overlay(false);
                     s.up_next_model.set_vec(Vec::new());
                     ui.set_show_lyrics_drawer(false);
@@ -4982,6 +5656,7 @@ mod tests {
             art_url: String::new(),
             duration: 120,
             source: "local".into(),
+            ..Default::default()
         }];
 
         assert!(rewrite_track_path(&mut queue[0], old_path, new_path, "New Song"));
@@ -5015,5 +5690,43 @@ mod tests {
         let art_cache = HashMap::new();
         assert!(track_to_item(&track("🔥 עומר אדם", "Omer Adam"), false, &art_cache).is_rtl);
         assert!(!track_to_item(&track("Daft Punk", "דאפט פאנק"), false, &art_cache).is_rtl);
+    }
+
+    #[test]
+    fn merge_suggestions_dedupes_and_caps_at_six() {
+        let local = vec![
+            "Daft Punk".to_string(),
+            "daft punk alive".to_string(),
+            "Daft Punk".to_string(),
+            "Daft Punk One More Time".to_string(),
+        ];
+        let remote = vec![
+            "daft punk alive".to_string(),
+            "Daft Punk Harder Better".to_string(),
+            "Daft Punk Get Lucky".to_string(),
+            "Daft Punk Around the World".to_string(),
+            "Daft Punk Instant Crush".to_string(),
+        ];
+        let merged = merge_suggestions(local, remote, 6);
+        assert_eq!(merged.len(), 6);
+        assert_eq!(merged[0], "Daft Punk");
+        assert_eq!(merged[1], "daft punk alive");
+        assert_eq!(merged[2], "Daft Punk One More Time");
+        assert_eq!(merged[3], "Daft Punk Harder Better");
+        assert_eq!(merged[4], "Daft Punk Get Lucky");
+        assert_eq!(merged[5], "Daft Punk Around the World");
+    }
+
+    #[test]
+    fn artist_view_and_suggestions_default_hidden() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        assert!(!ui.get_show_artist_view());
+        assert!(!ui.get_show_search_suggestions());
+        assert!(!ui.get_current_artist_clickable());
+        ui.set_show_artist_view(true);
+        ui.set_artist_view_name("עומר אדם".into());
+        ui.set_artist_view_is_rtl(search::is_rtl_text("עומר אדם"));
+        assert!(ui.get_artist_view_is_rtl());
     }
 }
