@@ -619,27 +619,24 @@ mod tests {
 
     #[test]
     fn xdg_path_resolution_prefers_non_empty_xdg_config_home() {
+        let root = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+        let config = root.join("custom/cfg");
+        let home = root.join("home/alice");
+        let fallback = Some(home.join(".config/autostart/flyplayer.desktop"));
+        let home = Some(home.as_os_str());
+
         assert_eq!(
-            autostart_desktop_path_from(
-                Some(OsStr::new("/custom/cfg")),
-                Some(OsStr::new("/home/alice")),
-            ),
-            Some(PathBuf::from("/custom/cfg/autostart/flyplayer.desktop"))
+            autostart_desktop_path_from(Some(config.as_os_str()), home),
+            Some(config.join("autostart/flyplayer.desktop"))
         );
         assert_eq!(
-            autostart_desktop_path_from(Some(OsStr::new("")), Some(OsStr::new("/home/alice"))),
-            Some(PathBuf::from("/home/alice/.config/autostart/flyplayer.desktop"))
+            autostart_desktop_path_from(Some(OsStr::new("")), home),
+            fallback
         );
+        assert_eq!(autostart_desktop_path_from(None, home), fallback);
         assert_eq!(
-            autostart_desktop_path_from(None, Some(OsStr::new("/home/alice"))),
-            Some(PathBuf::from("/home/alice/.config/autostart/flyplayer.desktop"))
-        );
-        assert_eq!(
-            autostart_desktop_path_from(
-                Some(OsStr::new("relative/cfg")),
-                Some(OsStr::new("/home/alice")),
-            ),
-            Some(PathBuf::from("/home/alice/.config/autostart/flyplayer.desktop"))
+            autostart_desktop_path_from(Some(OsStr::new("relative/cfg")), home),
+            fallback
         );
         assert_eq!(
             autostart_desktop_path_from(Some(OsStr::new("")), Some(OsStr::new(""))),
