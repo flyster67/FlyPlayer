@@ -99,10 +99,10 @@ pub fn extract_jam_code_arg(input: &str) -> Option<String> {
         .or_else(|| input.strip_prefix("HTTP://"))
     {
         let (location, fragment) = url.split_once('#')?;
-        let (host, _) = location.split_once('/')?;
+        let path_part = location.split('?').next()?;
+        let (host, _) = path_part.split_once('/')?;
         if host.is_empty()
-            || location.contains('?')
-            || !(location.ends_with("/JAM") || location.ends_with("/JAM.HTML"))
+            || !(path_part.ends_with("/JAM") || path_part.ends_with("/JAM.HTML"))
         {
             return None;
         }
@@ -622,6 +622,10 @@ mod tests {
         ] {
             assert_eq!(parse_cli_args([arg]), expected);
         }
+        assert_eq!(
+            extract_jam_code_arg("https://flyster67.github.io/FlyPlayer/jam?ref=discord#fpjam-abcd1234"),
+            Some("FPJAM-ABCD1234".into())
+        );
         for args in [
             &["--join-jam"][..],
             &["--join-jam="],
