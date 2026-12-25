@@ -20,12 +20,20 @@ const MAX_INNERTUBE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SOUNDCLOUD_BYTES: u64 = 512 * 1024;
 const MAX_SOUNDCLOUD_SCRIPTS: usize = 4;
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
+const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
+const SOUNDCLOUD_API_BASE: &str = "https://api-v2.soundcloud.com";
 const SOUNDCLOUD_RESOLVE_URL: &str = "https://api-v2.soundcloud.com/resolve";
+const SUGGEST_QUERIES_URL: &str =
+    "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=";
+const MAX_SUGGEST_BYTES: u64 = 64 * 1024;
+const MAX_SUGGESTIONS: usize = 6;
+const MAX_ARTIST_TRACKS: usize = 25;
 const YOUTUBE_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const INNERTUBE_CLIENT_VERSION: &str = "2.20250101.00.00";
 const YOUTUBE_SEARCH_PARAMS: &str = "EgIQAQ==";
+const YOUTUBE_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
 
 static PLAYER_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
 static SOUNDCLOUD_CLIENT_ID: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
@@ -306,13 +314,7 @@ impl SearchManager {
 
         thread::spawn(move || {
             if source == SourceMode::YouTube && !is_http_url(&query) {
-                let agent = http_agent_ref.get_or_init(|| {
-                    ureq::AgentBuilder::new()
-                        .timeout_connect(Duration::from_secs(4))
-                        .timeout_read(Duration::from_secs(5))
-                        .timeout(Duration::from_secs(5))
-                        .build()
-                });
+                let agent = get_or_init_search_agent(&http_agent_ref);
                 match try_direct_youtube_search(
                     agent,
                     &query,
@@ -343,6 +345,41 @@ impl SearchManager {
                         }
                         let total = tracks.len();
                         let has_more = has_continuation || total >= PAGE_SIZE;
+
+                        on_event(SearchEvent::Tracks {
+                            gen,
+                            tracks: tracks.clone(),
+                            replace: replace_first,
+                            has_more,
+                        });
+
+                        if let Ok(mut cache) = cache_ref.lock() {
+                            cache.insert(cache_key.clone(), CachedPage { tracks, has_more });
+                        }
+
+                        loading_ref.store(false, Ordering::SeqCst);
+                        has_more_ref.store(has_more, Ordering::SeqCst);
+                        on_event(SearchEvent::Finished {
+                            gen,
+                            total,
+                            has_more,
+                        });
+                        return;
+                    }
+                }
+            } else if source == SourceMode::SoundCloud && !is_http_url(&query) {
+                let agent = get_or_init_search_agent(&http_agent_ref);
+                let offset = start.saturating_sub(1);
+                match try_direct_soundcloud_search(agent, &query, offset, gen, &gen_ref) {
+                    SoundCloudSearchOutcome::Stale => return,
+                    SoundCloudSearchOutcome::Fallback => {}
+                    SoundCloudSearchOutcome::Success { tracks, has_next } => {
+                        if gen_ref.load(Ordering::SeqCst) != gen {
+                            crate::types::trim_allocator();
+                            return;
+                        }
+                        let total = tracks.len();
+                        let has_more = has_next || total >= PAGE_SIZE;
 
                         on_event(SearchEvent::Tracks {
                             gen,
@@ -782,6 +819,106 @@ enum HttpSearchOutcome {
     Stale,
 }
 
+fn get_or_init_search_agent(
+    agent_lock: &std::sync::OnceLock<ureq::Agent>,
+) -> &ureq::Agent {
+    agent_lock.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5))
+            .build()
+    })
+}
+
+fn non_empty_opt(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn normalize_youtube_channel_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_http_url(trimmed) {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with('/') {
+        Some(format!("https://www.youtube.com{trimmed}"))
+    } else {
+        None
+    }
+}
+
+fn extract_youtube_channel_meta(video: &Value) -> (Option<String>, Option<String>) {
+    let mut channel_id = None;
+    let mut channel_url = None;
+
+    for key in ["ownerText", "longBylineText", "shortBylineText"] {
+        let Some(field) = video.get(key) else {
+            continue;
+        };
+        let mut endpoints = Vec::new();
+        if let Some(runs) = field.get("runs").and_then(Value::as_array) {
+            for run in runs {
+                if let Some(ep) = run.get("navigationEndpoint") {
+                    endpoints.push(ep);
+                }
+            }
+        }
+        if let Some(ep) = field.get("navigationEndpoint") {
+            endpoints.push(ep);
+        }
+        for ep in endpoints {
+            if channel_id.is_none() {
+                channel_id = ep
+                    .pointer("/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                    .and_then(non_empty_opt);
+            }
+            if channel_url.is_none() {
+                channel_url = ep
+                    .pointer("/browseEndpoint/canonicalBaseUrl")
+                    .and_then(Value::as_str)
+                    .and_then(normalize_youtube_channel_url)
+                    .or_else(|| {
+                        ep.pointer("/commandMetadata/webCommandMetadata/url")
+                            .and_then(Value::as_str)
+                            .and_then(normalize_youtube_channel_url)
+                    });
+            }
+            if channel_id.is_some() && channel_url.is_some() {
+                return (channel_id, channel_url);
+            }
+        }
+    }
+
+    if channel_url.is_none() {
+        if let Some(cid) = channel_id.as_deref() {
+            channel_url = Some(format!("https://www.youtube.com/channel/{cid}"));
+        }
+    }
+    (channel_id, channel_url)
+}
+
+fn innertube_browse_body(browse_id: &str, params: Option<&str>) -> String {
+    let mut body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": INNERTUBE_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "browseId": browse_id
+    });
+    if let Some(p) = params {
+        body["params"] = Value::String(p.to_string());
+    }
+    body.to_string()
+}
+
 fn innertube_query_body(query: &str) -> String {
     serde_json::json!({
         "context": {
@@ -1155,9 +1292,21 @@ impl InnertubePage {
             .iter()
             .find_map(|key| video.get(*key).and_then(text_content))
             .unwrap_or_default();
+        let (channel_id, channel_url) = extract_youtube_channel_meta(video);
         let duration = video
             .get("lengthText")
             .and_then(text_content)
+            .or_else(|| {
+                video
+                    .get("thumbnailOverlays")
+                    .and_then(Value::as_array)
+                    .and_then(|overlays| {
+                        overlays.iter().find_map(|ov| {
+                            ov.pointer("/thumbnailOverlayTimeStatusRenderer/text")
+                                .and_then(text_content)
+                        })
+                    })
+            })
             .map(|text| parse_duration_text(&text))
             .unwrap_or(0);
 
@@ -1169,8 +1318,114 @@ impl InnertubePage {
             artist,
             duration,
             source: SourceMode::YouTube.as_str().to_string(),
+            channel_id,
+            channel_url,
         });
     }
+}
+
+fn collect_innertube_browse_videos(node: &Value, page: &mut InnertubePage, depth: usize) {
+    if depth > 24 || page.tracks.len() >= page.max_tracks {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(v) = map
+                .get("videoRenderer")
+                .or_else(|| map.get("gridVideoRenderer"))
+                .or_else(|| map.get("playlistVideoRenderer"))
+            {
+                page.push_video(v);
+                return;
+            }
+            if let Some(rich) = map.get("richItemRenderer") {
+                if let Some(content) = rich.get("content") {
+                    if let Some(v) = content
+                        .get("videoRenderer")
+                        .or_else(|| content.get("gridVideoRenderer"))
+                    {
+                        page.push_video(v);
+                        return;
+                    }
+                }
+            }
+            for key in [
+                "contents",
+                "tabs",
+                "tabRenderer",
+                "content",
+                "richGridRenderer",
+                "sectionListRenderer",
+                "itemSectionRenderer",
+                "gridRenderer",
+                "shelfRenderer",
+                "horizontalListRenderer",
+                "playlistVideoListRenderer",
+                "onResponseReceivedActions",
+                "onResponseReceivedCommands",
+                "appendContinuationItemsAction",
+                "reloadContinuationItemsCommand",
+                "continuationItems",
+                "items",
+                "twoColumnBrowseResultsRenderer",
+                "singleColumnBrowseResultsRenderer",
+            ] {
+                if let Some(child) = map.get(key) {
+                    collect_innertube_browse_videos(child, page, depth + 1);
+                    if page.tracks.len() >= page.max_tracks {
+                        return;
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_innertube_browse_videos(item, page, depth + 1);
+                if page.tracks.len() >= page.max_tracks {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_innertube_browse_json(
+    bytes: &[u8],
+    max_tracks: usize,
+    fallback_artist: &str,
+    fallback_channel_id: Option<&str>,
+    fallback_channel_url: Option<&str>,
+) -> Vec<Track> {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    if !value.is_object() {
+        return Vec::new();
+    }
+    let mut page = InnertubePage::new(max_tracks);
+    collect_innertube_browse_videos(&value, &mut page, 0);
+    let fallback_artist = fallback_artist.trim();
+    for track in &mut page.tracks {
+        if track.artist.is_empty() && !fallback_artist.is_empty() {
+            track.artist = fallback_artist.to_string();
+        }
+        if track.channel_id.is_none() {
+            track.channel_id = fallback_channel_id.and_then(non_empty_opt);
+        }
+        if track.channel_url.is_none() {
+            track.channel_url = fallback_channel_url
+                .and_then(non_empty_opt)
+                .filter(|u| is_http_url(u))
+                .or_else(|| {
+                    track
+                        .channel_id
+                        .as_deref()
+                        .map(|cid| format!("https://www.youtube.com/channel/{cid}"))
+                });
+        }
+    }
+    page.tracks
 }
 
 fn parse_innertube_search_value(
@@ -1321,6 +1576,31 @@ pub(crate) fn parse_track_value(val: &Value, source_str: &str) -> Option<Track> 
         .map(|d| d.round().max(0.0) as i32)
         .unwrap_or(0);
 
+    let (channel_id, channel_url) = if is_youtube_entry(val, source_str) {
+        let cid = first_non_empty_str(val, &["channel_id"]);
+        let curl = first_non_empty_str(val, &["channel_url", "uploader_url"])
+            .and_then(|u| normalize_youtube_channel_url(&u))
+            .or_else(|| cid.as_deref().map(|c| format!("https://www.youtube.com/channel/{c}")));
+        (cid, curl)
+    } else if source_str.eq_ignore_ascii_case("SoundCloud") || is_soundcloud_url(&url) {
+        let cid = val
+            .pointer("/user/id")
+            .and_then(json_value_id)
+            .or_else(|| first_non_empty_str(val, &["uploader_id", "channel_id"]));
+        let curl = val
+            .pointer("/user/permalink_url")
+            .and_then(Value::as_str)
+            .and_then(non_empty_opt)
+            .filter(|u| is_http_url(u))
+            .or_else(|| {
+                first_non_empty_str(val, &["uploader_url", "channel_url"])
+                    .filter(|u| is_http_url(u))
+            });
+        (cid, curl)
+    } else {
+        (None, None)
+    };
+
     Some(Track {
         id,
         title,
@@ -1329,6 +1609,8 @@ pub(crate) fn parse_track_value(val: &Value, source_str: &str) -> Option<Track> 
         art_url,
         duration,
         source: source_str.to_string(),
+        channel_id,
+        channel_url,
     })
 }
 
@@ -1419,12 +1701,16 @@ pub fn extract_youtube_video_id(url: &str) -> Option<String> {
     is_youtube_video_id(&id).then_some(id)
 }
 
-fn json_id(val: &Value) -> String {
-    match val.get("id") {
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
+fn json_value_id(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => non_empty_opt(s),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
     }
+}
+
+fn json_id(val: &Value) -> String {
+    val.get("id").and_then(json_value_id).unwrap_or_default()
 }
 
 fn first_non_empty_str(val: &Value, keys: &[&str]) -> Option<String> {
@@ -1636,6 +1922,19 @@ fn youtube_innertube_clients() -> [(Value, &'static str); 3] {
             YOUTUBE_USER_AGENT,
         ),
     ]
+}
+
+fn is_soundcloud_url(url: &str) -> bool {
+    let Ok(parsed) = ureq::get(url.trim()).request_url() else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        parsed.host().to_ascii_lowercase().as_str(),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
+    )
 }
 
 pub fn is_soundcloud_track_url(url: &str) -> bool {
@@ -1891,6 +2190,593 @@ fn soundcloud_get_bounded(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, boo
         Err(ureq::Error::Status(401 | 403, _)) => Err(true),
         Err(_) => Err(false),
     }
+}
+
+fn soundcloud_api_get_with_refresh(
+    agent: &ureq::Agent,
+    build_url: impl Fn(&str) -> String,
+    is_stale: &dyn Fn() -> bool,
+) -> Option<Vec<u8>> {
+    for attempt in 0..2 {
+        if is_stale() {
+            return None;
+        }
+        let (client_id, used_cached_id) = get_or_discover_soundcloud_client_id(is_stale)?;
+        if is_stale() {
+            return None;
+        }
+        let url = build_url(&client_id);
+        match soundcloud_get_bounded(agent, &url) {
+            Ok(buf) => return Some(buf),
+            Err(true) => {
+                clear_soundcloud_client_id();
+                if attempt == 0 && used_cached_id {
+                    continue;
+                }
+                return None;
+            }
+            Err(false) => return None,
+        }
+    }
+    None
+}
+
+enum SoundCloudSearchOutcome {
+    Success { tracks: Vec<Track>, has_next: bool },
+    Fallback,
+    Stale,
+}
+
+fn parse_soundcloud_tracks_json(bytes: &[u8], max_tracks: usize) -> (Vec<Track>, bool) {
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return (Vec::new(), false);
+    };
+    let (items, has_next) = if let Some(arr) = val.get("collection").and_then(Value::as_array) {
+        let next = val
+            .get("next_href")
+            .and_then(Value::as_str)
+            .is_some_and(|s| is_http_url(s.trim()));
+        (arr.as_slice(), next)
+    } else if let Some(arr) = val.as_array() {
+        (arr.as_slice(), false)
+    } else {
+        return (Vec::new(), false);
+    };
+
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if tracks.len() >= max_tracks {
+            break;
+        }
+        if !item.is_object() {
+            continue;
+        }
+        if let Some(kind) = item.get("kind").and_then(Value::as_str) {
+            if !kind.eq_ignore_ascii_case("track") {
+                continue;
+            }
+        }
+        let id = json_id(item);
+        let Some(title) = first_non_empty_str(item, &["title"]) else {
+            continue;
+        };
+        let Some(url) = first_non_empty_str(item, &["permalink_url"]).filter(|u| is_http_url(u))
+        else {
+            continue;
+        };
+        let dedupe_key = if !id.is_empty() {
+            id.clone()
+        } else {
+            url.clone()
+        };
+        if !seen.insert(dedupe_key) {
+            continue;
+        }
+        let artist = item
+            .pointer("/user/username")
+            .and_then(Value::as_str)
+            .and_then(non_empty_opt)
+            .or_else(|| {
+                item.pointer("/user/full_name")
+                    .and_then(Value::as_str)
+                    .and_then(non_empty_opt)
+            })
+            .unwrap_or_else(|| extract_artist(item));
+        let art_url = first_non_empty_str(item, &["artwork_url"])
+            .filter(|u| is_http_url(u))
+            .or_else(|| {
+                item.pointer("/user/avatar_url")
+                    .and_then(Value::as_str)
+                    .and_then(non_empty_opt)
+                    .filter(|u| is_http_url(u))
+            })
+            .unwrap_or_default();
+        let duration = item
+            .get("duration")
+            .and_then(|d| d.as_f64().or_else(|| d.as_i64().map(|n| n as f64)))
+            .map(|ms| (ms / 1000.0).round().max(0.0) as i32)
+            .unwrap_or(0);
+        let channel_id = item
+            .pointer("/user/id")
+            .and_then(json_value_id)
+            .or_else(|| first_non_empty_str(item, &["uploader_id"]));
+        let channel_url = item
+            .pointer("/user/permalink_url")
+            .and_then(Value::as_str)
+            .and_then(non_empty_opt)
+            .filter(|u| is_http_url(u));
+
+        tracks.push(Track {
+            id,
+            title,
+            artist,
+            url,
+            art_url,
+            duration,
+            source: SourceMode::SoundCloud.as_str().to_string(),
+            channel_id,
+            channel_url,
+        });
+    }
+    (tracks, has_next)
+}
+
+fn try_direct_soundcloud_search(
+    agent: &ureq::Agent,
+    query: &str,
+    offset: usize,
+    gen: u64,
+    gen_ref: &Arc<AtomicU64>,
+) -> SoundCloudSearchOutcome {
+    let is_stale = || gen_ref.load(Ordering::SeqCst) != gen;
+    if is_stale() {
+        crate::types::trim_allocator();
+        return SoundCloudSearchOutcome::Stale;
+    }
+    let encoded_q = percent_encode_query(query);
+    let buf = soundcloud_api_get_with_refresh(
+        agent,
+        |cid| {
+            format!(
+                "{SOUNDCLOUD_API_BASE}/search/tracks?q={encoded_q}&client_id={}&limit={PAGE_SIZE}&offset={offset}",
+                percent_encode_query(cid)
+            )
+        },
+        &is_stale,
+    );
+    if is_stale() {
+        drop(buf);
+        crate::types::trim_allocator();
+        return SoundCloudSearchOutcome::Stale;
+    }
+    let Some(buf) = buf else {
+        crate::types::trim_allocator();
+        return SoundCloudSearchOutcome::Fallback;
+    };
+    let (tracks, has_next) = parse_soundcloud_tracks_json(&buf, PAGE_SIZE);
+    drop(buf);
+    crate::types::trim_allocator();
+    if tracks.is_empty() {
+        SoundCloudSearchOutcome::Fallback
+    } else {
+        SoundCloudSearchOutcome::Success { tracks, has_next }
+    }
+}
+
+pub fn artist_browser_url(
+    artist_name: &str,
+    channel_id: Option<&str>,
+    channel_url: Option<&str>,
+    source: SourceMode,
+) -> Option<String> {
+    if source == SourceMode::Local {
+        return None;
+    }
+    if let Some(url) = channel_url.map(str::trim).filter(|u| is_http_url(u)) {
+        return Some(url.to_string());
+    }
+    let cid = channel_id.map(str::trim).unwrap_or("");
+    let name = artist_name.trim();
+    match source {
+        SourceMode::YouTube => {
+            if !cid.is_empty() {
+                Some(format!("https://www.youtube.com/channel/{cid}"))
+            } else if !name.is_empty() {
+                Some(format!(
+                    "https://www.youtube.com/results?search_query={}",
+                    percent_encode_query(name)
+                ))
+            } else {
+                None
+            }
+        }
+        SourceMode::SoundCloud => {
+            if !name.is_empty() {
+                Some(format!(
+                    "https://soundcloud.com/search/sounds?q={}",
+                    percent_encode_query(name)
+                ))
+            } else {
+                None
+            }
+        }
+        SourceMode::Local | SourceMode::Favorites | SourceMode::Playlists => None,
+    }
+}
+
+fn fetch_yt_dlp_artist_tracks(
+    target: &str,
+    source_str: &str,
+    gen: u64,
+    current_gen: &AtomicU64,
+) -> Result<Vec<Track>, String> {
+    if current_gen.load(Ordering::SeqCst) != gen {
+        return Ok(Vec::new());
+    }
+    let mut cmd = Command::new("yt-dlp");
+    hide_window(&mut cmd);
+    let mut child = cmd
+        .env("PYTHONUNBUFFERED", "1")
+        .args([
+            "--no-config",
+            "--flat-playlist",
+            "-j",
+            "--no-warnings",
+            "--ignore-errors",
+            "--skip-download",
+            "--no-check-formats",
+            "--socket-timeout",
+            "10",
+            "--playlist-end",
+            "25",
+            target,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut tracks = Vec::new();
+    let stderr_bytes = thread::scope(|scope| {
+        let stderr_handle = thread::Builder::new()
+            .name("fp-artist-stderr".into())
+            .stack_size(128 * 1024)
+            .spawn_scoped(scope, move || match stderr {
+                Some(pipe) => {
+                    crate::audio_ffmpeg::read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default()
+                }
+                None => Vec::new(),
+            })
+            .ok();
+
+        if let Some(stdout) = stdout {
+            for line in BufReader::new(stdout).lines() {
+                if current_gen.load(Ordering::SeqCst) != gen {
+                    let _ = child.kill();
+                    break;
+                }
+                let Ok(line) = line else { break };
+                if let Some(track) = parse_track_json(&line, source_str) {
+                    tracks.push(track);
+                    if tracks.len() >= MAX_ARTIST_TRACKS {
+                        break;
+                    }
+                }
+            }
+        }
+        if current_gen.load(Ordering::SeqCst) != gen {
+            let _ = child.kill();
+        }
+        let status = child.wait().ok();
+        let err = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        (status, err)
+    });
+
+    crate::types::trim_allocator();
+    if current_gen.load(Ordering::SeqCst) != gen {
+        return Ok(Vec::new());
+    }
+    if tracks.is_empty() {
+        if let Some(status) = stderr_bytes.0 {
+            if !status.success() {
+                let text = String::from_utf8_lossy(&stderr_bytes.1);
+                return Err(format_yt_dlp_error(status.code(), &text));
+            }
+        }
+    }
+    Ok(tracks)
+}
+
+fn fetch_innertube_browse_raw(
+    agent: &ureq::Agent,
+    browse_id: &str,
+    params: Option<&str>,
+    is_stale: &dyn Fn() -> bool,
+) -> Option<Vec<u8>> {
+    if is_stale() {
+        return None;
+    }
+    let body = innertube_browse_body(browse_id, params);
+    let response = agent
+        .post(INNERTUBE_BROWSE_URL)
+        .set("Content-Type", "application/json")
+        .set("User-Agent", YOUTUBE_USER_AGENT)
+        .set("Origin", "https://www.youtube.com")
+        .set("Referer", "https://www.youtube.com/")
+        .send_string(&body)
+        .ok()?;
+    if is_stale() {
+        return None;
+    }
+    let buf = read_bounded_response(response)?;
+    if is_stale() {
+        drop(buf);
+        return None;
+    }
+    Some(buf)
+}
+
+pub fn fetch_artist_tracks(
+    agent_lock: &std::sync::OnceLock<ureq::Agent>,
+    artist_name: &str,
+    channel_id: Option<&str>,
+    channel_url: Option<&str>,
+    source: SourceMode,
+    gen: u64,
+    current_gen: &AtomicU64,
+) -> Result<Vec<Track>, String> {
+    let is_stale = || current_gen.load(Ordering::SeqCst) != gen;
+    if is_stale() {
+        return Ok(Vec::new());
+    }
+    let name = artist_name.trim();
+    let cid = channel_id.map(str::trim).filter(|s| !s.is_empty());
+    let curl = channel_url.map(str::trim).filter(|s| is_http_url(s));
+
+    match source {
+        SourceMode::YouTube => {
+            let agent = get_or_init_search_agent(agent_lock);
+            if let Some(browse_id) = cid {
+                for params in [Some(YOUTUBE_VIDEOS_TAB_PARAMS), None] {
+                    if is_stale() {
+                        crate::types::trim_allocator();
+                        return Ok(Vec::new());
+                    }
+                    if let Some(buf) = fetch_innertube_browse_raw(agent, browse_id, params, &is_stale)
+                    {
+                        let tracks = parse_innertube_browse_json(
+                            &buf,
+                            MAX_ARTIST_TRACKS,
+                            name,
+                            Some(browse_id),
+                            curl,
+                        );
+                        drop(buf);
+                        crate::types::trim_allocator();
+                        if !tracks.is_empty() {
+                            return Ok(tracks);
+                        }
+                    }
+                }
+            }
+            if is_stale() || name.is_empty() {
+                return Ok(Vec::new());
+            }
+            let body = innertube_query_body(name);
+            if let Ok(resp) = agent
+                .post(INNERTUBE_SEARCH_URL)
+                .set("Content-Type", "application/json")
+                .set("User-Agent", YOUTUBE_USER_AGENT)
+                .set("Origin", "https://www.youtube.com")
+                .set("Referer", "https://www.youtube.com/")
+                .send_string(&body)
+            {
+                if is_stale() {
+                    crate::types::trim_allocator();
+                    return Ok(Vec::new());
+                }
+                if let Some(buf) = read_bounded_response(resp) {
+                    let parsed = (!is_stale())
+                        .then(|| parse_innertube_search_json(&buf, PAGE_SIZE))
+                        .flatten();
+                    drop(buf);
+                    crate::types::trim_allocator();
+                    if let Some((tracks, _)) = parsed {
+                        if !tracks.is_empty() {
+                            return Ok(tracks);
+                        }
+                    }
+                }
+            }
+            if is_stale() {
+                return Ok(Vec::new());
+            }
+            fetch_yt_dlp_artist_tracks(
+                &format!("ytsearch{MAX_ARTIST_TRACKS}:{name}"),
+                SourceMode::YouTube.as_str(),
+                gen,
+                current_gen,
+            )
+        }
+        SourceMode::SoundCloud => {
+            let agent = get_or_init_search_agent(agent_lock);
+            let mut resolved_uid = cid
+                .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_string);
+            if resolved_uid.is_none() {
+                if let Some(sc_url) = curl.filter(|u| is_soundcloud_url(u)) {
+                    let encoded = percent_encode_query(sc_url);
+                    if let Some(buf) = soundcloud_api_get_with_refresh(
+                        agent,
+                        |client_id| {
+                            format!(
+                                "{SOUNDCLOUD_RESOLVE_URL}?url={encoded}&client_id={}",
+                                percent_encode_query(client_id)
+                            )
+                        },
+                        &is_stale,
+                    ) {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
+                            let id = json_id(&val);
+                            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                                resolved_uid = Some(id);
+                            }
+                        }
+                        drop(buf);
+                        crate::types::trim_allocator();
+                    }
+                }
+            }
+            if is_stale() {
+                return Ok(Vec::new());
+            }
+            if let Some(uid) = resolved_uid {
+                if let Some(buf) = soundcloud_api_get_with_refresh(
+                    agent,
+                    |client_id| {
+                        format!(
+                            "{SOUNDCLOUD_API_BASE}/users/{uid}/tracks?client_id={}&limit={MAX_ARTIST_TRACKS}",
+                            percent_encode_query(client_id)
+                        )
+                    },
+                    &is_stale,
+                ) {
+                    let (tracks, _) = parse_soundcloud_tracks_json(&buf, MAX_ARTIST_TRACKS);
+                    drop(buf);
+                    crate::types::trim_allocator();
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+            }
+            if is_stale() {
+                return Ok(Vec::new());
+            }
+            if !name.is_empty() {
+                let encoded = percent_encode_query(name);
+                if let Some(buf) = soundcloud_api_get_with_refresh(
+                    agent,
+                    |client_id| {
+                        format!(
+                            "{SOUNDCLOUD_API_BASE}/search/tracks?q={encoded}&client_id={}&limit={PAGE_SIZE}",
+                            percent_encode_query(client_id)
+                        )
+                    },
+                    &is_stale,
+                ) {
+                    let (tracks, _) = parse_soundcloud_tracks_json(&buf, PAGE_SIZE);
+                    drop(buf);
+                    crate::types::trim_allocator();
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+            }
+            if is_stale() {
+                return Ok(Vec::new());
+            }
+            let target = if let Some(sc_url) = curl.filter(|u| is_soundcloud_url(u)) {
+                sc_url.to_string()
+            } else if !name.is_empty() {
+                format!("scsearch{PAGE_SIZE}:{name}")
+            } else {
+                return Ok(Vec::new());
+            };
+            fetch_yt_dlp_artist_tracks(&target, SourceMode::SoundCloud.as_str(), gen, current_gen)
+        }
+        SourceMode::Local | SourceMode::Favorites | SourceMode::Playlists => Ok(Vec::new()),
+    }
+}
+
+pub fn parse_search_suggestions_json(json: &str, max: usize) -> Vec<String> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(arr) = val
+        .as_array()
+        .and_then(|top| top.get(1))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let key = s.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(s.to_string());
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn fetch_search_suggestions(
+    agent_lock: &std::sync::OnceLock<ureq::Agent>,
+    query: &str,
+    gen: u64,
+    current_gen: &AtomicU64,
+) -> Vec<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || current_gen.load(Ordering::SeqCst) != gen {
+        return Vec::new();
+    }
+    let agent = agent_lock.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(3))
+            .timeout(Duration::from_secs(3))
+            .build()
+    });
+    let url = format!("{SUGGEST_QUERIES_URL}{}", percent_encode_query(trimmed));
+    let response = match agent
+        .get(&url)
+        .set("User-Agent", YOUTUBE_USER_AGENT)
+        .timeout(Duration::from_secs(3))
+        .call()
+    {
+        Ok(resp) => resp,
+        Err(_) => return Vec::new(),
+    };
+    if current_gen.load(Ordering::SeqCst) != gen {
+        crate::types::trim_allocator();
+        return Vec::new();
+    }
+    let buf = match read_bounded_response_limit(response, MAX_SUGGEST_BYTES) {
+        Some(buf) => buf,
+        None => {
+            crate::types::trim_allocator();
+            return Vec::new();
+        }
+    };
+    if current_gen.load(Ordering::SeqCst) != gen {
+        drop(buf);
+        crate::types::trim_allocator();
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let suggestions = parse_search_suggestions_json(&text, MAX_SUGGESTIONS);
+    drop(buf);
+    crate::types::trim_allocator();
+    suggestions
 }
 
 pub fn try_resolve_soundcloud_direct(
@@ -3246,5 +4132,271 @@ mod tests {
         assert!(status.success());
         assert_eq!(lines, vec!["done"]);
         assert_eq!(err_bytes.len(), STDERR_CAP);
+    }
+
+    #[test]
+    fn extracts_youtube_channel_id_and_url_from_video_renderer_and_track_json() {
+        let json = r#"{
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "abcDEF_1234",
+                                                "title": {"simpleText": "Track A"},
+                                                "ownerText": {
+                                                    "runs": [{
+                                                        "text": "Artist A",
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "UCartistA123",
+                                                                "canonicalBaseUrl": "/@ArtistA"
+                                                            }
+                                                        }
+                                                    }]
+                                                },
+                                                "lengthText": {"simpleText": "3:15"}
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "xyzXYZ_5678",
+                                                "title": {"simpleText": "Track B"},
+                                                "longBylineText": {
+                                                    "runs": [{
+                                                        "text": "Artist B",
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "UCartistB456"
+                                                            }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let (tracks, _) = parse_innertube_search_json(json.as_bytes(), PAGE_SIZE).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].channel_id.as_deref(), Some("UCartistA123"));
+        assert_eq!(
+            tracks[0].channel_url.as_deref(),
+            Some("https://www.youtube.com/@ArtistA")
+        );
+        assert_eq!(tracks[1].channel_id.as_deref(), Some("UCartistB456"));
+        assert_eq!(
+            tracks[1].channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UCartistB456")
+        );
+
+        let yt_line = r#"{"id":"abcDEF_1234","title":"T","uploader":"U","channel_id":"UC999","uploader_url":"https://www.youtube.com/@u","duration":100}"#;
+        let yt_track = parse_track_json(yt_line, "YouTube").unwrap();
+        assert_eq!(yt_track.channel_id.as_deref(), Some("UC999"));
+        assert_eq!(
+            yt_track.channel_url.as_deref(),
+            Some("https://www.youtube.com/@u")
+        );
+
+        let sc_line = r#"{"id":"42","title":"SC Song","uploader":"SC Artist","webpage_url":"https://soundcloud.com/sc-artist/sc-song","uploader_id":"998877","uploader_url":"https://soundcloud.com/sc-artist","duration":123.4}"#;
+        let sc_track = parse_track_json(sc_line, "SoundCloud").unwrap();
+        assert_eq!(sc_track.channel_id.as_deref(), Some("998877"));
+        assert_eq!(
+            sc_track.channel_url.as_deref(),
+            Some("https://soundcloud.com/sc-artist")
+        );
+    }
+
+    #[test]
+    fn parses_innertube_browse_grid_rich_and_playlist_renderers() {
+        let json = r#"{
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "richGridRenderer": {
+                                    "contents": [
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "videoRenderer": {
+                                                        "videoId": "vid11111111",
+                                                        "title": {"runs": [{"text": "Rich One"}]},
+                                                        "lengthText": {"simpleText": "2:30"}
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "gridVideoRenderer": {
+                                                "videoId": "vid22222222",
+                                                "title": {"simpleText": "Grid Two"},
+                                                "thumbnailOverlays": [{
+                                                    "thumbnailOverlayTimeStatusRenderer": {
+                                                        "text": {"simpleText": "4:00"}
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "playlistVideoRenderer": {
+                                                "videoId": "vid33333333",
+                                                "title": {"simpleText": "Playlist Three"},
+                                                "ownerText": {"runs": [{"text": "Override Artist"}]}
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        }"#;
+        let tracks = parse_innertube_browse_json(
+            json.as_bytes(),
+            MAX_ARTIST_TRACKS,
+            "Channel Name",
+            Some("UCfallback"),
+            Some("https://www.youtube.com/@ChannelName"),
+        );
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].id, "vid11111111");
+        assert_eq!(tracks[0].artist, "Channel Name");
+        assert_eq!(tracks[0].duration, 150);
+        assert_eq!(tracks[0].channel_id.as_deref(), Some("UCfallback"));
+        assert_eq!(
+            tracks[0].channel_url.as_deref(),
+            Some("https://www.youtube.com/@ChannelName")
+        );
+        assert_eq!(tracks[1].id, "vid22222222");
+        assert_eq!(tracks[1].duration, 240);
+        assert_eq!(tracks[2].id, "vid33333333");
+        assert_eq!(tracks[2].artist, "Override Artist");
+    }
+
+    #[test]
+    fn parses_soundcloud_search_and_user_tracks_json() {
+        let search_json = r#"{
+            "collection": [
+                {
+                    "kind": "track",
+                    "id": 1001,
+                    "title": "Cloud One",
+                    "permalink_url": "https://soundcloud.com/dj/cloud-one",
+                    "artwork_url": "https://i1.sndcdn.com/art.jpg",
+                    "duration": 185400,
+                    "user": {
+                        "id": 777,
+                        "username": "DJ Cloud",
+                        "permalink_url": "https://soundcloud.com/dj",
+                        "avatar_url": "https://i1.sndcdn.com/avatar.jpg"
+                    }
+                },
+                {
+                    "kind": "playlist",
+                    "id": 2002,
+                    "title": "Skip Playlist",
+                    "permalink_url": "https://soundcloud.com/dj/sets/skip"
+                },
+                {
+                    "kind": "track",
+                    "id": 1003,
+                    "title": "Cloud Two",
+                    "permalink_url": "https://soundcloud.com/dj/cloud-two",
+                    "duration": 90000,
+                    "user": {
+                        "id": 777,
+                        "username": "DJ Cloud",
+                        "permalink_url": "https://soundcloud.com/dj",
+                        "avatar_url": "https://i1.sndcdn.com/avatar.jpg"
+                    }
+                }
+            ],
+            "next_href": "https://api-v2.soundcloud.com/search/tracks?offset=20"
+        }"#;
+        let (tracks, has_next) = parse_soundcloud_tracks_json(search_json.as_bytes(), PAGE_SIZE);
+        assert!(has_next);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "1001");
+        assert_eq!(tracks[0].title, "Cloud One");
+        assert_eq!(tracks[0].artist, "DJ Cloud");
+        assert_eq!(tracks[0].duration, 185);
+        assert_eq!(tracks[0].art_url, "https://i1.sndcdn.com/art.jpg");
+        assert_eq!(tracks[0].source, "SoundCloud");
+        assert_eq!(tracks[0].channel_id.as_deref(), Some("777"));
+        assert_eq!(
+            tracks[0].channel_url.as_deref(),
+            Some("https://soundcloud.com/dj")
+        );
+        assert_eq!(tracks[1].art_url, "https://i1.sndcdn.com/avatar.jpg");
+
+        let bare_array = r#"[{"id":5,"title":"Bare","permalink_url":"https://soundcloud.com/a/bare","duration":60000,"user":{"id":9,"username":"A","permalink_url":"https://soundcloud.com/a"}}]"#;
+        let (user_tracks, user_next) =
+            parse_soundcloud_tracks_json(bare_array.as_bytes(), MAX_ARTIST_TRACKS);
+        assert!(!user_next);
+        assert_eq!(user_tracks.len(), 1);
+        assert_eq!(user_tracks[0].channel_id.as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn parses_search_suggestions_deduped_and_capped() {
+        let json = r#"["lofi",["Lofi Girl","lofi girl","  ","Lofi Beats","Lofi Hip Hop","Lofi Jazz","Lofi Chill","Lofi Study","Lofi Sleep"]]"#;
+        let out = parse_search_suggestions_json(json, MAX_SUGGESTIONS);
+        assert_eq!(
+            out,
+            vec![
+                "Lofi Girl",
+                "Lofi Beats",
+                "Lofi Hip Hop",
+                "Lofi Jazz",
+                "Lofi Chill",
+                "Lofi Study"
+            ]
+        );
+        assert!(parse_search_suggestions_json("not json", 6).is_empty());
+        assert!(parse_search_suggestions_json("{}", 6).is_empty());
+        assert!(parse_search_suggestions_json(r#"["q"]"#, 6).is_empty());
+        assert!(parse_search_suggestions_json(json, 0).is_empty());
+    }
+
+    #[test]
+    fn artist_browser_url_handles_sources_and_fallbacks() {
+        assert_eq!(
+            artist_browser_url(
+                "Artist",
+                Some("UC123"),
+                Some("https://www.youtube.com/@artist"),
+                SourceMode::YouTube
+            )
+            .as_deref(),
+            Some("https://www.youtube.com/@artist")
+        );
+        assert_eq!(
+            artist_browser_url("Artist", Some("UC123"), None, SourceMode::YouTube).as_deref(),
+            Some("https://www.youtube.com/channel/UC123")
+        );
+        assert_eq!(
+            artist_browser_url("My Artist", None, None, SourceMode::YouTube).as_deref(),
+            Some("https://www.youtube.com/results?search_query=My%20Artist")
+        );
+        assert_eq!(
+            artist_browser_url("My Artist", None, None, SourceMode::SoundCloud).as_deref(),
+            Some("https://soundcloud.com/search/sounds?q=My%20Artist")
+        );
+        assert_eq!(
+            artist_browser_url("Local Art", Some("x"), Some("https://example.com"), SourceMode::Local),
+            None
+        );
     }
 }

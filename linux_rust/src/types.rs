@@ -399,6 +399,10 @@ pub struct Track {
     pub duration: i32,
     #[serde(default)]
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_url: Option<String>,
 }
 
 impl Track {
@@ -1079,6 +1083,32 @@ mod tests {
         assert_eq!(
             shuffle.peek_next_on_finish(RepeatMode::One, Some(0), 4),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn track_channel_meta_serde_backward_compat() {
+        let legacy: Track = serde_json::from_str(
+            r#"{"id":"abc","title":"Song","artist":"Art","url":"https://youtu.be/abc","duration":120,"source":"YouTube"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.channel_id, None);
+        assert_eq!(legacy.channel_url, None);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("channel_id"));
+        assert!(!legacy_json.contains("channel_url"));
+
+        let mut with_meta = legacy;
+        with_meta.channel_id = Some("UC123".into());
+        with_meta.channel_url = Some("https://www.youtube.com/channel/UC123".into());
+        let json = serde_json::to_string(&with_meta).unwrap();
+        assert!(json.contains("\"channel_id\":\"UC123\""));
+        assert!(json.contains("\"channel_url\":\"https://www.youtube.com/channel/UC123\""));
+        let decoded: Track = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.channel_id.as_deref(), Some("UC123"));
+        assert_eq!(
+            decoded.channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UC123")
         );
     }
 }

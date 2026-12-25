@@ -436,6 +436,7 @@ fn decoded_from_compact(value: Value) -> Result<DecodedPlaylist, String> {
                 art_url: text(4),
                 duration: fields.get(5).and_then(Value::as_i64).unwrap_or(0) as i32,
                 source: source.to_string(),
+                ..Track::default()
             }));
         }
     }
@@ -598,6 +599,7 @@ mod tests {
                     art_url: "https://img.example/first.jpg".into(),
                     duration: 215,
                     source: "YouTube".into(),
+                    ..Track::default()
                 },
                 Track {
                     id: "track-2".into(),
@@ -607,6 +609,7 @@ mod tests {
                     art_url: String::new(),
                     duration: 0,
                     source: "SoundCloud".into(),
+                    ..Track::default()
                 },
             ],
         }
@@ -847,6 +850,7 @@ mod tests {
                 art_url: String::new(),
                 duration: 42,
                 source: "Local".into(),
+                ..Track::default()
             }],
         };
 
@@ -930,6 +934,7 @@ mod tests {
             art_url: String::new(),
             duration: 1,
             source: "Local".into(),
+            ..Track::default()
         };
         let (byte_size, fingerprint) = compute_file_fingerprint(&matched_path).unwrap();
         let (_missing_size, missing_fingerprint) = compute_file_fingerprint(&missing_path).unwrap();
@@ -986,6 +991,7 @@ mod tests {
                 art_url: String::new(),
                 duration: 10,
                 source: "Local".into(),
+                ..Track::default()
             }],
         };
 
@@ -999,6 +1005,7 @@ mod tests {
             art_url: String::new(),
             duration: 10,
             source: "Local".into(),
+            ..Track::default()
         };
         let mut index = LocalIndex::from_tracks(&[renamed_track]);
         let resolved = resolve_decoded_playlist(decoded, &mut index);
@@ -1033,6 +1040,7 @@ mod tests {
             art_url: String::new(),
             duration: 3,
             source: "Local".into(),
+            ..Track::default()
         };
         let (_missing_size, missing_fingerprint) = compute_file_fingerprint(&missing_path).unwrap();
 
@@ -1048,6 +1056,7 @@ mod tests {
                     art_url: String::new(),
                     duration: 120,
                     source: "YouTube".into(),
+                    ..Track::default()
                 },
                 matched_track.clone(),
                 Track {
@@ -1058,6 +1067,7 @@ mod tests {
                     art_url: String::new(),
                     duration: 4,
                     source: "Local".into(),
+                    ..Track::default()
                 },
             ],
         };

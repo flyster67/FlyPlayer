@@ -176,6 +176,7 @@ pub fn track_from_local_path(path: &Path) -> Track {
         art_url,
         duration: 0,
         source: "Local".to_string(),
+        ..Track::default()
     }
 }
 

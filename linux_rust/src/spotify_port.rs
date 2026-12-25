@@ -849,6 +849,7 @@ mod tests {
                 art_url: String::new(),
                 duration,
                 source: "YouTube".into(),
+                ..Track::default()
             },
             uploader: uploader.into(),
         }

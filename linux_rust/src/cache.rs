@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_ENTRIES: usize = 200;
 const MAX_SPECULATIVE_ENTRIES: usize = 24;
-const MAX_SPECULATIVE_BATCH: usize = 3;
+const MAX_SPECULATIVE_BATCH: usize = 5;
 const SEARCH_KEEP: usize = 20;
 const PLAY_BOOST_SECS: u64 = 600;
 
@@ -136,7 +136,15 @@ impl TrackCache {
             .position(|e| e.track.identity_eq(track))
         {
             let entry = &mut self.entries[i];
+            let prev_channel_id = entry.track.channel_id.take();
+            let prev_channel_url = entry.track.channel_url.take();
             entry.track = track.clone();
+            if entry.track.channel_id.is_none() {
+                entry.track.channel_id = prev_channel_id;
+            }
+            if entry.track.channel_url.is_none() {
+                entry.track.channel_url = prev_channel_url;
+            }
             entry.last_used_ts = ts;
             return entry;
         }
@@ -569,6 +577,7 @@ mod tests {
             art_url: String::new(),
             duration: 60,
             source: source.as_str().to_string(),
+            ..Track::default()
         }
     }
 
@@ -1017,5 +1026,35 @@ mod tests {
         mgr.schedule_speculative(vec![local], |_, _| {});
         assert_eq!(mgr.gen.load(Ordering::SeqCst), initial_gen);
         assert_eq!(mgr.speculative_gen.load(Ordering::SeqCst), initial_spec + 2);
+    }
+
+    #[test]
+    fn speculative_batch_is_five_and_upsert_preserves_channel_meta() {
+        assert_eq!(MAX_SPECULATIVE_BATCH, 5);
+        let mut cache = TrackCache::new_in_dir(PathBuf::new());
+        let mut rich = track("ch1", SourceMode::YouTube);
+        rich.channel_id = Some("UC_KEEP".into());
+        rich.channel_url = Some("https://www.youtube.com/channel/UC_KEEP".into());
+        cache.upsert(&rich, 100);
+
+        let sparse = track("ch1", SourceMode::YouTube);
+        assert_eq!(sparse.channel_id, None);
+        cache.upsert(&sparse, 200);
+        assert_eq!(cache.entries[0].last_used_ts, 200);
+        assert_eq!(cache.entries[0].track.channel_id.as_deref(), Some("UC_KEEP"));
+        assert_eq!(
+            cache.entries[0].track.channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UC_KEEP")
+        );
+
+        let mut updated = track("ch1", SourceMode::YouTube);
+        updated.channel_id = Some("UC_NEW".into());
+        updated.channel_url = Some("https://www.youtube.com/@new".into());
+        cache.upsert(&updated, 300);
+        assert_eq!(cache.entries[0].track.channel_id.as_deref(), Some("UC_NEW"));
+        assert_eq!(
+            cache.entries[0].track.channel_url.as_deref(),
+            Some("https://www.youtube.com/@new")
+        );
     }
 }

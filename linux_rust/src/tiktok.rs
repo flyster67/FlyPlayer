@@ -988,6 +988,7 @@ fn build_track(path: &Path, title: &str, artist: &str, duration: i32) -> Track {
         art_url: String::new(),
         duration,
         source: "Local".into(),
+        ..Track::default()
     }
 }
 
