@@ -1207,19 +1207,44 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
     }
 }
 
-fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, append: bool) {
+fn track_dedupe_key(t: &Track) -> &str {
+    if !t.id.is_empty() {
+        t.id.as_str()
+    } else {
+        t.url.as_str()
+    }
+}
+
+fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, append: bool) -> usize {
     if !append {
         state.queue.clear();
         state.track_model.set_vec(Vec::new());
         state.audio.cancel_gapless();
     }
 
+    let mut seen: HashSet<String> = if append {
+        state
+            .queue
+            .iter()
+            .map(|t| track_dedupe_key(t).to_string())
+            .filter(|k| !k.is_empty())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut added = 0usize;
     for t in tracks {
+        let key = track_dedupe_key(&t);
+        if append && !key.is_empty() && !seen.insert(key.to_string()) {
+            continue;
+        }
         let is_fav = state.storage.is_favorite(&t);
         ensure_track_art(&t, &mut state.art_cache, &state.art);
         let item = track_to_item(&t, is_fav, &state.art_cache);
         state.track_model.push(item);
         state.queue.push(t);
+        added += 1;
     }
 
     // Recompute active playing highlight if current track is in the visible list
@@ -1234,6 +1259,7 @@ fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, a
     }
     ui.set_playing_index(playing_idx.map(|i| i as i32).unwrap_or(-1));
     prune_art_cache(state);
+    added
 }
 
 fn refresh_playlist_names(state: &mut AppState, ui: &AppWindow) {
@@ -1247,6 +1273,38 @@ fn refresh_playlist_names(state: &mut AppState, ui: &AppWindow) {
     let len = state.storage.playlists().len() as i32;
     if ui.get_active_playlist_index() >= len {
         ui.set_active_playlist_index(len - 1);
+    }
+}
+
+fn build_playlist_card_item(
+    pl: &Playlist,
+    filtered: &[Track],
+    expanded: bool,
+    sort_mode: PlaylistSortMode,
+    can_reorder: bool,
+    storage: &Storage,
+    art_cache: &mut HashMap<String, (Image, (u8, u8, u8))>,
+    art: &ArtManager,
+) -> PlaylistCardItem {
+    let tracks_model = if expanded {
+        let mut items = Vec::with_capacity(filtered.len());
+        for t in filtered {
+            let is_fav = storage.is_favorite(t);
+            ensure_track_art(t, art_cache, art);
+            items.push(track_to_item(t, is_fav, art_cache));
+        }
+        ModelRc::from(Rc::new(VecModel::from(items)))
+    } else {
+        ModelRc::default()
+    };
+    PlaylistCardItem {
+        id: pl.id.as_str().into(),
+        name: pl.name.as_str().into(),
+        count: filtered.len() as i32,
+        expanded,
+        sort_label: sort_mode.label().into(),
+        can_reorder,
+        tracks: tracks_model,
     }
 }
 
@@ -1278,28 +1336,17 @@ fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
                 .unwrap_or(-1);
         }
         let expanded = expanded_playlists.contains(&pl.id);
-        let count = filtered.len() as i32;
         let can_reorder = q.is_empty() && sort_mode == PlaylistSortMode::Added;
-        let tracks_model = if expanded {
-            let mut items = Vec::with_capacity(filtered.len());
-            for t in &filtered {
-                let is_fav = state.storage.is_favorite(t);
-                ensure_track_art(t, art_cache, art);
-                items.push(track_to_item(t, is_fav, art_cache));
-            }
-            ModelRc::from(Rc::new(VecModel::from(items)))
-        } else {
-            ModelRc::default()
-        };
-        cards.push(PlaylistCardItem {
-            id: pl.id.as_str().into(),
-            name: pl.name.as_str().into(),
-            count,
+        cards.push(build_playlist_card_item(
+            pl,
+            &filtered,
             expanded,
-            sort_label: sort_mode.label().into(),
+            sort_mode,
             can_reorder,
-            tracks: tracks_model,
-        });
+            &state.storage,
+            art_cache,
+            art,
+        ));
     }
     ui.set_playing_playlist_index(playing_pl_card_idx);
     if state.active_source == SourceMode::Playlists {
@@ -1307,6 +1354,92 @@ fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
     }
     state.playlist_cards_model.set_vec(cards);
     prune_art_cache(state);
+}
+
+fn should_clear_query_on_source_switch(prev: SourceMode, next: SourceMode) -> bool {
+    prev != next && next == SourceMode::Playlists
+}
+
+fn resolve_picker_track(
+    state: &AppState,
+    src_pl_idx: i32,
+    track_idx: i32,
+    q: &str,
+) -> Option<Track> {
+    if track_idx < 0 {
+        state.current_track.clone()
+    } else if src_pl_idx == -2 {
+        state.artist_tracks.get(track_idx as usize).cloned()
+    } else if src_pl_idx == -3 {
+        state
+            .home_top_tracks
+            .get(track_idx as usize)
+            .and_then(|top| find_wrapped(state, top).cloned())
+    } else if src_pl_idx == -4 {
+        state.home_recent_tracks.get(track_idx as usize).cloned()
+    } else if src_pl_idx >= 0 {
+        playlist_storage_index(state, src_pl_idx).and_then(|spi| {
+            state.storage.playlists().get(spi).and_then(|pl| {
+                let sort_mode = state
+                    .playlist_sort_modes
+                    .get(&pl.id)
+                    .copied()
+                    .unwrap_or_default();
+                filtered_playlist_tracks(pl, q, sort_mode)
+                    .into_iter()
+                    .nth(track_idx as usize)
+            })
+        })
+    } else {
+        state.queue.get(track_idx as usize).cloned()
+    }
+}
+
+fn add_track_to_playlist_and_sync(
+    state: &mut AppState,
+    ui: &AppWindow,
+    pidx: usize,
+    track: Track,
+    q: &str,
+    created_name: Option<&str>,
+) {
+    match state.storage.add_track_to_playlist_checked(pidx, &track) {
+        Ok(AddTrackStatus::Added) => {
+            if state
+                .storage
+                .playlists()
+                .get(pidx)
+                .is_some_and(|pl| state.playing_playlist_id.as_ref() == Some(&pl.id))
+            {
+                state.queue.push(track);
+                let queue_len = state.queue.len();
+                let current = state.playing_index;
+                state.shuffle.sync_appended(queue_len, current);
+            }
+            refresh_playlist_names(state, ui);
+            if state.active_source == SourceMode::Playlists {
+                refresh_playlist_cards(state, ui, q);
+            }
+            if ui.get_active_tab() == "home" {
+                refresh_home(state, ui);
+            }
+            if let Some(name) = created_name {
+                set_status(ui, &format!("Created '{name}' and added track"), false);
+            } else {
+                set_status(ui, "Added to playlist", false);
+            }
+        }
+        Ok(AddTrackStatus::Duplicate) => {
+            let pl_name = state
+                .storage
+                .playlists()
+                .get(pidx)
+                .map(|p| p.name.as_str())
+                .unwrap_or("playlist");
+            set_status(ui, &format!("Already in '{pl_name}'"), false);
+        }
+        Ok(AddTrackStatus::InvalidPlaylist) | Err(_) => {}
+    }
 }
 
 fn refresh_up_next_ui(state: &AppState, ui: &AppWindow) {
@@ -1869,9 +2002,10 @@ fn finish_playlist_import(state: &mut AppState, ui: &AppWindow, playlist: Playli
                 clear_home_models(state, ui);
             }
             ui.set_active_source(SourceMode::Playlists as i32);
+            ui.set_search_query("".into());
+            ui.set_search_is_rtl(false);
             refresh_playlist_names(state, ui);
-            let q = ui.get_search_query().to_string();
-            refresh_view_for_source(state, ui, &q);
+            refresh_view_for_source(state, ui, "");
             ui.set_share_text("".into());
             ui.set_share_status("".into());
             clear_share_qr(ui);
@@ -2149,7 +2283,7 @@ fn make_search_callback(
                         if !tracks.is_empty() {
                             state.cache.record_search_results(source, &query, &tracks);
                         }
-                        apply_queue_to_ui(&mut state, &ui, tracks, !replace);
+                        let _added = apply_queue_to_ui(&mut state, &ui, tracks, !replace);
                         if replace && schedule_speculative_for_queue(&mut state, source) {
                             speculative_scheduled.store(true, Ordering::Release);
                         }
@@ -2202,6 +2336,7 @@ fn make_search_callback(
                             return;
                         }
                         ui.set_is_loading(false);
+                        ui.set_show_load_more(state.search.has_more());
                         ui.set_show_retry(true);
                         set_status(&ui, &format!("Search error: {error}"), true);
                     }
@@ -3186,6 +3321,7 @@ fn main() {
                 trim_allocator();
                 s.search.cancel();
                 ui.set_is_loading(false);
+                let prev_source = s.active_source;
                 s.active_source = match idx {
                     1 => SourceMode::SoundCloud,
                     2 => SourceMode::Local,
@@ -3193,6 +3329,10 @@ fn main() {
                     4 => SourceMode::Playlists,
                     _ => SourceMode::YouTube,
                 };
+                if should_clear_query_on_source_switch(prev_source, s.active_source) {
+                    ui.set_search_query("".into());
+                    ui.set_search_is_rtl(false);
+                }
                 if s.active_source == SourceMode::Local && s.local_tracks.is_empty() {
                     set_status(&ui, "Scanning local music folders...", false);
                     let dirs = s.config.all_scan_dirs();
@@ -3398,11 +3538,13 @@ fn main() {
                 if s.search.is_loading() || !s.search.has_more() {
                     return;
                 }
-                ui.set_is_loading(true);
                 let q = ui.get_search_query().to_string();
                 let cb = make_search_callback(weak.clone(), s.active_source, q);
                 if let Some(gen) = s.search.load_more(cb) {
                     s.search_gen = gen;
+                    ui.set_show_load_more(true);
+                    ui.set_is_loading(true);
+                    set_status(&ui, "Loading more tracks...", false);
                 }
             });
         });
@@ -3799,10 +3941,35 @@ fn main() {
                 let Some(id) = s.storage.playlists().get(pi).map(|p| p.id.clone()) else {
                     return;
                 };
-                if !s.expanded_playlists.remove(&id) {
-                    s.expanded_playlists.insert(id);
-                }
+                let expanded = if s.expanded_playlists.remove(&id) {
+                    false
+                } else {
+                    s.expanded_playlists.insert(id.clone());
+                    true
+                };
                 let q = ui.get_search_query().to_string();
+                let qt = q.trim();
+                let sort_mode = s.playlist_sort_modes.get(&id).copied().unwrap_or_default();
+                let can_reorder = qt.is_empty() && sort_mode == PlaylistSortMode::Added;
+                if let Ok(card_idx) = usize::try_from(pidx) {
+                    let s = &mut *s;
+                    if let Some(pl) = s.storage.playlists().get(pi) {
+                        let filtered = filtered_playlist_tracks(pl, qt, sort_mode);
+                        let card = build_playlist_card_item(
+                            pl,
+                            &filtered,
+                            expanded,
+                            sort_mode,
+                            can_reorder,
+                            &s.storage,
+                            &mut s.art_cache,
+                            &s.art,
+                        );
+                        s.playlist_cards_model.set_row_data(card_idx, card);
+                        prune_art_cache(s);
+                        return;
+                    }
+                }
                 refresh_playlist_cards(&mut s, &ui, &q);
             });
         });
@@ -4229,8 +4396,9 @@ fn main() {
                     s.expanded_playlists.insert(id);
                     refresh_playlist_names(&mut s, &ui);
                     if s.active_source == SourceMode::Playlists {
-                        let q = ui.get_search_query().to_string();
-                        refresh_view_for_source(&mut s, &ui, &q);
+                        ui.set_search_query("".into());
+                        ui.set_search_is_rtl(false);
+                        refresh_view_for_source(&mut s, &ui, "");
                     }
                 }
             });
@@ -4605,59 +4773,65 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Ok(pidx) = usize::try_from(pl_idx) else { return };
-                let q = ui.get_search_query().to_string();
-                let track = if track_idx < 0 {
-                    s.current_track.clone()
-                } else if src_pl_idx == -2 {
-                    s.artist_tracks.get(track_idx as usize).cloned()
-                } else if src_pl_idx >= 0 {
-                    playlist_storage_index(&s, src_pl_idx).and_then(|spi| {
-                        s.storage.playlists().get(spi).and_then(|pl| {
-                            let sort_mode = s
-                                .playlist_sort_modes
-                                .get(&pl.id)
-                                .copied()
-                                .unwrap_or_default();
-                            filtered_playlist_tracks(pl, &q, sort_mode)
-                                .into_iter()
-                                .nth(track_idx as usize)
-                        })
-                    })
+                let q = if s.active_source == SourceMode::Playlists {
+                    ui.get_search_query().to_string()
                 } else {
-                    s.queue.get(track_idx as usize).cloned()
+                    String::new()
                 };
-                if let Some(t) = track {
-                    match s.storage.add_track_to_playlist_checked(pidx, &t) {
-                        Ok(AddTrackStatus::Added) => {
-                            if s.storage
-                                .playlists()
-                                .get(pidx)
-                                .is_some_and(|pl| s.playing_playlist_id.as_ref() == Some(&pl.id))
-                            {
-                                s.queue.push(t);
-                                let queue_len = s.queue.len();
-                                let current = s.playing_index;
-                                s.shuffle.sync_appended(queue_len, current);
-                            }
-                            refresh_playlist_names(&mut s, &ui);
-                            if s.active_source == SourceMode::Playlists {
-                                refresh_playlist_cards(&mut s, &ui, &q);
-                            }
-                            set_status(&ui, "Added to playlist", false);
-                        }
-                        Ok(AddTrackStatus::Duplicate) => {
-                            let pl_name = s
-                                .storage
-                                .playlists()
-                                .get(pidx)
-                                .map(|p| p.name.as_str())
-                                .unwrap_or("playlist");
-                            set_status(&ui, &format!("Already in '{pl_name}'"), false);
-                        }
-                        Ok(AddTrackStatus::InvalidPlaylist) | Err(_) => {}
-                    }
+                if let Some(track) = resolve_picker_track(&s, src_pl_idx, track_idx, &q) {
+                    add_track_to_playlist_and_sync(&mut s, &ui, pidx, track, &q, None);
+                } else {
+                    set_status(&ui, "Track unavailable to add", true);
                 }
             });
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_create_playlist_and_add(move |name, src_pl_idx, track_idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let q = if s.active_source == SourceMode::Playlists {
+                    ui.get_search_query().to_string()
+                } else {
+                    String::new()
+                };
+                let Some(track) = resolve_picker_track(&s, src_pl_idx, track_idx, &q) else {
+                    set_status(&ui, "Track unavailable to add", true);
+                    return;
+                };
+                if let Ok(new_idx) = s.storage.create_playlist(name.as_str()) {
+                    let (id, pl_name) = {
+                        let pl = &s.storage.playlists()[new_idx];
+                        (pl.id.clone(), pl.name.clone())
+                    };
+                    s.expanded_playlists.insert(id);
+                    if s.active_source == SourceMode::Playlists {
+                        ui.set_search_query("".into());
+                        ui.set_search_is_rtl(false);
+                    }
+                    add_track_to_playlist_and_sync(&mut s, &ui, new_idx, track, "", Some(&pl_name));
+                }
+            });
+            ui.set_picker_new_playlist_name("".into());
+            ui.set_picker_playlist_index(-1);
+            ui.set_picker_track_index(-1);
+            ui.set_show_playlist_picker(false);
+            trim_allocator();
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_close_playlist_picker(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_picker_new_playlist_name("".into());
+            ui.set_picker_playlist_index(-1);
+            ui.set_picker_track_index(-1);
+            ui.set_show_playlist_picker(false);
+            trim_allocator();
         });
     }
 
@@ -4692,6 +4866,7 @@ fn main() {
                     ui.set_share_qr_note("Playlist too large for QR — use Copy Code".into());
                 }
                 ui.set_share_text(code.into());
+                ui.set_share_playlist_index(pidx);
                 ui.set_share_is_import(false);
                 ui.set_share_status(
                     if copied {
@@ -4711,8 +4886,42 @@ fn main() {
         ui.on_close_share_modal(move || {
             let Some(ui) = weak.upgrade() else { return };
             clear_share_qr(&ui);
+            ui.set_share_text("".into());
+            ui.set_share_status("".into());
+            ui.set_share_playlist_index(-1);
             ui.set_show_share_modal(false);
             trim_allocator();
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        ui.on_copy_playlist_links(move |pidx| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                let Some(pl) = playlist_storage_index(&s, pidx)
+                    .and_then(|i| s.storage.playlists().get(i))
+                else {
+                    ui.set_share_status("Select a playlist to export links".into());
+                    return;
+                };
+                let links = playlist_share::encode_playlist_links(pl);
+                if links.is_empty() {
+                    ui.set_share_status("No online track links to copy".into());
+                    return;
+                }
+                let count = links.lines().count();
+                let copied = playlist_share::copy_to_clipboard(&links);
+                ui.set_share_status(
+                    if copied {
+                        format!("Copied {count} track links to clipboard")
+                    } else {
+                        "Clipboard copy failed; use Copy for GP1: code".to_string()
+                    }
+                    .into(),
+                );
+            });
         });
     }
 
@@ -4795,6 +5004,57 @@ fn main() {
                             },
                         );
                     });
+                }
+                Ok(ExtractedPlaylist::UrlList(urls)) => {
+                    let count = urls.len();
+                    ui.set_share_text("".into());
+                    ui.set_share_status("".into());
+                    ui.set_show_share_modal(false);
+                    ui.set_is_loading(true);
+                    set_status(&ui, &format!("Importing {count} links..."), false);
+                    let weak_bg = weak.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("playlist-url-list-import".into())
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            let (tracks, notices) = search::resolve_track_urls(&urls);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                let Some(ui) = weak_bg.upgrade() else { return };
+                                ui.set_is_loading(false);
+                                with_global_state(|rc| {
+                                    let mut s = rc.borrow_mut();
+                                    if tracks.is_empty() {
+                                        let msg = if notices.is_empty() {
+                                            "No playable links found".to_string()
+                                        } else {
+                                            notices.join(" | ")
+                                        };
+                                        set_status(&ui, &msg, true);
+                                    } else {
+                                        let imported = tracks.len();
+                                        finish_playlist_import(
+                                            &mut s,
+                                            &ui,
+                                            Playlist {
+                                                id: String::new(),
+                                                name: "Imported Links".into(),
+                                                tracks,
+                                            },
+                                        );
+                                        if !notices.is_empty() {
+                                            set_status(
+                                                &ui,
+                                                &format!(
+                                                    "Imported {imported} tracks ({} skipped)",
+                                                    notices.len()
+                                                ),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                        });
                 }
                 Ok(ExtractedPlaylist::Url(url)) => {
                     // Spotify must never be sent to yt-dlp, even if extraction regresses.
@@ -6294,6 +6554,7 @@ mod tests {
                 height: 40px;
                 in-out property <float> value: 0;
                 in-out property <float> maximum: 100;
+                in-out property <bool> center-out: false;
                 out property <bool> dragging: slider.dragging;
                 callback moved(float);
                 callback released(float);
@@ -6304,6 +6565,7 @@ mod tests {
                     width: 200px;
                     value <=> root.value;
                     maximum: root.maximum;
+                    center-out: root.center-out;
                     moved(v) => { root.moved(v); }
                     released(v) => { root.released(v); }
                     cancelled => { root.cancelled(); }
@@ -6499,5 +6761,134 @@ mod tests {
         ui.set_artist_view_name("עומר אדם".into());
         ui.set_artist_view_is_rtl(search::is_rtl_text("עומר אדם"));
         assert!(ui.get_artist_view_is_rtl());
+    }
+
+    #[test]
+    fn fluid_slider_center_out_and_rtl_title_keep_ltr_mapping() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+
+        let _clock = init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        ui.global::<Theme>().set_slider_center_out(true);
+        ui.set_current_title("עומר אדם - תל אביב".into());
+        ui.set_current_is_rtl(true);
+        assert!(ui.get_current_is_rtl());
+
+        let harness = slider_harness::SliderHarness::new().unwrap();
+        harness.set_center_out(true);
+        harness.show().unwrap();
+        let press = |x| harness.window().dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(x, 20.0),
+            button: PointerEventButton::Left,
+        });
+        let release = |x| harness.window().dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(x, 20.0),
+            button: PointerEventButton::Left,
+        });
+        harness.set_maximum(200.0);
+        press(6.0);
+        release(6.0);
+        assert_eq!(harness.get_value(), 0.0);
+        press(100.0);
+        release(100.0);
+        assert_eq!(harness.get_value(), 100.0);
+        press(194.0);
+        release(194.0);
+        assert_eq!(harness.get_value(), 200.0);
+    }
+
+    #[test]
+    fn playlist_create_add_and_expand_matches_count_without_stale_filter() {
+        assert!(should_clear_query_on_source_switch(
+            SourceMode::YouTube,
+            SourceMode::Playlists
+        ));
+        assert!(should_clear_query_on_source_switch(
+            SourceMode::SoundCloud,
+            SourceMode::Playlists
+        ));
+        assert!(!should_clear_query_on_source_switch(
+            SourceMode::Playlists,
+            SourceMode::Playlists
+        ));
+
+        init_test_platform();
+        let dir = std::env::temp_dir().join(format!(
+            "flyplayer_pl_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut storage = Storage::new_in_dir(dir.clone());
+        let pidx = storage.create_playlist("Road Trip").unwrap();
+        let t1 = Track {
+            id: "yt_1".into(),
+            title: "Sunrise".into(),
+            artist: "Artist A".into(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            source: "YouTube".into(),
+            duration: 180,
+            ..Default::default()
+        };
+        let t2 = Track {
+            id: "yt_2".into(),
+            title: "Night Drive".into(),
+            artist: "Artist B".into(),
+            url: "https://www.youtube.com/watch?v=9bZkp7q19f0".into(),
+            source: "YouTube".into(),
+            duration: 210,
+            ..Default::default()
+        };
+        assert_eq!(
+            storage.add_track_to_playlist_checked(pidx, &t1).unwrap(),
+            AddTrackStatus::Added
+        );
+        assert_eq!(
+            storage.add_track_to_playlist_checked(pidx, &t2).unwrap(),
+            AddTrackStatus::Added
+        );
+
+        let pl = &storage.playlists()[pidx];
+        // A stale search query from YouTube would have hidden both tracks.
+        let filtered_stale = filtered_playlist_tracks(pl, "unrelated lofi query", PlaylistSortMode::Added);
+        assert!(filtered_stale.is_empty());
+
+        // With cleared query on entering Playlists, card count and visible tracks match 1:1.
+        let filtered = filtered_playlist_tracks(pl, "", PlaylistSortMode::Added);
+        assert_eq!(filtered.len(), pl.tracks.len());
+        let mut art_cache = HashMap::new();
+        let art = ArtManager::new(Arc::new(|_| {}));
+        let card = build_playlist_card_item(
+            pl,
+            &filtered,
+            true,
+            PlaylistSortMode::Added,
+            true,
+            &storage,
+            &mut art_cache,
+            &art,
+        );
+        assert_eq!(card.count, 2);
+        assert!(card.expanded);
+        assert_eq!(card.tracks.row_count(), 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn track_dedupe_key_prefers_id_then_url() {
+        let with_id = Track {
+            id: "abc".into(),
+            url: "https://example.com/1".into(),
+            ..Default::default()
+        };
+        let no_id = Track {
+            id: String::new(),
+            url: "https://example.com/2".into(),
+            ..Default::default()
+        };
+        assert_eq!(track_dedupe_key(&with_id), "abc");
+        assert_eq!(track_dedupe_key(&no_id), "https://example.com/2");
     }
 }

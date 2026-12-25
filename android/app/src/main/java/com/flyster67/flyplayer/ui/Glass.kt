@@ -43,10 +43,12 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -65,6 +67,7 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -78,6 +81,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
@@ -213,7 +217,11 @@ fun GlassText(text: String, color: Color = Color.White, size: TextUnit = 11.5.sp
     )
 }
 
-/** Desktop HairlineSlider: 4dp groove, accent fill, small white thumb; reports drag and release. */
+/** Pure 1:1 horizontal slider ratio mapping: left edge (0px) -> 0f, right edge (widthPx) -> 1f. */
+internal fun computeSliderFraction(x: Float, widthPx: Int): Float =
+    (x / widthPx.coerceAtLeast(1)).coerceIn(0f, 1f)
+
+/** Desktop HairlineSlider: 4dp groove, accent fill, small white thumb; always LTR so RTL locales never invert drag. */
 @Composable
 fun HairlineSlider(
     value: Float,
@@ -223,56 +231,65 @@ fun HairlineSlider(
     label: String,
 ) {
     val theme = LocalFlyTheme.current
+    val currentOnMove by rememberUpdatedState(onMove)
+    val currentOnRelease by rememberUpdatedState(onRelease)
     var pressed by remember { mutableStateOf(false) }
-    Box(
-        modifier
-            .height(32.dp)
-            .semantics {
-                contentDescription = label
-                progressBarRangeInfo = ProgressBarRangeInfo(value.coerceIn(0f, 1f), 0f..1f)
-                setProgress { target ->
-                    onRelease(target)
-                    true
-                }
-            }
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    pressed = true
-                    fun ratio(x: Float) = (x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    var last = ratio(down.position.x)
-                    onMove(last)
-                    down.consume()
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            break
-                        }
-                        last = ratio(change.position.x)
-                        onMove(last)
-                        change.consume()
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Box(
+            modifier
+                .height(32.dp)
+                .semantics {
+                    contentDescription = label
+                    progressBarRangeInfo = ProgressBarRangeInfo(value.coerceIn(0f, 1f), 0f..1f)
+                    setProgress { target ->
+                        currentOnRelease(target.coerceIn(0f, 1f))
+                        true
                     }
-                    pressed = false
-                    onRelease(last)
                 }
-            },
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        val fraction = value.coerceIn(0f, 1f)
-        Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(theme.border.a(0.14f))) {
-            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(theme.accent))
-        }
-        val thumb = if (pressed) 13.dp else 9.dp
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            Box(
-                Modifier
-                    .offset(x = (maxWidth - thumb) * fraction)
-                    .size(thumb)
-                    .clip(CircleShape)
-                    .background(Color.White)
-                    .border(1.dp, theme.accent, CircleShape)
-            )
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        pressed = true
+                        var last = computeSliderFraction(down.position.x, size.width)
+                        currentOnMove(last)
+                        down.consume()
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    last = computeSliderFraction(change.position.x, size.width)
+                                    currentOnMove(last)
+                                    change.consume()
+                                    break
+                                }
+                                last = computeSliderFraction(change.position.x, size.width)
+                                currentOnMove(last)
+                                change.consume()
+                            }
+                        } finally {
+                            pressed = false
+                            currentOnRelease(last)
+                        }
+                    }
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            val fraction = value.coerceIn(0f, 1f)
+            Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(theme.border.a(0.14f))) {
+                Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(theme.accent))
+            }
+            val thumb = if (pressed) 13.dp else 9.dp
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                Box(
+                    Modifier
+                        .offset(x = (maxWidth - thumb) * fraction)
+                        .size(thumb)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                        .border(1.dp, theme.accent, CircleShape)
+                )
+            }
         }
     }
 }
@@ -316,6 +333,7 @@ fun TrackRow(
     onFavorite: () -> Unit,
     onRemove: (() -> Unit)? = null,
     height: Dp = Dp.Unspecified,
+    onAddToPlaylist: (() -> Unit)? = null,
     onQueue: (() -> Unit)? = null,
     onEdit: (() -> Unit)? = null,
     onArtistClick: (() -> Unit)? = null,
@@ -381,12 +399,17 @@ fun TrackRow(
                 )
             }
             if (onEdit != null) {
-                Box(Modifier.size(32.dp).clickable(role = Role.Button, onClickLabel = "Edit track", onClick = onEdit), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(30.dp).clickable(role = Role.Button, onClickLabel = "Edit track", onClick = onEdit), contentAlignment = Alignment.Center) {
                     Icon(EditIcon, contentDescription = "Edit track", tint = theme.border.a(0.45f), modifier = Modifier.size(14.dp))
                 }
             }
+            if (onAddToPlaylist != null) {
+                Box(Modifier.size(32.dp).clickable(role = Role.Button, onClickLabel = "Add to playlist", onClick = onAddToPlaylist), contentAlignment = Alignment.Center) {
+                    Icon(PlaylistAddIcon, contentDescription = "Add to playlist", tint = theme.accent.a(0.85f), modifier = Modifier.size(16.dp))
+                }
+            }
             if (onQueue != null) {
-                Box(Modifier.size(32.dp).clickable(role = Role.Button, onClickLabel = "Add to queue", onClick = onQueue), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(30.dp).clickable(role = Role.Button, onClickLabel = "Add to queue", onClick = onQueue), contentAlignment = Alignment.Center) {
                     Icon(QueueIcon, contentDescription = "Add to queue", tint = theme.border.a(0.45f), modifier = Modifier.size(14.dp))
                 }
             }
@@ -635,6 +658,7 @@ val TrashIcon = svgIcon("M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l
 val CollapseIcon = svgIcon("M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z")
 val ShuffleIcon = svgIcon("M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zM14.83 13.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z")
 val QueueIcon = svgIcon("M3 6h12v2H3zM3 10h12v2H3zM3 14h8v2H3zM17 11v4h-4v2h4v4h2v-4h4v-2h-4v-4z")
+val PlaylistAddIcon = svgIcon("M14 10H3v2h11v-2zm0-4H3v2h11V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM3 16h7v-2H3v2z")
 val LyricsIcon = svgIcon("M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM18 14H6v-2h12v2zM18 11H6V9h12v2zM18 8H6V6h12v2z")
 val StatsIcon = svgIcon("M4 18h4V10H4v8zM10 18h4V4h-4v14zM16 18h4v-6h-4v6z")
 val EditIcon = svgIcon("M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a.996.996 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z")

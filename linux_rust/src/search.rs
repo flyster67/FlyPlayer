@@ -70,7 +70,7 @@ pub enum SearchEvent {
 }
 
 type PageKey = (SourceMode, String, usize, usize);
-type ContinuationEntry = (String, usize, String);
+type ContinuationEntry = (SourceMode, String, usize, String);
 type ContinuationStore = Arc<Mutex<Vec<ContinuationEntry>>>;
 
 /// Canonical form used for in-memory search page cache keys.
@@ -123,6 +123,7 @@ pub fn is_rtl_track(title: &str, artist: &str) -> bool {
 struct CachedPage {
     tracks: Vec<Track>,
     has_more: bool,
+    next_token: Option<String>,
 }
 
 struct PageLruCache {
@@ -285,6 +286,9 @@ impl SearchManager {
         let norm_query = normalize_cache_query(&query);
         let cache_key = (source, norm_query.clone(), start, end);
         if let Some(cached) = self.cache.lock().ok().and_then(|mut c| c.get(&cache_key)) {
+            if let Some(token) = cached.next_token.clone() {
+                store_continuation(&self.continuations, source, &norm_query, end + 1, token);
+            }
             self.loading.store(false, Ordering::SeqCst);
             self.has_more.store(cached.has_more, Ordering::SeqCst);
             if !cached.tracks.is_empty() || replace_first {
@@ -337,17 +341,17 @@ impl SearchManager {
                             crate::types::trim_allocator();
                             return;
                         }
-                        let has_continuation = next_token.is_some();
-                        if let Some(token) = next_token {
+                        let has_more = next_token.is_some();
+                        if let Some(ref token) = next_token {
                             store_continuation(
                                 &continuations_ref,
+                                source,
                                 &norm_query,
                                 end + 1,
-                                token,
+                                token.clone(),
                             );
                         }
                         let total = tracks.len();
-                        let has_more = has_continuation || total >= PAGE_SIZE;
 
                         on_event(SearchEvent::Tracks {
                             gen,
@@ -357,7 +361,14 @@ impl SearchManager {
                         });
 
                         if let Ok(mut cache) = cache_ref.lock() {
-                            cache.insert(cache_key.clone(), CachedPage { tracks, has_more });
+                            cache.insert(
+                                cache_key.clone(),
+                                CachedPage {
+                                    tracks,
+                                    has_more,
+                                    next_token,
+                                },
+                            );
                         }
 
                         loading_ref.store(false, Ordering::SeqCst);
@@ -373,16 +384,37 @@ impl SearchManager {
             } else if source == SourceMode::SoundCloud && !is_http_url(&query) {
                 let agent = get_or_init_search_agent(&http_agent_ref);
                 let offset = start.saturating_sub(1);
-                match try_direct_soundcloud_search(agent, &query, offset, gen, &gen_ref) {
+                let next_href_hint = if start > 1 {
+                    lookup_continuation(&continuations_ref, source, &norm_query, start)
+                } else {
+                    None
+                };
+                match try_direct_soundcloud_search(
+                    agent,
+                    &query,
+                    offset,
+                    next_href_hint.as_deref(),
+                    gen,
+                    &gen_ref,
+                ) {
                     SoundCloudSearchOutcome::Stale => return,
                     SoundCloudSearchOutcome::Fallback => {}
-                    SoundCloudSearchOutcome::Success { tracks, has_next } => {
+                    SoundCloudSearchOutcome::Success { tracks, next_href } => {
                         if gen_ref.load(Ordering::SeqCst) != gen {
                             crate::types::trim_allocator();
                             return;
                         }
+                        let has_more = next_href.is_some();
+                        if let Some(ref href) = next_href {
+                            store_continuation(
+                                &continuations_ref,
+                                source,
+                                &norm_query,
+                                end + 1,
+                                href.clone(),
+                            );
+                        }
                         let total = tracks.len();
-                        let has_more = has_next || total >= PAGE_SIZE;
 
                         on_event(SearchEvent::Tracks {
                             gen,
@@ -392,7 +424,14 @@ impl SearchManager {
                         });
 
                         if let Ok(mut cache) = cache_ref.lock() {
-                            cache.insert(cache_key.clone(), CachedPage { tracks, has_more });
+                            cache.insert(
+                                cache_key.clone(),
+                                CachedPage {
+                                    tracks,
+                                    has_more,
+                                    next_token: next_href,
+                                },
+                            );
                         }
 
                         loading_ref.store(false, Ordering::SeqCst);
@@ -443,7 +482,14 @@ impl SearchManager {
             has_more_ref.store(has_more, Ordering::SeqCst);
 
             if let Ok(mut cache) = cache_ref.lock() {
-                cache.insert(cache_key, CachedPage { tracks, has_more });
+                cache.insert(
+                    cache_key,
+                    CachedPage {
+                        tracks,
+                        has_more,
+                        next_token: None,
+                    },
+                );
             }
 
             on_event(SearchEvent::Finished {
@@ -1090,18 +1136,22 @@ fn fetch_html_search_page(
 
 fn lookup_continuation(
     continuations: &ContinuationStore,
+    source: SourceMode,
     norm_query: &str,
     start: usize,
 ) -> Option<String> {
     let guard = continuations.lock().ok()?;
     guard
         .iter()
-        .find(|(query, page_start, _)| query == norm_query && *page_start == start)
-        .map(|(_, _, token)| token.clone())
+        .find(|(src, query, page_start, _)| {
+            *src == source && query == norm_query && *page_start == start
+        })
+        .map(|(_, _, _, token)| token.clone())
 }
 
 fn store_continuation(
     continuations: &ContinuationStore,
+    source: SourceMode,
     norm_query: &str,
     start: usize,
     token: String,
@@ -1110,11 +1160,13 @@ fn store_continuation(
         return;
     }
     if let Ok(mut guard) = continuations.lock() {
-        guard.retain(|(query, page_start, _)| !(query == norm_query && *page_start == start));
+        guard.retain(|(src, query, page_start, _)| {
+            !(*src == source && query == norm_query && *page_start == start)
+        });
         while guard.len() >= MAX_CACHED_PAGES {
             guard.remove(0);
         }
-        guard.push((norm_query.to_string(), start, token));
+        guard.push((source, norm_query.to_string(), start, token));
     }
 }
 
@@ -1155,7 +1207,8 @@ fn try_direct_youtube_search(
             HttpSearchOutcome::Failed => DirectSearchOutcome::Fallback,
         }
     } else {
-        let Some(token) = lookup_continuation(continuations, norm_query, start) else {
+        let Some(token) = lookup_continuation(continuations, SourceMode::YouTube, norm_query, start)
+        else {
             return DirectSearchOutcome::Fallback;
         };
         let body = innertube_continuation_body(&token);
@@ -2487,25 +2540,50 @@ fn soundcloud_api_get_with_refresh(
 }
 
 enum SoundCloudSearchOutcome {
-    Success { tracks: Vec<Track>, has_next: bool },
+    Success {
+        tracks: Vec<Track>,
+        next_href: Option<String>,
+    },
     Fallback,
     Stale,
 }
 
-fn parse_soundcloud_tracks_json(bytes: &[u8], max_tracks: usize) -> (Vec<Track>, bool) {
+fn is_valid_soundcloud_next_href(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with(SOUNDCLOUD_API_BASE) && is_http_url(trimmed)
+}
+
+fn append_soundcloud_client_id(next_href: &str, client_id: &str) -> String {
+    let encoded_id = percent_encode_query(client_id);
+    if let Some((base, query)) = next_href.split_once('?') {
+        let mut params: Vec<&str> = query
+            .split('&')
+            .filter(|part| !part.is_empty() && !part.starts_with("client_id="))
+            .collect();
+        let fresh = format!("client_id={encoded_id}");
+        params.push(&fresh);
+        format!("{base}?{}", params.join("&"))
+    } else {
+        format!("{next_href}?client_id={encoded_id}")
+    }
+}
+
+fn parse_soundcloud_tracks_json(bytes: &[u8], max_tracks: usize) -> (Vec<Track>, Option<String>) {
     let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
-        return (Vec::new(), false);
+        return (Vec::new(), None);
     };
-    let (items, has_next) = if let Some(arr) = val.get("collection").and_then(Value::as_array) {
+    let (items, next_href) = if let Some(arr) = val.get("collection").and_then(Value::as_array) {
         let next = val
             .get("next_href")
             .and_then(Value::as_str)
-            .is_some_and(|s| is_http_url(s.trim()));
+            .map(str::trim)
+            .filter(|s| is_valid_soundcloud_next_href(s))
+            .map(str::to_string);
         (arr.as_slice(), next)
     } else if let Some(arr) = val.as_array() {
-        (arr.as_slice(), false)
+        (arr.as_slice(), None)
     } else {
-        return (Vec::new(), false);
+        return (Vec::new(), None);
     };
 
     let mut tracks = Vec::new();
@@ -2584,13 +2662,14 @@ fn parse_soundcloud_tracks_json(bytes: &[u8], max_tracks: usize) -> (Vec<Track>,
             channel_url,
         });
     }
-    (tracks, has_next)
+    (tracks, next_href)
 }
 
 fn try_direct_soundcloud_search(
     agent: &ureq::Agent,
     query: &str,
     offset: usize,
+    next_href_hint: Option<&str>,
     gen: u64,
     gen_ref: &Arc<AtomicU64>,
 ) -> SoundCloudSearchOutcome {
@@ -2603,10 +2682,14 @@ fn try_direct_soundcloud_search(
     let buf = soundcloud_api_get_with_refresh(
         agent,
         |cid| {
-            format!(
-                "{SOUNDCLOUD_API_BASE}/search/tracks?q={encoded_q}&client_id={}&limit={PAGE_SIZE}&offset={offset}",
-                percent_encode_query(cid)
-            )
+            if let Some(href) = next_href_hint.filter(|h| is_valid_soundcloud_next_href(h)) {
+                append_soundcloud_client_id(href, cid)
+            } else {
+                format!(
+                    "{SOUNDCLOUD_API_BASE}/search/tracks?q={encoded_q}&client_id={}&limit={PAGE_SIZE}&offset={offset}&linked_partitioning=1",
+                    percent_encode_query(cid)
+                )
+            }
         },
         &is_stale,
     );
@@ -2619,13 +2702,13 @@ fn try_direct_soundcloud_search(
         crate::types::trim_allocator();
         return SoundCloudSearchOutcome::Fallback;
     };
-    let (tracks, has_next) = parse_soundcloud_tracks_json(&buf, PAGE_SIZE);
+    let (tracks, next_href) = parse_soundcloud_tracks_json(&buf, PAGE_SIZE);
     drop(buf);
     crate::types::trim_allocator();
     if tracks.is_empty() {
         SoundCloudSearchOutcome::Fallback
     } else {
-        SoundCloudSearchOutcome::Success { tracks, has_next }
+        SoundCloudSearchOutcome::Success { tracks, next_href }
     }
 }
 
@@ -3521,6 +3604,105 @@ pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
     });
     crate::types::trim_allocator();
     result
+}
+
+/// Resolves a list of individual track URLs (YouTube / SoundCloud) into playable tracks.
+/// Unsupported URLs (e.g. Spotify tracks) are skipped with a notice.
+pub fn resolve_track_urls(urls: &[String]) -> (Vec<Track>, Vec<String>) {
+    let mut tracks = Vec::with_capacity(urls.len());
+    let mut notices = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw in urls {
+        let url = raw.trim();
+        if !is_http_url(url) || !seen.insert(url.to_string()) {
+            continue;
+        }
+        if crate::spotify_port::extract_spotify_resource(url).is_some()
+            || crate::spotify_port::extract_spotify_short_url(url).is_some()
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            match crate::spotify_port::port_spotify_playlist(url, cancel, |_, _, _| {}) {
+                Ok(port) if !port.tracks.is_empty() => tracks.extend(port.tracks),
+                Ok(_) => notices.push(format!("No tracks matched for Spotify link: {url}")),
+                Err(err) => notices.push(format!("Skipped Spotify link ({err}): {url}")),
+            }
+            continue;
+        }
+        if crate::spotify_port::contains_spotify_link(url) {
+            notices.push(format!("Skipped unsupported Spotify link (playlists/albums only): {url}"));
+            continue;
+        }
+        let is_sc = url.to_ascii_lowercase().contains("soundcloud.com");
+        let source = if is_sc {
+            SourceMode::SoundCloud
+        } else {
+            SourceMode::YouTube
+        };
+        let source_str = source.as_str();
+
+        let mut cmd = Command::new("yt-dlp");
+        hide_window(&mut cmd);
+        let output = cmd
+            .args([
+                "--no-playlist",
+                "--skip-download",
+                "--no-warnings",
+                "--socket-timeout",
+                "10",
+                "-j",
+                url,
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+
+        if let Ok(out) = output {
+            if out.status.success() {
+                if let Some(first_line) = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                {
+                    if let Some(track) = parse_track_json(first_line, source_str) {
+                        tracks.push(track);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Fall back to a direct playable Track for recognized YouTube/SoundCloud links.
+        if let Some(vid) = extract_youtube_video_id(url) {
+            tracks.push(Track {
+                id: vid.clone(),
+                title: format!("YouTube ({vid})"),
+                artist: String::new(),
+                url: url.to_string(),
+                source: SourceMode::YouTube.as_str().to_string(),
+                ..Default::default()
+            });
+        } else if is_sc {
+            let slug = url
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("SoundCloud Track");
+            tracks.push(Track {
+                id: url.to_string(),
+                title: slug.replace('-', " "),
+                artist: String::new(),
+                url: url.to_string(),
+                source: SourceMode::SoundCloud.as_str().to_string(),
+                ..Default::default()
+            });
+        } else {
+            notices.push(format!("Skipped unsupported URL: {url}"));
+        }
+    }
+
+    crate::types::trim_allocator();
+    (tracks, notices)
 }
 
 #[cfg(test)]
@@ -4781,8 +4963,23 @@ mod tests {
             ],
             "next_href": "https://api-v2.soundcloud.com/search/tracks?offset=20"
         }"#;
-        let (tracks, has_next) = parse_soundcloud_tracks_json(search_json.as_bytes(), PAGE_SIZE);
-        assert!(has_next);
+        let (tracks, next_href) = parse_soundcloud_tracks_json(search_json.as_bytes(), PAGE_SIZE);
+        assert_eq!(
+            next_href.as_deref(),
+            Some("https://api-v2.soundcloud.com/search/tracks?offset=20")
+        );
+        assert_eq!(
+            append_soundcloud_client_id(next_href.as_deref().unwrap(), "abc123"),
+            "https://api-v2.soundcloud.com/search/tracks?offset=20&client_id=abc123"
+        );
+        assert_eq!(
+            append_soundcloud_client_id(
+                "https://api-v2.soundcloud.com/search/tracks?client_id=old&offset=20",
+                "abc123"
+            ),
+            "https://api-v2.soundcloud.com/search/tracks?offset=20&client_id=abc123"
+        );
+        assert!(!is_valid_soundcloud_next_href("https://evil.example/steal"));
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].id, "1001");
         assert_eq!(tracks[0].title, "Cloud One");
@@ -4800,9 +4997,66 @@ mod tests {
         let bare_array = r#"[{"id":5,"title":"Bare","permalink_url":"https://soundcloud.com/a/bare","duration":60000,"user":{"id":9,"username":"A","permalink_url":"https://soundcloud.com/a"}}]"#;
         let (user_tracks, user_next) =
             parse_soundcloud_tracks_json(bare_array.as_bytes(), MAX_ARTIST_TRACKS);
-        assert!(!user_next);
+        assert!(user_next.is_none());
         assert_eq!(user_tracks.len(), 1);
         assert_eq!(user_tracks[0].channel_id.as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn page_cache_keys_distinguish_source_query_and_page_range() {
+        let mut cache = PageLruCache::new(4);
+        let k_yt_p1 = (SourceMode::YouTube, normalize_cache_query("  Lofi  Beats "), 1, 20);
+        let k_yt_p2 = (SourceMode::YouTube, normalize_cache_query("lofi beats"), 21, 40);
+        let k_sc_p1 = (SourceMode::SoundCloud, normalize_cache_query("lofi beats"), 1, 20);
+
+        cache.insert(
+            k_yt_p1.clone(),
+            CachedPage {
+                tracks: Vec::new(),
+                has_more: true,
+                next_token: Some("TOK_YT_2".into()),
+            },
+        );
+        cache.insert(
+            k_sc_p1.clone(),
+            CachedPage {
+                tracks: Vec::new(),
+                has_more: true,
+                next_token: Some("https://api-v2.soundcloud.com/search/tracks?offset=20".into()),
+            },
+        );
+
+        assert!(cache.get(&k_yt_p2).is_none());
+        assert_eq!(
+            cache.get(&k_yt_p1).and_then(|p| p.next_token),
+            Some("TOK_YT_2".into())
+        );
+        assert_eq!(
+            cache.get(&k_sc_p1).and_then(|p| p.next_token),
+            Some("https://api-v2.soundcloud.com/search/tracks?offset=20".into())
+        );
+    }
+
+    #[test]
+    fn continuation_store_isolates_sources_and_offsets() {
+        let store: ContinuationStore = Arc::new(Mutex::new(Vec::new()));
+        store_continuation(&store, SourceMode::YouTube, "lofi", 21, "YT21".into());
+        store_continuation(
+            &store,
+            SourceMode::SoundCloud,
+            "lofi",
+            21,
+            "https://api-v2.soundcloud.com/search/tracks?offset=20".into(),
+        );
+        assert_eq!(
+            lookup_continuation(&store, SourceMode::YouTube, "lofi", 21).as_deref(),
+            Some("YT21")
+        );
+        assert_eq!(
+            lookup_continuation(&store, SourceMode::SoundCloud, "lofi", 21).as_deref(),
+            Some("https://api-v2.soundcloud.com/search/tracks?offset=20")
+        );
+        assert!(lookup_continuation(&store, SourceMode::YouTube, "lofi", 41).is_none());
     }
 
     #[test]
@@ -4985,5 +5239,75 @@ mod tests {
             extract_soundcloud_client_id(&text).as_deref(),
             Some("AbCdEfGhIjKlMnOpQrStUvWxYz012345")
         );
+    }
+
+    #[test]
+    fn live_v161_pagination_spotify_and_url_list() {
+        if std::env::var("FLYPLAYER_LIVE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        let run_pages = |source: SourceMode, query: &str| {
+            let mut mgr = SearchManager::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cb: Arc<dyn Fn(SearchEvent) + Send + Sync> = Arc::new(move |ev: SearchEvent| {
+                let _ = tx.send(ev);
+            });
+            mgr.search(query, source, cb.clone());
+            let mut p1 = Vec::new();
+            let p1_has_more = loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).expect("p1 timeout") {
+                    SearchEvent::Tracks { tracks, .. } => p1.extend(tracks),
+                    SearchEvent::Finished { has_more, .. } => break has_more,
+                    SearchEvent::Failed { error, .. } => panic!("{source:?} p1 failed: {error}"),
+                }
+            };
+            assert!(!p1.is_empty(), "{source:?} p1 empty");
+            assert!(p1_has_more, "{source:?} p1 has_more false");
+
+            mgr.load_more(cb);
+            let mut p2 = Vec::new();
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).expect("p2 timeout") {
+                    SearchEvent::Tracks { tracks, .. } => p2.extend(tracks),
+                    SearchEvent::Finished { .. } => break,
+                    SearchEvent::Failed { error, .. } => panic!("{source:?} p2 failed: {error}"),
+                }
+            }
+            let p1_ids: HashSet<String> = p1.iter().map(|t| t.id.clone()).collect();
+            let unique_p2: Vec<&Track> = p2.iter().filter(|t| !p1_ids.contains(&t.id)).collect();
+            println!(
+                "Desktop {source:?} Load More: p1={}, p2={}, unique_added={}",
+                p1.len(),
+                p2.len(),
+                unique_p2.len()
+            );
+            assert!(!unique_p2.is_empty(), "{source:?} p2 returned 0 distinct tracks");
+        };
+
+        run_pages(SourceMode::YouTube, "lofi hip hop");
+        run_pages(SourceMode::SoundCloud, "lofi hip hop");
+
+        let sp = crate::spotify_port::fetch_spotify_playlist(
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+        )
+        .expect("live spotify playlist");
+        println!("Desktop Spotify playlist: '{}' {} tracks", sp.name, sp.tracks.len());
+        assert!(!sp.tracks.is_empty());
+
+        let alb = crate::spotify_port::fetch_spotify_playlist(
+            "https://open.spotify.com/album/4LH4d3cOWNNsVw41Gqt2kv",
+        )
+        .expect("live spotify album");
+        println!("Desktop Spotify album: '{}' {} tracks", alb.name, alb.tracks.len());
+        assert!(!alb.tracks.is_empty());
+
+        let raw_links = "# sample\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\nhttps://soundcloud.com/daftpunkofficialmusic/around-the-world\n";
+        let urls = match crate::playlist_share::extract_from_text(raw_links).unwrap() {
+            crate::playlist_share::ExtractedPlaylist::UrlList(u) => u,
+            other => panic!("expected UrlList, got {other:?}"),
+        };
+        let (resolved, notices) = resolve_track_urls(&urls);
+        println!("Desktop URL-per-line import: resolved={} notices={:?}", resolved.len(), notices);
+        assert_eq!(resolved.len(), 2);
     }
 }

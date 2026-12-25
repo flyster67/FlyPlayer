@@ -3,11 +3,16 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (26.27 MiB single-buffer norm clean-XDG RSS, 3.21 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
+  A minimalist, ultra-low-RAM (26.00 MiB single-buffer norm clean-XDG RSS, 3.20 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
 </p>
 
 ## Key Features
 
+- **Playlist UX, Load More Pagination, RTL Slider & Plain Link-List Import/Export (v1.6.1):**
+  - **1:1 LTR Seek & Volume Sliders:** Locked Android seek/volume sliders to LTR geometry with final-release coordinate accuracy and verified Desktop `FluidSlider` (classic & center-out) under RTL titles.
+  - **Instant `+PL` & Inline Playlist Creation:** Added unmistakable `+PL` / Add-to-Playlist actions across Search, Favorites, Local, Artist View, Home, and Now Playing, plus an inline **New Playlist → Create & Add** flow inside the picker modal and reactive playlist updates without stale filters.
+  - **Reliable YouTube & SoundCloud Load More:** Persisted InnerTube continuation tokens and SoundCloud `next_href` (`linked_partitioning=1`, fresh `client_id` replacement) with per-page LRU caching, O(N) ID deduplication, and clear `Loading...` states.
+  - **Plain URL-Per-Line Import & Copy Links + Spotify Parity:** Auto-detects Spotify playlist/album URLs (including Android album parity), `GP1:` codes, JSON, or newline-separated URL lists (ignoring `#` comments, up to 500 links), plus one-click **Copy Links** export alongside `GP1:` / QR.
 - **Multi-Listener HTTPS Jam, Session Resume, Radio Autoplay, Sleep Timer & Loudness Norm (v1.6.0):**
   - **HTTPS Jam (`ntfy.sh`):** 1-to-many Host/Guest synchronized playback (`FPJAM-...` codes, `1.5s` drift nudge) with clickable `flyplayer://jam/` deep links (`docs/jam.html` Discord redirect page), zero idle threads/RAM when inactive, and optional custom `jam_relay_url`.
   - **Lyrics Overhaul:** Strips YouTube presentation/featured tags and generic channel suffixes; cascades LRCLIB `/get` → duration-scored `/search` (`<= 8s` delta) → `lyrics.ovh` plain fallback.
@@ -93,7 +98,8 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | Private_Dirty | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
-| **FlyPlayer v1.6.0 (clean XDG, double-buf / norm)** | **28.84 MiB (26.27 MiB norm)** | **3.21 MiB (`Anonymous`)** | **0.00%** | **417 passed** | **2026-12-25** |
+| **FlyPlayer v1.6.1 (clean XDG, double-buf / norm)** | **28.57 MiB (26.00 MiB norm)** | **3.20 MiB (`Anonymous`)** | **0.00%** | **427 passed** | **2026-12-25** |
+| FlyPlayer v1.6.0 (clean XDG, double-buf / norm) | 28.84 MiB (26.27 MiB norm) | 3.21 MiB (`Anonymous`) | 0.00% | 417 passed | 2026-12-25 |
 | FlyPlayer v1.5.0 (clean XDG, double-buf / norm) | 28.47 MiB (25.90 MiB norm) | 3.20 MiB (`Anonymous`) | 0.00% | 384 passed | 2026-12-25 |
 | FlyPlayer v1.3.0 (Home & Legacy, normalized clean XDG) | ~25,780 kB (25.18 MiB) | 3,692 kB (3.61 MiB) | 0.00% | 336 passed | 2026-12-13 |
 | FlyPlayer v1.1.0 (Rust + Slint + miniaudio, clean XDG) | 26,336 kB (25.72 MiB) | 3,508 kB (3.43 MiB) | 0.00% | 264 passed | 2026-12-12 |

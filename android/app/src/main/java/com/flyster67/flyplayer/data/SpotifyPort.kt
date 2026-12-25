@@ -16,8 +16,8 @@ import kotlin.math.abs
  * page, then match every song on YouTube first and SoundCloud second with the same scoring.
  */
 object SpotifyPort {
-    const val UNSUPPORTED = "Unsupported Spotify link — paste a public Spotify playlist URL or URI"
-    private const val PRIVATE = "Playlist is private or unavailable — make it public to port"
+    const val UNSUPPORTED = "Unsupported Spotify link — paste a public Spotify playlist or album URL/URI"
+    private const val PRIVATE = "Playlist or album is private or unavailable — make it public to port"
     private const val ID_LEN = 22
     private const val MIN_CONFIDENCE_SCORE = 35
     private const val CONCURRENCY = 3
@@ -25,6 +25,7 @@ object SpotifyPort {
     private val MISMATCH_KEYWORDS = listOf("sped up", "slowed", "reverb", "nightcore", "8d", "live", "cover", "karaoke", "reaction")
     private val SPLIT = Regex("""[\s<>"'()\[\]{},;]+""")
 
+    data class EntityRef(val kind: String, val id: String)
     data class SpotifyTrack(val title: String, val artist: String, val durationMs: Long)
     class Result(val name: String, val tracks: List<Track>, val failed: List<String>, val total: Int, val truncated: Boolean, val cancelled: Boolean)
 
@@ -44,13 +45,17 @@ object SpotifyPort {
     fun shortUrl(raw: String): String? =
         urls(raw).firstOrNull { it.host != "open.spotify.com" && it.path.trim('/').isNotEmpty() }?.toString()
 
-    fun playlistId(raw: String): String? {
+    fun playlistId(raw: String): String? = entityRef(raw)?.takeIf { it.kind == "playlist" }?.id
+
+    fun entityRef(raw: String): EntityRef? {
         val lower = raw.lowercase()
-        for (prefix in listOf("spotify:playlist:", "spotify%3aplaylist%3a")) {
-            var index = lower.indexOf(prefix)
-            while (index >= 0) {
-                takeId(raw.substring(index + prefix.length))?.let { return it }
-                index = lower.indexOf(prefix, index + 1)
+        for (kind in listOf("playlist", "album")) {
+            for (prefix in listOf("spotify:$kind:", "spotify%3a$kind%3a")) {
+                var index = lower.indexOf(prefix)
+                while (index >= 0) {
+                    takeId(raw.substring(index + prefix.length))?.let { return EntityRef(kind, it) }
+                    index = lower.indexOf(prefix, index + 1)
+                }
             }
         }
         for (url in urls(raw).filter { it.host == "open.spotify.com" }) {
@@ -58,22 +63,22 @@ object SpotifyPort {
             if (segments.firstOrNull()?.startsWith("intl-") == true) {
                 segments = segments.drop(1)
             }
-            val id = when {
-                segments.size == 2 && segments[0] == "playlist" -> {
-                    segments[1]
+            val ref = when {
+                segments.size == 2 && segments[0] in setOf("playlist", "album") -> {
+                    segments[0] to segments[1]
                 }
                 segments.size == 4 && segments[0] == "user" && segments[2] == "playlist" -> {
-                    segments[3]
+                    "playlist" to segments[3]
                 }
-                segments.size == 3 && segments[0] == "embed" && segments[1] == "playlist" -> {
-                    segments[2]
+                segments.size == 3 && segments[0] == "embed" && segments[1] in setOf("playlist", "album") -> {
+                    segments[1] to segments[2]
                 }
                 else -> {
                     continue
                 }
             }
-            if (id.length == ID_LEN) {
-                takeId(id)?.let { return it }
+            if (ref.second.length == ID_LEN) {
+                takeId(ref.second)?.let { return EntityRef(ref.first, it) }
             }
         }
         return null
@@ -101,25 +106,26 @@ object SpotifyPort {
         setRequestProperty("Accept", "text/html,application/xhtml+xml")
     }
 
-    private fun resolveId(input: String): String {
+    private fun resolveEntity(input: String): EntityRef {
         val trimmed = input.trim()
         if (trimmed.length == ID_LEN) {
-            takeId(trimmed)?.let { return it }
+            takeId(trimmed)?.let { return EntityRef("playlist", it) }
         }
-        playlistId(trimmed)?.let { return it }
+        entityRef(trimmed)?.let { return it }
         val short = shortUrl(trimmed) ?: throw IOException(UNSUPPORTED)
         val connection = open(short)
         try {
             connection.responseCode
-            // HttpURLConnection follows same-protocol redirects; the final URL holds the playlist id.
-            return playlistId(connection.url.toString()) ?: throw IOException(UNSUPPORTED)
+            // HttpURLConnection follows same-protocol redirects; the final URL holds the playlist/album id.
+            return entityRef(connection.url.toString()) ?: throw IOException(UNSUPPORTED)
         } finally {
             connection.disconnect()
         }
     }
 
     fun fetch(input: String): Triple<String, List<SpotifyTrack>, Boolean> {
-        val connection = open("https://open.spotify.com/embed/playlist/${resolveId(input)}")
+        val ref = resolveEntity(input)
+        val connection = open("https://open.spotify.com/embed/${ref.kind}/${ref.id}")
         try {
             when (val code = connection.responseCode) {
                 200 -> {
@@ -192,7 +198,9 @@ object SpotifyPort {
     }
 
     private fun firstString(json: JSONObject, vararg keys: String): String? =
-        keys.firstNotNullOfOrNull { key -> (json.opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() } }
+        keys.firstNotNullOfOrNull { key ->
+            (json.opt(key) as? String)?.replace('\u00a0', ' ')?.trim()?.takeIf { it.isNotEmpty() }
+        }
 
     private fun joinedArtists(item: JSONObject): String? {
         val artists = item.optJSONArray("artists") ?: return null
@@ -207,7 +215,7 @@ object SpotifyPort {
                 else -> {
                     null
                 }
-            }?.trim()?.takeIf { it.isNotEmpty() }
+            }?.replace('\u00a0', ' ')?.trim()?.takeIf { it.isNotEmpty() }
         }
         return names.takeIf { it.isNotEmpty() }?.joinToString(", ")
     }

@@ -334,7 +334,7 @@ fn first_u64(value: &Value, keys: &[&str]) -> Option<u64> {
 
 fn artist_text(item: &Value) -> Option<String> {
     first_str(item, &["subtitle", "artist"])
-        .map(str::to_string)
+        .map(|s| s.replace('\u{00a0}', " "))
         .or_else(|| joined_artists(item))
 }
 
@@ -1262,5 +1262,14 @@ mod tests {
         let parsed = parse_spotify_embed_bytes_for_kind(&html, SpotifyResourceKind::Playlist).unwrap();
         assert_eq!(parsed.name, "Raw Mix");
         assert_eq!(parsed.tracks.len(), 1);
+    }
+
+    #[test]
+    fn normalizes_nbsp_in_spotify_subtitle_artists() {
+        let mut html = b"<html><script id=\"__NEXT_DATA__\" type=\"application/json\">".to_vec();
+        html.extend_from_slice("{\"props\":{\"pageProps\":{\"state\":{\"data\":{\"entity\":{\"name\":\"Today's Top Hits\",\"trackList\":[{\"title\":\"Song\",\"subtitle\":\"KAROL G,\u{00a0}Judeline,\u{00a0}rusowsky\",\"duration\":180000}]}}}}}}".as_bytes());
+        html.extend_from_slice(b"</script></html>");
+        let parsed = parse_spotify_embed_bytes_for_kind(&html, SpotifyResourceKind::Playlist).unwrap();
+        assert_eq!(parsed.tracks[0].artist, "KAROL G, Judeline, rusowsky");
     }
 }

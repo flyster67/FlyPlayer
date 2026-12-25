@@ -57,6 +57,7 @@ import com.flyster67.flyplayer.data.StatsStore
 import com.flyster67.flyplayer.data.WrappedSummary
 import com.flyster67.flyplayer.data.dedupTracks
 import com.flyster67.flyplayer.data.moveTrack
+import com.flyster67.flyplayer.data.sortTracks
 import com.flyster67.flyplayer.data.scanMediaStore
 import com.flyster67.flyplayer.data.scanPickedFolders
 import com.flyster67.flyplayer.playback.PlaybackService
@@ -78,6 +79,30 @@ internal const val SEARCH_SUGGESTION_LIMIT = 6
 internal const val SEARCH_SUGGESTION_DEBOUNCE_MS = 180L
 internal const val SLEEP_FADE_MS = 3_000L
 internal const val SLEEP_FADE_STEPS = 15
+internal const val SEARCH_PAGE_CACHE_MAX_ENTRIES = 32
+
+data class SearchPageKey(
+    val source: OnlineSource,
+    val normalizedQuery: String,
+    val page: Int,
+)
+
+internal fun searchPageKey(source: OnlineSource, query: String, page: Int): SearchPageKey =
+    SearchPageKey(source, query.trim().lowercase(), page.coerceAtLeast(1))
+
+internal fun resolvePlaylist(playlists: List<Playlist>, playlistId: String?): Playlist? {
+    if (playlistId == null) return null
+    return playlists.firstOrNull { it.id == playlistId }
+}
+
+internal fun visiblePlaylistTracks(
+    playlists: List<Playlist>,
+    playlistId: String?,
+    sortMode: PlaylistSortMode = PlaylistSortMode.Order,
+): List<Track> {
+    val playlist = resolvePlaylist(playlists, playlistId) ?: return emptyList()
+    return sortTracks(playlist.tracks, sortMode)
+}
 
 enum class SleepTimerOption(val label: String, val durationMs: Long?) {
     Off("Off", null),
@@ -340,13 +365,29 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     var statusIsError by mutableStateOf(false)
         private set
 
-    // Results of the online tab being shown; each tab keeps its own last search like desktop's page cache.
+    // Results of the online tab being shown; page cache is keyed by (source, normalized_query, page).
     private var online = OnlineSource.YouTube
-    private class OnlineCache(val query: String, val tracks: List<Track>, val results: Online.Results?)
+    private class OnlineCache(
+        val query: String,
+        val normalizedQuery: String,
+        val page: Int,
+        val tracks: List<Track>,
+        val results: Online.Results?,
+    )
     private val onlineCache = mutableMapOf<OnlineSource, OnlineCache>()
+    private val searchPageCache = object : LinkedHashMap<SearchPageKey, Online.Results>(
+        SEARCH_PAGE_CACHE_MAX_ENTRIES,
+        0.75f,
+        true,
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SearchPageKey, Online.Results>?): Boolean =
+            size > SEARCH_PAGE_CACHE_MAX_ENTRIES
+    }
     var onlineTracks by mutableStateOf<List<Track>>(emptyList())
         private set
     var onlineLoading by mutableStateOf(false)
+        private set
+    var loadingMore by mutableStateOf(false)
         private set
     var canLoadMore by mutableStateOf(false)
         private set
@@ -354,6 +395,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private var lastResults: Online.Results? = null
     private var lastQuery = ""
+    private var currentPage = 1
+    private val playlistIdSeq = AtomicLong(1L)
     private var searchJob: Job? = null
     private var searchGeneration = 0L
     private var speculativeJob: Job? = null
@@ -572,11 +615,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
             Source.YouTube, Source.SoundCloud -> {
                 online = source.online!!
+                val normalized = query.trim().lowercase()
                 val cached = onlineCache[online]
-                if (cached != null && cached.query == query.trim()) {
+                if (cached != null && cached.normalizedQuery == normalized) {
+                    searchJob?.cancel()
+                    searchGeneration++
+                    onlineLoading = false
                     lastQuery = cached.query
+                    currentPage = cached.page
                     lastResults = cached.results
                     onlineTracks = cached.tracks
+                    loadingMore = false
                     canLoadMore = cached.results?.hasMore == true
                     showRetry = false
                     setStatus(if (cached.query.isEmpty()) recentsStatus() else "${cached.tracks.size} tracks")
@@ -606,43 +655,47 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /** Desktop: an empty search shows the cached recent mix for this source (up to 50). */
     private fun showRecents() {
         onlineLoading = false
+        loadingMore = false
+        currentPage = 1
         lastResults = null
         canLoadMore = false
         showRetry = false
         onlineTracks = recentsFor(online)
-        onlineCache[online] = OnlineCache("", onlineTracks, null)
+        onlineCache[online] = OnlineCache("", "", 1, onlineTracks, null)
         setStatus(recentsStatus())
     }
 
-    private fun showResults(results: Online.Results?, tracks: List<Track>) {
+    private fun showResults(results: Online.Results?, tracks: List<Track>, page: Int = 1) {
+        currentPage = page.coerceAtLeast(1)
         lastResults = results
         onlineTracks = tracks
         canLoadMore = results?.hasMore == true
-        onlineCache[online] = OnlineCache(lastQuery, tracks, results)
+        onlineCache[online] = OnlineCache(lastQuery, lastQuery.trim().lowercase(), currentPage, tracks, results)
     }
 
     /** Desktop search box: empty shows the recent mix, a pasted link plays directly, anything else searches. */
-    fun search(query: String) {
+    fun search(query: String, forceRefresh: Boolean = false) {
         clearSearchSuggestions()
         val trimmed = query.trim()
         lastQuery = trimmed
         searchJob?.cancel()
         cancelSpeculativePrewarm()
+        loadingMore = false
         val generation = ++searchGeneration
         if (trimmed.isEmpty()) {
             showRecents()
             return
         }
         showRetry = false
-        onlineLoading = true
         val source = online
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            onlineLoading = true
             setStatus("Resolving link...")
             searchJob = viewModelScope.launch {
                 try {
                     val track = withContext(Dispatchers.IO) { Online.trackFromUrl(trimmed) }
                     if (searchGeneration == generation) {
-                        showResults(null, listOf(track))
+                        showResults(null, listOf(track), page = 1)
                         play(listOf(track), 0)
                     }
                 } catch (e: CancellationException) {
@@ -660,12 +713,27 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
+        val page1Key = searchPageKey(source, trimmed, page = 1)
+        if (!forceRefresh) {
+            searchPageCache[page1Key]?.let { cached ->
+                onlineLoading = false
+                showResults(cached, cached.tracks, page = 1)
+                setStatus(if (cached.tracks.isEmpty()) "No tracks found" else "${cached.tracks.size} tracks")
+                return
+            }
+        } else {
+            searchPageCache.keys.removeAll { it.source == source && it.normalizedQuery == page1Key.normalizedQuery }
+        }
+        onlineLoading = true
         setStatus("Searching...")
         searchJob = viewModelScope.launch {
             try {
                 val results = withContext(Dispatchers.IO) { Online.search(source, trimmed) }
                 if (searchGeneration == generation) {
-                    showResults(results, results.tracks)
+                    if (results.tracks.isNotEmpty()) {
+                        searchPageCache[page1Key] = results
+                    }
+                    showResults(results, results.tracks, page = 1)
                     setStatus(if (results.tracks.isEmpty()) "No tracks found" else "${results.tracks.size} tracks")
                     scheduleSpeculativePrewarm(results.tracks)
                 }
@@ -673,7 +741,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 if (searchGeneration == generation) {
-                    showResults(null, emptyList())
+                    showResults(null, emptyList(), page = 1)
                     showRetry = true
                     setStatus("Search error: ${e.message ?: "no connection"}", isError = true)
                 }
@@ -686,24 +754,42 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun retrySearch() {
-        search(lastQuery)
+        search(lastQuery, forceRefresh = true)
     }
 
     fun loadMore() {
         val previous = lastResults ?: return
-        if (onlineLoading || !previous.hasMore) {
+        if (onlineLoading || loadingMore || !previous.hasMore) {
             return
         }
         onlineLoading = true
+        loadingMore = true
+        showRetry = false
         val source = online
+        val nextPage = currentPage + 1
+        val key = searchPageKey(source, lastQuery, nextPage)
         val generation = ++searchGeneration
-        setStatus("Searching...")
+        setStatus("Loading...")
         searchJob = viewModelScope.launch {
             try {
-                val results = withContext(Dispatchers.IO) { Online.loadMore(source, previous) }
+                val cached = searchPageCache[key]
+                val results = cached ?: withContext(Dispatchers.IO) { Online.loadMore(source, previous) }
                 if (searchGeneration == generation) {
-                    showResults(results, (onlineTracks + results.tracks).distinctBy { it.id })
-                    setStatus("${onlineTracks.size} tracks")
+                    if (cached == null && results.tracks.isNotEmpty()) {
+                        searchPageCache[key] = results
+                    }
+                    val (merged, addedCount) = Online.appendUniqueTracks(onlineTracks, results.tracks)
+                    if (addedCount == 0 && (!results.hasMore || results.tracks.isEmpty())) {
+                        val exhausted = Online.Results(tracks = emptyList())
+                        showResults(exhausted, onlineTracks, page = currentPage)
+                        setStatus("No more tracks")
+                    } else if (addedCount == 0) {
+                        showResults(results, onlineTracks, page = nextPage)
+                        setStatus("${onlineTracks.size} tracks")
+                    } else {
+                        showResults(results, merged, page = nextPage)
+                        setStatus("${merged.size} tracks")
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -714,6 +800,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } finally {
                 if (searchGeneration == generation) {
+                    loadingMore = false
                     onlineLoading = false
                 }
             }
@@ -1445,13 +1532,31 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         saveFavorites()
     }
 
-    fun createPlaylist(name: String) {
-        playlists += Playlist(
-            id = "android-${System.currentTimeMillis()}",
+    private fun nextPlaylistId(prefix: String): String =
+        "$prefix-${System.currentTimeMillis()}-${playlistIdSeq.getAndIncrement()}"
+
+    fun createPlaylist(name: String): Playlist {
+        val created = Playlist(
+            id = nextPlaylistId("android"),
             name = name.trim().ifEmpty { "New Playlist" },
             tracks = emptyList(),
         )
+        playlists += created
         savePlaylists()
+        return created
+    }
+
+    fun createPlaylistAndAdd(name: String, track: Track): Playlist {
+        val resolvedTrack = applyLocalMetadata(listOf(track)).first()
+        val created = Playlist(
+            id = nextPlaylistId("android"),
+            name = name.trim().ifEmpty { "New Playlist" },
+            tracks = listOf(resolvedTrack),
+        )
+        playlists += created
+        savePlaylists()
+        setStatus("Created '${created.name}' & added track")
+        return created
     }
 
     fun renamePlaylist(playlist: Playlist, name: String) {
@@ -1465,14 +1570,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addToPlaylist(playlist: Playlist, track: Track) {
-        updatePlaylist(playlist) { current ->
-            if (current.tracks.any { it.id == track.id }) {
-                current
-            } else {
-                current.copy(tracks = current.tracks + applyLocalMetadata(listOf(track)).first())
-            }
+        addToPlaylist(playlist.id, track)
+    }
+
+    fun addToPlaylist(playlistId: String, track: Track) {
+        val index = playlists.indexOfFirst { it.id == playlistId }
+        if (index < 0) return
+        val current = playlists[index]
+        if (current.tracks.any { it.id == track.id }) {
+            setStatus("Already in '${current.name}'")
+            return
         }
-        setStatus("Added to playlist")
+        val resolvedTrack = applyLocalMetadata(listOf(track)).first()
+        playlists[index] = current.copy(tracks = current.tracks + resolvedTrack)
+        savePlaylists()
+        setStatus("Added to '${current.name}'")
     }
 
     fun removeFromPlaylist(playlist: Playlist, track: Track) {
@@ -1531,6 +1643,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     val (name, tracks) = withContext(Dispatchers.IO) { Online.playlistFromUrl(kind.url) }
                     finishImport(name, tracks, emptyList())
                 }
+                is ImportText.UrlList -> {
+                    importUrlList(kind.urls)
+                }
                 is ImportText.Spotify -> {
                     portSpotify(kind.input)
                 }
@@ -1544,10 +1659,70 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun finishImport(name: String, tracks: List<Track>, skipped: List<String>): String {
-        playlists += Playlist("shared-${System.currentTimeMillis()}", SpotifyPort.uniqueName(name, playlists.map { it.name }), applyLocalMetadata(tracks))
+    private suspend fun importUrlList(urls: List<String>): String {
+        val cancel = AtomicBoolean(false)
+        portCancel = cancel
+        val main = ContextCompat.getMainExecutor(getApplication())
+        val tracks = mutableListOf<Track>()
+        val skipped = mutableListOf<String>()
+        val total = urls.size
+        try {
+            withContext(Dispatchers.IO) {
+                urls.forEachIndexed { idx, url ->
+                    if (cancel.get()) return@forEachIndexed
+                    main.execute {
+                        if (portCancel === cancel && !cancel.get()) {
+                            portProgress = "Importing links: ${idx + 1} / $total..."
+                        }
+                    }
+                    runCatching {
+                        if (SpotifyPort.entityRef(url) != null || SpotifyPort.shortUrl(url) != null) {
+                            SpotifyPort.port(url, cancel) { _, _, _ -> }.tracks
+                        } else if (SpotifyPort.containsLink(url)) {
+                            emptyList()
+                        } else {
+                            Online.playlistFromUrl(url).second
+                        }
+                    }.onSuccess { found ->
+                        if (found.isEmpty()) {
+                            skipped += url
+                        } else {
+                            tracks += found
+                        }
+                    }.onFailure {
+                        skipped += url
+                    }
+                }
+            }
+        } finally {
+            if (portCancel === cancel) {
+                portCancel = null
+            }
+        }
+        if (cancel.get()) {
+            setStatus("Link import cancelled")
+            return ""
+        }
+        val unique = tracks.distinctBy { it.id }
+        if (unique.isEmpty()) {
+            return "Could not import any of the $total links."
+        }
+        val finalName = SpotifyPort.uniqueName("Imported Links", playlists.map { it.name })
+        playlists += Playlist(nextPlaylistId("shared"), finalName, applyLocalMetadata(unique))
         savePlaylists()
-        setStatus("Imported playlist '$name'")
+        setStatus("Imported ${unique.size} tracks into '$finalName'")
+        return if (skipped.isEmpty()) {
+            ""
+        } else {
+            "Imported ${unique.size} tracks; skipped ${skipped.size} link(s)."
+        }
+    }
+
+    private fun finishImport(name: String, tracks: List<Track>, skipped: List<String>): String {
+        val finalName = SpotifyPort.uniqueName(name, playlists.map { it.name })
+        playlists += Playlist(nextPlaylistId("shared"), finalName, applyLocalMetadata(tracks))
+        savePlaylists()
+        setStatus("Imported playlist '$finalName'")
         return skipped.joinToString("\n") { "Did not transfer song: ($it)---- because it was local" }
     }
 
@@ -1571,7 +1746,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return ""
         }
         val finalName = SpotifyPort.uniqueName(result.name, playlists.map { it.name })
-        playlists += Playlist("shared-${System.currentTimeMillis()}", finalName, result.tracks)
+        playlists += Playlist(nextPlaylistId("shared"), finalName, result.tracks)
         savePlaylists()
         setStatus("Imported playlist '$finalName'")
         portSummary = PortSummary(

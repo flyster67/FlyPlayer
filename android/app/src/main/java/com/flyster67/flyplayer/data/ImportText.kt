@@ -4,24 +4,71 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 
-/** What the Import box holds, in desktop `extract_from_text` priority order. */
+/** What the Import box holds, in desktop `extract_from_text` priority order plus plain URL-per-line lists. */
 sealed interface ImportText {
     data class ShareCodeText(val code: String) : ImportText
     data class Spotify(val input: String) : ImportText
     data class Url(val url: String) : ImportText
+    data class UrlList(val urls: List<String>) : ImportText
     data class Json(val name: String, val tracks: List<Track>, val skipped: List<String>) : ImportText
 
     companion object {
+        const val MAX_IMPORT_BYTES = 256 * 1024
+        const val MAX_URL_LINES = 500
         private val SHARE_CODE = Regex("GP1:[A-Za-z0-9_=-]+", RegexOption.IGNORE_CASE)
         private val URL = Regex("""https?://[^\s<>"']+""")
 
-        /** Throws IllegalArgumentException with the desktop's message when nothing usable is found. */
+        /**
+         * Parses a plain newline-separated list of http(s) URLs, ignoring blank lines and `#` comments.
+         * Returns null when any non-comment line isn't a standalone URL.
+         */
+        fun parseUrlLines(raw: String): List<String>? {
+            if (raw.toByteArray(Charsets.UTF_8).size > MAX_IMPORT_BYTES) {
+                throw IllegalArgumentException("Import text is too large (max 256 KB)")
+            }
+            val urls = LinkedHashSet<String>()
+            var nonCommentCount = 0
+            for (line in raw.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    continue
+                }
+                nonCommentCount++
+                if (nonCommentCount > MAX_URL_LINES) {
+                    throw IllegalArgumentException("Too many links (max $MAX_URL_LINES)")
+                }
+                if (!(trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true))) {
+                    return null
+                }
+                if (trimmed.any { it.isWhitespace() }) {
+                    return null
+                }
+                val cleaned = trimmed.trimEnd(')', ',', '.', ';', ']', '}', '>', '"', '\'')
+                if (cleaned.length <= "https://".length) {
+                    return null
+                }
+                urls.add(cleaned)
+            }
+            return urls.takeIf { it.isNotEmpty() }?.toList()
+        }
+
+        /** Throws IllegalArgumentException with a user-facing message when nothing usable is found. */
         fun classify(raw: String): ImportText {
+            if (raw.toByteArray(Charsets.UTF_8).size > MAX_IMPORT_BYTES) {
+                throw IllegalArgumentException("Import text is too large (max 256 KB)")
+            }
             SHARE_CODE.find(raw)?.let { return ShareCodeText(it.value) }
-            if (SpotifyPort.playlistId(raw) != null || SpotifyPort.shortUrl(raw) != null) {
+            val lines = parseUrlLines(raw)
+            if (lines != null && lines.size >= 2) {
+                return UrlList(lines)
+            }
+            if (SpotifyPort.entityRef(raw) != null || SpotifyPort.shortUrl(raw) != null) {
                 return Spotify(raw)
             }
             require(!SpotifyPort.containsLink(raw)) { SpotifyPort.UNSUPPORTED }
+            if (lines != null && lines.size == 1) {
+                return Url(lines[0])
+            }
 
             val json = findJson(raw)
             val url = URL.findAll(raw)
@@ -32,7 +79,7 @@ sealed interface ImportText {
                 return Url(url)
             }
             json?.second?.let { return it }
-            throw IllegalArgumentException("no share code, URL, or playlist JSON found")
+            throw IllegalArgumentException("Paste Spotify playlist URL, GP1: code, or links (one per line)")
         }
 
         /** First `{...}` with "tracks" or `[...]` of tracks; returns its start index and parsed result. */

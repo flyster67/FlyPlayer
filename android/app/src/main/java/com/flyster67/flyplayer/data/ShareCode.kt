@@ -19,6 +19,19 @@ object ShareCode {
 
     class Imported(val name: String, val tracks: List<Track>, val skipped: List<String>)
 
+    /** Exports online track URLs as a plain newline-separated list (local tracks are omitted). */
+    fun exportPlainUrls(playlist: Playlist): String = playlist.tracks
+        .asSequence()
+        .filter { track ->
+            !track.isLocal && (
+                track.url.startsWith("http://", ignoreCase = true) ||
+                    track.url.startsWith("https://", ignoreCase = true)
+                )
+        }
+        .map { it.url.trim() }
+        .distinct()
+        .joinToString("\n")
+
     fun encode(context: Context, playlist: Playlist): String =
         encodeWithFingerprints(playlist) { fingerprint(context, Uri.parse(it.url)) }
 

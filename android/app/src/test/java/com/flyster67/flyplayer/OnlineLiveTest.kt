@@ -50,8 +50,25 @@ class OnlineLiveTest {
     fun spotifyEmbed() {
         assumeTrue(System.getProperty("live") == "true")
         val (name, tracks, _) = com.flyster67.flyplayer.data.SpotifyPort.fetch("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
-        println("Spotify: '$name' ${tracks.size} tracks, first = ${tracks.firstOrNull()}")
+        println("Spotify playlist: '$name' ${tracks.size} tracks, first = ${tracks.firstOrNull()}")
         assertTrue(tracks.isNotEmpty())
+        val (albumName, albumTracks, _) = com.flyster67.flyplayer.data.SpotifyPort.fetch("https://open.spotify.com/album/4LH4d3cOWNNsVw41Gqt2kv")
+        println("Spotify album: '$albumName' ${albumTracks.size} tracks, first = ${albumTracks.firstOrNull()}")
+        assertTrue(albumTracks.isNotEmpty())
+    }
+
+    @Test
+    fun paginationLoadMore() {
+        assumeTrue(System.getProperty("live") == "true")
+        for (source in listOf(OnlineSource.YouTube, OnlineSource.SoundCloud)) {
+            val p1 = Online.search(source, "lofi hip hop")
+            assertTrue("$source p1 empty", p1.tracks.isNotEmpty())
+            assertTrue("$source p1 hasMore false", p1.hasMore)
+            val p2 = Online.loadMore(source, p1)
+            val (merged, added) = Online.appendUniqueTracks(p1.tracks, p2.tracks)
+            println("$source Load More: p1=${p1.tracks.size}, p2=${p2.tracks.size}, unique_added=$added, merged=${merged.size}")
+            assertTrue("$source p2 returned 0 distinct tracks", added > 0)
+        }
     }
 
     @Test fun youtube() = check(OnlineSource.YouTube)

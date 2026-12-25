@@ -191,6 +191,7 @@ component HomeTrackList inherits ListView {
     in property <bool> ranked: false;
     callback play(int);
     callback artist-clicked(int);
+    callback add-playlist(int);
     for item[idx] in root.tracks : Rectangle {
         height: 36px;
         border-radius: 8px;
@@ -260,6 +261,29 @@ component HomeTrackList inherits ListView {
                 color: Theme.border-color.with-alpha(0.7);
                 font-size: 11px * Theme.font-scale;
                 vertical-alignment: center;
+            }
+            Rectangle {
+                width: 30px;
+                height: 20px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 6px;
+                background: home-add-pl-touch.has-hover ? Theme.accent-color.with-alpha(0.28) : Theme.border-color.with-alpha(0.09);
+                border-width: 1px;
+                border-color: home-add-pl-touch.has-hover ? Theme.accent-color.with-alpha(0.70) : Theme.border-color.with-alpha(0.16);
+                Text {
+                    text: "+PL";
+                    color: home-add-pl-touch.has-hover ? Theme.accent-color : #FFFFFF;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                home-add-pl-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Add to Playlist";
+                    clicked => { root.add-playlist(idx); }
+                }
             }
             Path {
                 width: 14px; height: 14px;
@@ -501,19 +525,27 @@ component TrackRow inherits Rectangle {
                 }
             }
 
-            if root.show-add-playlist : TouchArea {
-                width: 24px; height: 24px;
+            if root.show-add-playlist : Rectangle {
+                width: 32px;
+                height: 22px;
                 y: (parent.height - self.height) / 2;
-                mouse-cursor: pointer;
-                accessible-role: button;
-                accessible-label: "Add to playlist";
-                clicked => { root.add-playlist-clicked(); }
-                Path {
-                    width: 14px; height: 14px;
-                    x: 5px; y: 5px;
-                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-                    fill: parent.has-hover ? Theme.accent-color : Theme.border-color.with-alpha(0.60);
-                    commands: "M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z";
+                border-radius: 6px;
+                background: add-pl-touch.has-hover ? Theme.accent-color.with-alpha(0.28) : Theme.border-color.with-alpha(0.09);
+                border-width: 1px;
+                border-color: add-pl-touch.has-hover ? Theme.accent-color.with-alpha(0.70) : Theme.border-color.with-alpha(0.18);
+                Text {
+                    text: "+PL";
+                    color: add-pl-touch.has-hover ? Theme.accent-color : #FFFFFF;
+                    font-size: 10px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                add-pl-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Add to Playlist";
+                    clicked => { root.add-playlist-clicked(); }
                 }
             }
 
@@ -810,7 +842,8 @@ export component AppWindow inherits Window {
     in-out property <int> playing-playlist-index: -1;
     in-out property <bool> show-playlist-picker: false;
     in-out property <int> picker-track-index: -1; // -1 means current track
-    in-out property <int> picker-playlist-index: -1; // >= 0 means track inside playlist-cards
+    in-out property <int> picker-playlist-index: -1; // >= 0 playlist card, -2 artist, -3 home top, -4 home recent
+    in-out property <string> picker-new-playlist-name: "";
 
     // Settings modal state
     in-out property <bool> show-settings-modal: false;
@@ -989,8 +1022,11 @@ export component AppWindow inherits Window {
     callback rename-playlist(int, string);
     callback delete-playlist(int);
     callback assign-to-playlist(int, int, int); // (target_pl_idx, src_pl_idx, track_idx)
+    callback create-playlist-and-add(string, int, int); // (name, src_pl_idx, track_idx)
+    callback close-playlist-picker();
     callback share-playlist(int);
     callback copy-share-code(string);
+    callback copy-playlist-links(int);
     callback import-playlist(string);
     callback close-share-modal();
     callback cancel-spotify-port();
@@ -1033,6 +1069,7 @@ export component AppWindow inherits Window {
     // Playlist share / import modal state
     in-out property <bool> show-share-modal: false;
     in-out property <bool> share-is-import: false;
+    in-out property <int> share-playlist-index: -1;
     in-out property <string> share-text: "";
     in-out property <string> share-status: "";
     in-out property <bool> share-has-qr: false;
@@ -1063,7 +1100,9 @@ export component AppWindow inherits Window {
                     root.dismiss-search-suggestions();
                 }
                 root.show-spotify-done-modal = false;
-                root.show-playlist-picker = false;
+                if (root.show-playlist-picker) {
+                    root.close-playlist-picker();
+                }
                 root.show-name-modal = false;
                 if (root.show-share-modal) {
                     if (root.spotify-porting) {
@@ -1526,6 +1565,12 @@ export component AppWindow inherits Window {
                                 ranked: true;
                                 play(idx) => { root.home-play-top(idx); }
                                 artist-clicked(idx) => { root.home-top-artist-clicked(idx); }
+                                add-playlist(idx) => {
+                                    root.picker-playlist-index = -3;
+                                    root.picker-track-index = idx;
+                                    root.picker-new-playlist-name = "";
+                                    root.show-playlist-picker = true;
+                                }
                             }
                         }
                         VerticalLayout {
@@ -1562,6 +1607,12 @@ export component AppWindow inherits Window {
                                     tracks: root.home-recent-tracks;
                                     play(idx) => { root.home-play-recent(idx); }
                                     artist-clicked(idx) => { root.home-recent-artist-clicked(idx); }
+                                    add-playlist(idx) => {
+                                        root.picker-playlist-index = -4;
+                                        root.picker-track-index = idx;
+                                        root.picker-new-playlist-name = "";
+                                        root.show-playlist-picker = true;
+                                    }
                                 }
                             }
                         }
@@ -1875,10 +1926,12 @@ export component AppWindow inherits Window {
                                 }
                                 GlassButton {
                                     width: 58px;
+                                    accessible-label: "Import Spotify playlist, GP1 code, or links";
                                     clicked => {
                                         root.share-is-import = true;
+                                        root.share-playlist-index = -1;
                                         root.share-text = "";
-                                        root.share-status = "Paste a GP1: share code, Spotify playlist/album, URL, or JSON";
+                                        root.share-status = "Paste Spotify playlist URL, GP1: code, or links (one per line)";
                                         root.show-share-modal = true;
                                     }
                                     Text { text: "Import"; color: #FFFFFF; font-size: 11.5px * Theme.font-scale; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; }
@@ -1904,6 +1957,7 @@ export component AppWindow inherits Window {
                                         mp4-extract-busy: root.mp4-extracting;
                                         show-save-local: root.active-source < 2 || root.active-source == 3;
                                         save-local-busy: root.saving-to-local;
+                                        show-add-playlist: true;
                                         row-clicked => {
                                             root.selected-index = idx;
                                             root.track-selected(idx);
@@ -1922,6 +1976,14 @@ export component AppWindow inherits Window {
                                             root.selected-index = idx;
                                             root.picker-playlist-index = -1;
                                             root.picker-track-index = idx;
+                                            root.picker-new-playlist-name = "";
+                                            root.show-playlist-picker = true;
+                                        }
+                                        add-playlist-clicked => {
+                                            root.selected-index = idx;
+                                            root.picker-playlist-index = -1;
+                                            root.picker-track-index = idx;
+                                            root.picker-new-playlist-name = "";
                                             root.show-playlist-picker = true;
                                         }
                                         fav-clicked => { root.track-fav-toggled(idx); }
@@ -2174,6 +2236,7 @@ export component AppWindow inherits Window {
                                                             root.selected-playlist-track-index = tidx;
                                                             root.picker-playlist-index = pidx;
                                                             root.picker-track-index = tidx;
+                                                            root.picker-new-playlist-name = "";
                                                             root.show-playlist-picker = true;
                                                         }
                                                         fav-clicked => { root.playlist-track-fav-toggled(pidx, tidx); }
@@ -2216,10 +2279,17 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
 
-                                if root.show-load-more && !root.is-loading : GlassButton {
-                                    width: 76px; height: 24px; border-radius: 7px;
+                                if root.show-load-more : GlassButton {
+                                    width: 82px; height: 24px; border-radius: 7px;
+                                    enabled: !root.is-loading;
                                     clicked => { root.load-more(); }
-                                    Text { text: "Load more"; color: #FFFFFF; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                    Text {
+                                        text: root.is-loading ? "Loading..." : "Load more";
+                                        color: root.is-loading ? Theme.border-color.with-alpha(0.6) : #FFFFFF;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
                                 }
 
                                 if root.show-retry : GlassButton {
@@ -2530,6 +2600,7 @@ export component AppWindow inherits Window {
                                     clicked => {
                                         root.picker-playlist-index = -1;
                                         root.picker-track-index = -1;
+                                        root.picker-new-playlist-name = "";
                                         root.show-playlist-picker = true;
                                     }
                                     Text {
@@ -2928,11 +2999,13 @@ export component AppWindow inherits Window {
                                     row-right-clicked => {
                                         root.picker-playlist-index = -2;
                                         root.picker-track-index = idx;
+                                        root.picker-new-playlist-name = "";
                                         root.show-playlist-picker = true;
                                     }
                                     add-playlist-clicked => {
                                         root.picker-playlist-index = -2;
                                         root.picker-track-index = idx;
+                                        root.picker-new-playlist-name = "";
                                         root.show-playlist-picker = true;
                                     }
                                     fav-clicked => { root.artist-track-fav-toggled(idx); }
@@ -2962,15 +3035,15 @@ export component AppWindow inherits Window {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.35);
 
-                TouchArea { clicked => { root.show-playlist-picker = false; } }
+                TouchArea { clicked => { root.close-playlist-picker(); } }
 
                 Rectangle {
-                    width: 280px;
-                    height: 260px;
+                    width: 312px;
+                    height: 326px;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
                     border-radius: 16px;
-                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.85));
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.88));
                     border-width: 1px;
                     border-color: Theme.border-color.with-alpha(0.22);
 
@@ -2982,8 +3055,70 @@ export component AppWindow inherits Window {
 
                         Text { text: "Add to Playlist"; color: #FFFFFF; font-size: 14px; font-weight: 600; }
 
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 6px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 8px;
+                                background: Theme.border-color.with-alpha(0.08);
+                                border-width: 1px;
+                                border-color: Theme.accent-color.with-alpha(0.45);
+                                clip: true;
+                                if root.picker-new-playlist-name == "" : Text {
+                                    x: 9px;
+                                    width: parent.width - 18px;
+                                    height: parent.height;
+                                    text: "New playlist name...";
+                                    color: Theme.border-color.with-alpha(0.45);
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                TextInput {
+                                    x: 9px;
+                                    width: parent.width - 18px;
+                                    height: parent.height;
+                                    text <=> root.picker-new-playlist-name;
+                                    color: #FFFFFF;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    accepted => {
+                                        if (root.picker-new-playlist-name != "") {
+                                            root.create-playlist-and-add(
+                                                root.picker-new-playlist-name,
+                                                root.picker-playlist-index,
+                                                root.picker-track-index
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            GlassButton {
+                                width: 92px;
+                                height: 32px;
+                                border-radius: 8px;
+                                active: true;
+                                clicked => {
+                                    root.create-playlist-and-add(
+                                        root.picker-new-playlist-name,
+                                        root.picker-playlist-index,
+                                        root.picker-track-index
+                                    );
+                                }
+                                Text {
+                                    text: "Create & Add";
+                                    color: Theme.accent-color;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
                         if root.playlist-names.length == 0 : Text {
-                            text: "No playlists yet. Create one in Playlists tab.";
+                            text: "No playlists yet. Create one above.";
                             color: Theme.border-color.with-alpha(0.6);
                             font-size: 12px;
                             wrap: word-wrap;
@@ -2995,7 +3130,7 @@ export component AppWindow inherits Window {
                                 height: 34px;
                                 clicked => {
                                     root.assign-to-playlist(pidx, root.picker-playlist-index, root.picker-track-index);
-                                    root.show-playlist-picker = false;
+                                    root.close-playlist-picker();
                                 }
                                 Text {
                                     text: pname;
@@ -3011,7 +3146,7 @@ export component AppWindow inherits Window {
 
                         GlassButton {
                             height: 30px;
-                            clicked => { root.show-playlist-picker = false; }
+                            clicked => { root.close-playlist-picker(); }
                             Text { text: "Close"; color: Theme.border-color.with-alpha(0.8); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                         }
                     }
@@ -3210,6 +3345,16 @@ export component AppWindow inherits Window {
                             border-width: 1px;
                             border-color: Theme.accent-color.with-alpha(0.55);
 
+                            if root.share-is-import && root.share-text == "" : Text {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                text: "Paste Spotify playlist URL, GP1: code, or links (one per line)";
+                                color: Theme.border-color.with-alpha(0.42);
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+
                             share-input-box := TextInput {
                                 x: 10px;
                                 y: 8px;
@@ -3272,6 +3417,18 @@ export component AppWindow inherits Window {
                                     color: Theme.accent-color;
                                     font-size: 12px;
                                     font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if !root.share-is-import : GlassButton {
+                                horizontal-stretch: 1; height: 30px;
+                                clicked => { root.copy-playlist-links(root.share-playlist-index); }
+                                Text {
+                                    text: "Copy Links";
+                                    color: #FFFFFF;
+                                    font-size: 12px;
+                                    font-weight: 500;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }

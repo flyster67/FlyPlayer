@@ -25,6 +25,8 @@ const MAX_SHARE_CODE_LEN: usize = 256 * 1024;
 const MAX_DECODED_BYTES: usize = 512 * 1024;
 const MAX_JSON_CANDIDATES: usize = 64;
 const MAX_JSON_ATTEMPTS: usize = 64;
+const MAX_IMPORT_URLS: usize = 500;
+const MAX_IMPORT_INPUT_BYTES: usize = 256 * 1024;
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -54,6 +56,7 @@ pub struct ResolvedImport {
 pub enum ExtractedPlaylist {
     ShareCode(DecodedPlaylist),
     Url(String),
+    UrlList(Vec<String>),
     /// A playlist/album URI or short URL to resolve on the Spotify worker thread.
     SpotifyUrl(String),
     Tracks(Vec<Track>),
@@ -138,10 +141,49 @@ pub fn decode_share_code(code: &str) -> Result<DecodedPlaylist, String> {
     decoded_from_compact(value)
 }
 
-/// Extracts a share code, URL, or embedded playlist JSON from arbitrary text.
+/// Exports online playlist track URLs as a plain newline-separated list.
+/// Local tracks are omitted so filesystem paths are never leaked.
+pub fn encode_playlist_links(playlist: &Playlist) -> String {
+    playlist
+        .tracks
+        .iter()
+        .filter(|t| !t.source.eq_ignore_ascii_case("local") && is_http_url(&t.url))
+        .map(|t| t.url.trim())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parses a plain newline-separated list of URLs (ignoring blank lines and `#` comments).
+/// Returns `Ok(Some(urls))` when there are at least 2 valid URL lines and no non-URL lines,
+/// or `Err` when the input exceeds size/line safety caps.
+pub fn extract_url_list_checked(raw: &str) -> Result<Option<Vec<String>>, String> {
+    if raw.len() > MAX_IMPORT_INPUT_BYTES {
+        return Err("Import text is too large (max 256 KB)".into());
+    }
+    let mut urls = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !is_http_url(trimmed) || trimmed.chars().any(char::is_whitespace) {
+            return Ok(None);
+        }
+        if urls.len() >= MAX_IMPORT_URLS {
+            return Err(format!("Too many links (max {MAX_IMPORT_URLS})"));
+        }
+        urls.push(trimmed.to_string());
+    }
+    Ok((urls.len() >= 2).then_some(urls))
+}
+
+/// Extracts a share code, URL list, URL, or embedded playlist JSON from arbitrary text.
 pub fn extract_from_text(raw: &str) -> Result<ExtractedPlaylist, String> {
     if let Some(playlist) = find_share_code(raw) {
         return Ok(ExtractedPlaylist::ShareCode(playlist));
+    }
+    if let Some(urls) = extract_url_list_checked(raw)? {
+        return Ok(ExtractedPlaylist::UrlList(urls));
     }
     if let Some(resource) = crate::spotify_port::extract_spotify_resource(raw) {
         return Ok(ExtractedPlaylist::SpotifyUrl(match resource.kind {
@@ -1214,5 +1256,88 @@ mod tests {
             ExtractedPlaylist::ShareCode(found) => assert_eq!(found.name, "Road Trip"),
             other => panic!("expected wrapped array playlist, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extracts_plain_url_list_ignoring_blanks_and_comments() {
+        let raw = "\n# My mix\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\n\n  https://soundcloud.com/artist/song  \n# Spotify link\nhttps://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\n";
+        match extract_from_text(raw).unwrap() {
+            ExtractedPlaylist::UrlList(urls) => assert_eq!(
+                urls,
+                vec![
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "https://soundcloud.com/artist/song",
+                    "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+                ]
+            ),
+            other => panic!("expected UrlList, got {other:?}"),
+        }
+
+        // Single URL with comment still routes through single-URL / Spotify extraction.
+        let single_spotify = "# favs\nhttps://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M\n";
+        match extract_from_text(single_spotify).unwrap() {
+            ExtractedPlaylist::SpotifyUrl(u) => {
+                assert_eq!(u, "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M")
+            }
+            other => panic!("expected SpotifyUrl, got {other:?}"),
+        }
+
+        // Non-URL line disqualifies UrlList detection.
+        let mixed_text = "check these out:\nhttps://youtu.be/dQw4w9WgXcQ\nhttps://youtu.be/9bZkp7q19f0\n";
+        assert!(extract_url_list_checked(mixed_text).unwrap().is_none());
+    }
+
+    #[test]
+    fn caps_url_list_import_and_rejects_oversized_input() {
+        let at_limit = (0..MAX_IMPORT_URLS)
+            .map(|i| format!("https://youtu.be/id{i:09}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = extract_url_list_checked(&at_limit).unwrap().unwrap();
+        assert_eq!(parsed.len(), MAX_IMPORT_URLS);
+
+        let over_limit = (0..=MAX_IMPORT_URLS)
+            .map(|i| format!("https://youtu.be/id{i:09}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(extract_url_list_checked(&over_limit).is_err());
+
+        let huge = "https://youtu.be/dQw4w9WgXcQ\n".repeat(MAX_IMPORT_INPUT_BYTES / 20);
+        assert!(extract_url_list_checked(&huge).is_err());
+    }
+
+    #[test]
+    fn encode_playlist_links_exports_online_urls_only() {
+        let pl = Playlist {
+            id: "p1".into(),
+            name: "Mix".into(),
+            tracks: vec![
+                Track {
+                    id: "yt1".into(),
+                    title: "YT".into(),
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                    source: "YouTube".into(),
+                    ..Default::default()
+                },
+                Track {
+                    id: "loc1".into(),
+                    title: "Local".into(),
+                    url: "/home/user/secret/song.mp3".into(),
+                    source: "Local".into(),
+                    ..Default::default()
+                },
+                Track {
+                    id: "sc1".into(),
+                    title: "SC".into(),
+                    url: "https://soundcloud.com/artist/track".into(),
+                    source: "SoundCloud".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(
+            encode_playlist_links(&pl),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ\nhttps://soundcloud.com/artist/track"
+        );
     }
 }

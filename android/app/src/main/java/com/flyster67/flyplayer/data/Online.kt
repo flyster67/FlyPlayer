@@ -139,8 +139,32 @@ object Online {
         val soundCloudQuery: String? = null,
         val soundCloudOffset: Int = 0,
         val soundCloudHasMore: Boolean = false,
+        val soundCloudNextHref: String? = null,
     ) {
         val hasMore: Boolean get() = next != null || !continuationToken.isNullOrBlank() || soundCloudHasMore
+    }
+
+    data class SoundCloudPage(
+        val tracks: List<Track>,
+        val hasMore: Boolean,
+        val nextHref: String?,
+    )
+
+    fun appendUniqueTracks(existing: List<Track>, incoming: List<Track>): Pair<List<Track>, Int> {
+        if (incoming.isEmpty()) return existing to 0
+        val seen = HashSet<String>(existing.size + incoming.size)
+        existing.forEach { seen.add(it.id) }
+        val added = ArrayList<Track>(incoming.size)
+        for (track in incoming) {
+            if (seen.add(track.id)) {
+                added.add(track)
+            }
+        }
+        if (added.isEmpty()) return existing to 0
+        val merged = ArrayList<Track>(existing.size + added.size)
+        merged.addAll(existing)
+        merged.addAll(added)
+        return merged to added.size
     }
 
     private data class CacheEntry(val stream: ResolvedStream, val expiresAtMs: Long)
@@ -249,13 +273,15 @@ object Online {
     /** Desktop "Load more": the next page of the same search. */
     fun loadMore(source: OnlineSource, previous: Results): Results {
         if (source == OnlineSource.YouTube && !previous.continuationToken.isNullOrBlank()) {
-            return runCatching { searchInnertubeContinuation(previous.continuationToken) }
-                .getOrDefault(Results(emptyList()))
+            return searchInnertubeContinuation(previous.continuationToken)
         }
         if (source == OnlineSource.SoundCloud && previous.soundCloudQuery != null) {
             if (!previous.soundCloudHasMore) return Results(emptyList())
-            return runCatching { searchSoundCloudDirect(previous.soundCloudQuery, previous.soundCloudOffset) }
-                .getOrNull() ?: Results(emptyList())
+            return searchSoundCloudDirect(
+                query = previous.soundCloudQuery,
+                offset = previous.soundCloudOffset,
+                nextHref = previous.soundCloudNextHref,
+            ) ?: Results(emptyList())
         }
         val extractor = previous.extractor ?: return Results(emptyList())
         val next = previous.next ?: return Results(emptyList())
@@ -594,19 +620,24 @@ object Online {
     }
 
     fun parseSoundCloudTracksJson(json: String, maxTracks: Int = SOUNDCLOUD_PAGE_SIZE): Pair<List<Track>, Boolean> {
-        if (maxTracks <= 0 || json.isBlank()) return emptyList<Track>() to false
+        val page = parseSoundCloudTracksPage(json, maxTracks)
+        return page.tracks to page.hasMore
+    }
+
+    fun parseSoundCloudTracksPage(json: String, maxTracks: Int = SOUNDCLOUD_PAGE_SIZE): SoundCloudPage {
+        if (maxTracks <= 0 || json.isBlank()) return SoundCloudPage(emptyList(), false, null)
         val trimmed = json.trim()
         val collection: JSONArray?
-        val hasNextHref: Boolean
+        val nextHref: String?
         if (trimmed.startsWith('[')) {
             collection = runCatching { JSONArray(trimmed) }.getOrNull()
-            hasNextHref = false
+            nextHref = null
         } else {
-            val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return emptyList<Track>() to false
+            val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return SoundCloudPage(emptyList(), false, null)
             collection = root.optJSONArray("collection")
-            hasNextHref = root.optString("next_href").trim().let { it.isNotEmpty() && it != "null" }
+            nextHref = root.optString("next_href").trim().takeIf { it.isNotEmpty() && it != "null" && isHttpUrl(it) }
         }
-        if (collection == null) return emptyList<Track>() to false
+        if (collection == null) return SoundCloudPage(emptyList(), false, null)
         val tracks = mutableListOf<Track>()
         val seenIds = HashSet<String>()
         for (i in 0 until collection.length()) {
@@ -617,8 +648,25 @@ object Online {
                 if (tracks.size >= maxTracks) break
             }
         }
-        val hasMore = hasNextHref || collection.length() >= maxTracks
-        return tracks to hasMore
+        val hasMore = nextHref != null || collection.length() >= maxTracks
+        return SoundCloudPage(tracks, hasMore, nextHref)
+    }
+
+    fun searchSoundCloudUrl(query: String, clientId: String, offset: Int, nextHref: String? = null): String {
+        val candidate = nextHref?.trim().orEmpty()
+        if (candidate.startsWith("https://api-v2.soundcloud.com/", ignoreCase = true) ||
+            candidate.startsWith("http://api-v2.soundcloud.com/", ignoreCase = true)
+        ) {
+            val withoutClientId = candidate
+                .replace(Regex("""([?&])client_id=[^&]*&?""")) { match ->
+                    if (match.groupValues[1] == "?") "?" else "&"
+                }
+                .trimEnd('&', '?')
+            val sep = if ('?' in withoutClientId) '&' else '?'
+            return "$withoutClientId${sep}client_id=$clientId"
+        }
+        val encodedQuery = urlEncode(query.trim())
+        return "$SOUNDCLOUD_SEARCH_URL?q=$encodedQuery&client_id=$clientId&linked_partitioning=1&limit=$SOUNDCLOUD_PAGE_SIZE&offset=${offset.coerceAtLeast(0)}"
     }
 
     private fun parseSoundCloudTrackObject(item: JSONObject): Track? {
@@ -830,6 +878,7 @@ object Online {
     fun parseInnertubeSearchJson(json: String, maxTracks: Int = 20): Pair<List<Track>, String?>? {
         val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
         val tracks = mutableListOf<Track>()
+        val seenIds = HashSet<String>()
         var continuation: String? = null
 
         val primarySections = root.optJSONObject("contents")
@@ -839,7 +888,7 @@ object Online {
             ?.optJSONArray("contents")
 
         if (primarySections != null) {
-            continuation = collectSearchSections(primarySections, tracks, maxTracks)
+            continuation = collectSearchSections(primarySections, tracks, seenIds, maxTracks)
         } else {
             val commands = root.optJSONArray("onResponseReceivedCommands")
             if (commands != null) {
@@ -847,7 +896,7 @@ object Online {
                     val items = commands.optJSONObject(i)
                         ?.optJSONObject("appendContinuationItemsAction")
                         ?.optJSONArray("continuationItems") ?: continue
-                    val token = collectSearchItems(items, tracks, maxTracks)
+                    val token = collectSearchSections(items, tracks, seenIds, maxTracks)
                     if (continuation == null && token != null) continuation = token
                 }
             }
@@ -909,6 +958,7 @@ object Online {
     private fun collectSearchSections(
         sections: JSONArray,
         tracks: MutableList<Track>,
+        seenIds: MutableSet<String>,
         maxTracks: Int,
     ): String? {
         var continuation: String? = null
@@ -916,8 +966,14 @@ object Online {
             val section = sections.optJSONObject(i) ?: continue
             val itemSection = section.optJSONObject("itemSectionRenderer")?.optJSONArray("contents")
             if (itemSection != null) {
-                val token = collectSearchItems(itemSection, tracks, maxTracks)
+                val token = collectSearchItems(itemSection, tracks, seenIds, maxTracks)
                 if (continuation == null && token != null) continuation = token
+            }
+            val directVideo = section.optJSONObject("videoRenderer")
+            if (directVideo != null && tracks.size < maxTracks) {
+                parseVideoRenderer(directVideo)?.let { track ->
+                    if (seenIds.add(track.id)) tracks.add(track)
+                }
             }
             val contToken = section.optJSONObject("continuationItemRenderer")
                 ?.optJSONObject("continuationEndpoint")
@@ -932,14 +988,23 @@ object Online {
     private fun collectSearchItems(
         items: JSONArray,
         tracks: MutableList<Track>,
+        seenIds: MutableSet<String>,
         maxTracks: Int,
     ): String? {
         var continuation: String? = null
         for (i in 0 until items.length()) {
             val item = items.optJSONObject(i) ?: continue
+            val nestedSection = item.optJSONObject("itemSectionRenderer")?.optJSONArray("contents")
+            if (nestedSection != null) {
+                val token = collectSearchItems(nestedSection, tracks, seenIds, maxTracks)
+                if (continuation == null && token != null) continuation = token
+                continue
+            }
             val video = item.optJSONObject("videoRenderer")
             if (video != null && tracks.size < maxTracks) {
-                parseVideoRenderer(video)?.let { tracks.add(it) }
+                parseVideoRenderer(video)?.let { track ->
+                    if (seenIds.add(track.id)) tracks.add(track)
+                }
                 continue
             }
             val contToken = item.optJSONObject("continuationItemRenderer")
@@ -1216,19 +1281,19 @@ object Online {
         return parseInnertubeBrowseJson(json, fallbackArtist, fallbackChannelId, fallbackChannelUrl, ARTIST_MAX_TRACKS)
     }
 
-    private fun searchSoundCloudDirect(query: String, offset: Int): Results? {
-        val encodedQuery = urlEncode(query.trim())
+    private fun searchSoundCloudDirect(query: String, offset: Int, nextHref: String? = null): Results? {
         val resp = getSoundCloudJsonWithRefresh { id ->
-            "$SOUNDCLOUD_SEARCH_URL?q=$encodedQuery&client_id=$id&limit=$SOUNDCLOUD_PAGE_SIZE&offset=$offset"
+            searchSoundCloudUrl(query = query, clientId = id, offset = offset, nextHref = nextHref)
         } ?: return null
         if (resp.first !in 200..299) return null
-        val (tracks, hasMore) = parseSoundCloudTracksJson(resp.second, SOUNDCLOUD_PAGE_SIZE)
-        if (tracks.isEmpty()) return null
+        val page = parseSoundCloudTracksPage(resp.second, SOUNDCLOUD_PAGE_SIZE)
+        if (page.tracks.isEmpty()) return null
         return Results(
-            tracks = tracks,
+            tracks = page.tracks,
             soundCloudQuery = query,
             soundCloudOffset = offset + SOUNDCLOUD_PAGE_SIZE,
-            soundCloudHasMore = hasMore,
+            soundCloudHasMore = page.hasMore,
+            soundCloudNextHref = page.nextHref,
         )
     }
 

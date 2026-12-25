@@ -89,6 +89,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -99,6 +100,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -120,6 +122,7 @@ import com.flyster67.flyplayer.data.normalizeHexColor
 import com.flyster67.flyplayer.data.PlaylistSortMode
 import com.flyster67.flyplayer.data.Lyrics
 import com.flyster67.flyplayer.data.QrCodec
+import com.flyster67.flyplayer.data.ShareCode
 import com.flyster67.flyplayer.data.StatsStore
 import com.flyster67.flyplayer.data.Track
 import com.flyster67.flyplayer.data.isRtlText
@@ -161,9 +164,9 @@ private val audioPermission =
 private sealed interface Modal {
     data class Picker(val track: Track) : Modal
     data object NewPlaylist : Modal
-    data class Rename(val playlist: Playlist) : Modal
-    data class Delete(val playlist: Playlist) : Modal
-    data class Share(val playlist: Playlist) : Modal
+    data class Rename(val playlistId: String) : Modal
+    data class Delete(val playlistId: String) : Modal
+    data class Share(val playlistId: String) : Modal
     data object Import : Modal
     data object Queue : Modal
     data class Lyrics(val track: Track) : Modal
@@ -231,6 +234,7 @@ fun FlyApp(vm: PlayerViewModel) {
     val hideSelectedHome = !settings.startOnHome && Source.entries[sourceIndex] == Source.Home
     val source = if (hideSelectedHome) Source.YouTube else Source.entries[sourceIndex]
     var query by rememberSaveable { mutableStateOf("") }
+    var playlistQuery by rememberSaveable { mutableStateOf("") }
     // Keep the saved selection intact until the preview is committed.
     LaunchedEffect(hideSelectedHome, previewSettings == null) {
         if (hideSelectedHome && previewSettings == null) {
@@ -352,19 +356,22 @@ fun FlyApp(vm: PlayerViewModel) {
                         }
                     }
                     SourceTabs(source, compact = !wide, showHome = settings.startOnHome) { selected ->
+                        if (selected == Source.Playlists && source != Source.Playlists) {
+                            playlistQuery = ""
+                        }
                         sourceIndex = selected.ordinal
                         vm.onSourceSelected(selected, query)
                     }
                     if (wide) {
                         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            LibraryCard(vm, source, settings.displayName, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(5f).fillMaxSize())
+                            LibraryCard(vm, source, settings.displayName, query, { query = it }, playlistQuery, { playlistQuery = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(5f).fillMaxSize())
                             Box(Modifier.weight(4f).fillMaxSize().glassCard(fillAlpha = maxOf(theme.opacity * 0.50f, 0.12f))) {
                                 NowPlaying(vm, art, ambient, onAddToPlaylist = actions.onPick,
                                     onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onSleepTimer = { modal = Modal.SleepTimer }, onCollapse = null)
                             }
                         }
                     } else {
-                        LibraryCard(vm, source, settings.displayName, query, { query = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(1f).fillMaxWidth())
+                        LibraryCard(vm, source, settings.displayName, query, { query = it }, playlistQuery, { playlistQuery = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(1f).fillMaxWidth())
                         if (vm.currentId != null) {
                             MiniPlayer(vm, art, onExpand = { expanded = true })
                         }
@@ -389,7 +396,7 @@ fun FlyApp(vm: PlayerViewModel) {
                 ArtistSheet(vm, onPick = actions.onPick, onEdit = actions.onEdit)
             }
             modal?.let { current ->
-                ModalHost(vm, current, settings, onPreview = { previewSettings = it }, onClose = {
+                ModalHost(vm, current, settings, onPreview = { previewSettings = it }, onClearPlaylistFilter = { playlistQuery = "" }, onClose = {
                     previewSettings = null
                     modal = null
                 })
@@ -405,9 +412,9 @@ private class LibraryActions(
     val onPick: (Track) -> Unit,
     val onEdit: (Track) -> Unit,
     val onNewPlaylist: () -> Unit,
-    val onRename: (Playlist) -> Unit,
-    val onDelete: (Playlist) -> Unit,
-    val onShare: (Playlist) -> Unit,
+    val onRename: (String) -> Unit,
+    val onDelete: (String) -> Unit,
+    val onShare: (String) -> Unit,
     val onImport: () -> Unit,
     val onStats: () -> Unit,
     val onChooseFolder: () -> Unit,
@@ -484,6 +491,8 @@ private fun LibraryCard(
     displayName: String,
     query: String,
     onQuery: (String) -> Unit,
+    playlistQuery: String,
+    onPlaylistQuery: (String) -> Unit,
     hasAudio: Boolean,
     permanentlyDenied: Boolean,
     actions: LibraryActions,
@@ -492,17 +501,27 @@ private fun LibraryCard(
     val theme = LocalFlyTheme.current
     val matches = { track: Track -> matchesFilter(track, query) }
     val isOnline = source.online != null
+    val isPlaylists = source == Source.Playlists
     val dense = source == Source.Home || theme.uiDensity == UiDensity.Compact
     Column(modifier.glassCard().padding(if (dense) 8.dp else 14.dp), verticalArrangement = Arrangement.spacedBy(if (dense) 4.dp else 10.dp)) {
         if (source != Source.Home) SearchRow(
-            query = query,
-            loading = isOnline && vm.onlineLoading,
+            query = if (isPlaylists) playlistQuery else query,
+            loading = isOnline && vm.onlineLoading && !vm.loadingMore,
             online = isOnline,
+            placeholder = when {
+                isOnline -> "Search songs, artists, or paste URL..."
+                isPlaylists -> "Filter playlists..."
+                else -> "Filter songs or artists..."
+            },
             onQuery = { text ->
-                onQuery(text)
-                if (isOnline) vm.updateSearchSuggestions(text, source.online)
-                if (text.isEmpty() && isOnline) {
-                    vm.search("")
+                if (isPlaylists) {
+                    onPlaylistQuery(text)
+                } else {
+                    onQuery(text)
+                    if (isOnline) vm.updateSearchSuggestions(text, source.online)
+                    if (text.isEmpty() && isOnline) {
+                        vm.search("")
+                    }
                 }
             },
             onSubmit = {
@@ -521,13 +540,23 @@ private fun LibraryCard(
         }
         when (source) {
             Source.Playlists -> {
-                CardBar(if (vm.playlists.isEmpty()) "Playlists" else "Playlists (${vm.playlists.size})") {
-                    GlassButton(onClick = actions.onNewPlaylist, modifier = Modifier.height(32.dp)) {
-                        GlassText("+ New")
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    CardBar(if (vm.playlists.isEmpty()) "Playlists" else "Playlists (${vm.playlists.size})") {
+                        GlassButton(onClick = actions.onNewPlaylist, modifier = Modifier.height(32.dp)) {
+                            GlassText("+ New")
+                        }
+                        GlassButton(onClick = actions.onImport, modifier = Modifier.height(32.dp), active = true) {
+                            GlassText("Import", color = theme.accent)
+                        }
                     }
-                    GlassButton(onClick = actions.onImport, modifier = Modifier.height(32.dp)) {
-                        GlassText("Import")
-                    }
+                    Text(
+                        "Import Spotify playlists/albums, GP1: codes, or track links",
+                        color = theme.border.a(0.52f),
+                        fontFamily = theme.fontFamily,
+                        fontSize = 10.5.sp.scaled(theme.fontScale),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
             Source.Local -> {
@@ -551,7 +580,7 @@ private fun LibraryCard(
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (source) {
-                Source.Home -> HomePanel(vm, displayName, actions.onStats)
+                Source.Home -> HomePanel(vm, displayName, actions.onStats, onAddToPlaylist = actions.onPick)
                 Source.YouTube, Source.SoundCloud -> {
                     TrackList(
                         vm, vm.onlineTracks, actions,
@@ -569,7 +598,7 @@ private fun LibraryCard(
                     TrackList(vm, vm.favorites.filter(matches), actions, empty = if (query.isBlank()) "No favourites chosen yet." else "No matching tracks.")
                 }
                 Source.Playlists -> {
-                    PlaylistCards(vm, matches, actions)
+                    PlaylistCards(vm, playlistQuery, actions)
                 }
             }
         }
@@ -583,9 +612,14 @@ private fun LibraryCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (isOnline && vm.canLoadMore && !vm.onlineLoading) {
-                GlassButton(onClick = { vm.loadMore() }, modifier = Modifier.height(28.dp), shape = RoundedCornerShape(7.dp)) {
-                    GlassText("Load more", size = 11.sp)
+            if (isOnline && (vm.canLoadMore || vm.loadingMore)) {
+                GlassButton(
+                    onClick = { vm.loadMore() },
+                    enabled = !vm.loadingMore && !vm.onlineLoading,
+                    modifier = Modifier.height(28.dp),
+                    shape = RoundedCornerShape(7.dp),
+                ) {
+                    GlassText(if (vm.loadingMore) "Loading..." else "Load more", size = 11.sp)
                 }
             }
             if (isOnline && vm.showRetry) {
@@ -598,7 +632,7 @@ private fun LibraryCard(
 }
 
 @Composable
-private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> Unit) {
+private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> Unit, onAddToPlaylist: (Track) -> Unit) {
     LaunchedEffect(Unit) { vm.loadStats() }
     val theme = LocalFlyTheme.current
     val summary = vm.homeSummary(displayName = displayName)
@@ -647,7 +681,7 @@ private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> U
         }
         item { CardBar("Top Songs") {} }
         if (summary.topSongs.isEmpty()) item { Text("Play music to see your top songs.", color = muted, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale)) }
-        itemsIndexed(summary.topSongs) { index, song ->
+        itemsIndexed(summary.topSongs, key = { index, song -> "top-${index}-${song.track?.id ?: song.wrapped.title}" }) { index, song ->
             HomeSong(
                 title = song.wrapped.title,
                 artist = song.wrapped.artist,
@@ -666,6 +700,7 @@ private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> U
                         )
                     }
                 } else null,
+                onAddToPlaylist = song.track?.let { track -> { vm.prewarmTrack(track); onAddToPlaylist(track) } },
             ) {
                 song.track?.let { vm.play(listOf(it), 0) }
             }
@@ -692,13 +727,14 @@ private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> U
         }
         item { CardBar("Jump Back In") {} }
         if (summary.jumpBackIn.isEmpty()) item { Text("No recent tracks yet.", color = muted, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale)) }
-        itemsIndexed(summary.jumpBackIn) { index, track ->
+        itemsIndexed(summary.jumpBackIn, key = { index, track -> "recent-${index}-${track.id}" }) { index, track ->
             HomeSong(
                 title = track.title,
                 artist = track.artist,
                 rank = "",
                 detail = track.source,
                 onArtistClick = if (track.artist.isNotBlank()) { { vm.openArtist(track) } } else null,
+                onAddToPlaylist = { vm.prewarmTrack(track); onAddToPlaylist(track) },
             ) { vm.play(summary.jumpBackIn, index) }
         }
     }
@@ -706,7 +742,7 @@ private fun HomePanel(vm: PlayerViewModel, displayName: String, onStats: () -> U
 
 @Composable
 private fun HomeSong(title: String, artist: String, rank: String, detail: String, enabled: Boolean = true,
-    rtl: Boolean = isRtlText(title), onArtistClick: (() -> Unit)? = null, onPlay: () -> Unit) {
+    rtl: Boolean = isRtlText(title), onArtistClick: (() -> Unit)? = null, onAddToPlaylist: (() -> Unit)? = null, onPlay: () -> Unit) {
     val theme = LocalFlyTheme.current
     Row(Modifier.fillMaxWidth().glassCard(8.dp).clickable(enabled = enabled, onClickLabel = "Play", onClick = onPlay)
         .heightIn(min = if (theme.uiDensity == UiDensity.Compact) 28.dp else 32.dp).padding(horizontal = 7.dp),
@@ -732,6 +768,14 @@ private fun HomeSong(title: String, artist: String, rank: String, detail: String
             }
         }
         Text(detail, color = theme.border.a(0.65f), fontFamily = theme.fontFamily, fontSize = 10.sp.scaled(theme.fontScale), maxLines = 1)
+        if (onAddToPlaylist != null) {
+            Box(
+                Modifier.size(28.dp).clickable(role = Role.Button, onClickLabel = "Add to playlist", onClick = onAddToPlaylist),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(PlaylistAddIcon, contentDescription = "Add to playlist", tint = theme.accent.a(0.85f), modifier = Modifier.size(14.dp))
+            }
+        }
         if (enabled) Icon(PlayIcon, contentDescription = null, tint = theme.accent, modifier = Modifier.size(12.dp))
     }
 }
@@ -784,7 +828,7 @@ private fun CardBar(title: String, buttons: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SearchRow(query: String, loading: Boolean, online: Boolean, onQuery: (String) -> Unit, onSubmit: () -> Unit) {
+private fun SearchRow(query: String, loading: Boolean, online: Boolean, placeholder: String, onQuery: (String) -> Unit, onSubmit: () -> Unit) {
     val theme = LocalFlyTheme.current
     val focusManager = LocalFocusManager.current
     var focused by remember { mutableStateOf(false) }
@@ -808,7 +852,7 @@ private fun SearchRow(query: String, loading: Boolean, online: Boolean, onQuery:
             Icon(SearchIcon, contentDescription = null, tint = theme.border.a(0.5f), modifier = Modifier.size(14.dp))
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (query.isEmpty()) {
-                    Text(if (online) "Search songs, artists, or paste URL..." else "Filter songs or artists...", color = theme.border.a(0.42f), fontFamily = theme.fontFamily, fontSize = 13.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(placeholder, color = theme.border.a(0.42f), fontFamily = theme.fontFamily, fontSize = 13.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 BasicTextField(
                     value = query,
@@ -862,6 +906,7 @@ private fun TrackList(vm: PlayerViewModel, tracks: List<Track>, actions: Library
                 onPlay = { vm.play(tracks, index) },
                 onLongPress = { vm.prewarmTrack(track); actions.onPick(track) },
                 onFavorite = { vm.toggleFavorite(track) },
+                onAddToPlaylist = { vm.prewarmTrack(track); actions.onPick(track) },
                 onQueue = { vm.prewarmTrack(track); vm.queueNext(track) },
                 onEdit = if (track.isLocal) { { actions.onEdit(track) } } else null,
                 onArtistClick = if (track.artist.isNotBlank()) { { vm.openArtist(track) } } else null,
@@ -886,20 +931,30 @@ private fun PermissionNeeded(permanentlyDenied: Boolean, actions: LibraryActions
     }
 }
 
-/** Desktop stacked collapsible playlist cards. */
+/** Desktop stacked collapsible playlist cards; open tracks derive live from `vm.playlists` with no hidden query filter. */
 @Composable
-private fun PlaylistCards(vm: PlayerViewModel, matches: (Track) -> Boolean, actions: LibraryActions) {
+private fun PlaylistCards(vm: PlayerViewModel, playlistFilter: String, actions: LibraryActions) {
     val theme = LocalFlyTheme.current
     if (vm.playlists.isEmpty()) {
         EmptyText("No playlists created yet.")
         return
     }
+    val trimmedFilter = playlistFilter.trim()
+    val visiblePlaylists = if (trimmedFilter.isEmpty()) {
+        vm.playlists
+    } else {
+        vm.playlists.filter { it.name.contains(trimmedFilter, ignoreCase = true) }
+    }
+    if (visiblePlaylists.isEmpty()) {
+        EmptyText("No matching playlists.")
+        return
+    }
     var openIds by rememberSaveable { mutableStateOf(setOf<String>()) }
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        items(vm.playlists, key = { it.id }) { playlist ->
+        items(visiblePlaylists, key = { it.id }) { playlist ->
             val open = playlist.id in openIds
             val sort = vm.playlistSortModes[playlist.id] ?: PlaylistSortMode.Order
-            val shown = sortTracks(playlist.tracks, sort).filter(matches)
+            val shown = remember(playlist.tracks, sort) { sortTracks(playlist.tracks, sort) }
             Column(
                 Modifier.fillMaxWidth().glassCard(radius = 12.dp, fillAlpha = maxOf(theme.opacity * 0.65f, 0.18f)).padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -917,20 +972,20 @@ private fun PlaylistCards(vm: PlayerViewModel, matches: (Track) -> Boolean, acti
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(if (open) "<" else ">", color = theme.accent, fontFamily = theme.fontFamily, fontSize = 13.sp.scaled(theme.fontScale), fontWeight = FontWeight.Bold)
+                        Text(if (open) "v" else ">", color = theme.accent, fontFamily = theme.fontFamily, fontSize = 13.sp.scaled(theme.fontScale), fontWeight = FontWeight.Bold)
                         Text(playlist.name, color = Color.White, fontFamily = theme.fontFamily, fontSize = 13.sp.scaled(theme.fontScale), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                         Box(Modifier.width(34.dp).height(20.dp).clip(RoundedCornerShape(6.dp)).background(theme.border.a(0.08f)), contentAlignment = Alignment.Center) {
                             Text("${playlist.tracks.size}", color = theme.border.a(0.75f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
                         }
                     }
                     val small = RoundedCornerShape(7.dp)
-                    GlassButton(onClick = { actions.onShare(playlist) }, modifier = Modifier.height(26.dp), shape = small) {
+                    GlassButton(onClick = { actions.onShare(playlist.id) }, modifier = Modifier.height(26.dp), shape = small) {
                         Text("Share", color = theme.accent, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale), modifier = Modifier.padding(horizontal = 7.dp))
                     }
-                    GlassButton(onClick = { actions.onRename(playlist) }, modifier = Modifier.height(26.dp), shape = small) {
+                    GlassButton(onClick = { actions.onRename(playlist.id) }, modifier = Modifier.height(26.dp), shape = small) {
                         Text("Rename", color = Color.White, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale), modifier = Modifier.padding(horizontal = 7.dp))
                     }
-                    GlassButton(onClick = { actions.onDelete(playlist) }, modifier = Modifier.height(26.dp), shape = small) {
+                    GlassButton(onClick = { actions.onDelete(playlist.id) }, modifier = Modifier.height(26.dp), shape = small) {
                         Text("Delete", color = theme.danger, fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale), modifier = Modifier.padding(horizontal = 7.dp))
                     }
                 }
@@ -953,9 +1008,11 @@ private fun PlaylistCards(vm: PlayerViewModel, matches: (Track) -> Boolean, acti
                 if (open) {
                     shown.forEachIndexed { index, track ->
                         if (sort == PlaylistSortMode.Order) {
-                            val originalIndex = playlist.tracks.indexOf(track)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                ReorderButtons(originalIndex, playlist.tracks.size) { to -> vm.movePlaylistTrack(playlist, originalIndex, to) }
+                            val originalIndex = playlist.tracks.indexOfFirst { it.id == track.id }
+                            if (originalIndex >= 0) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                    ReorderButtons(originalIndex, playlist.tracks.size) { to -> vm.movePlaylistTrack(playlist, originalIndex, to) }
+                                }
                             }
                         }
                         TrackRow(
@@ -967,6 +1024,7 @@ private fun PlaylistCards(vm: PlayerViewModel, matches: (Track) -> Boolean, acti
                             onFavorite = { vm.toggleFavorite(track) },
                             onRemove = { vm.removeFromPlaylist(playlist, track) },
                             height = 54.dp,
+                            onAddToPlaylist = { vm.prewarmTrack(track); actions.onPick(track) },
                             onQueue = { vm.prewarmTrack(track); vm.queueNext(track) },
                             onEdit = if (track.isLocal) { { actions.onEdit(track) } } else null,
                             onArtistClick = if (track.artist.isNotBlank()) { { vm.openArtist(track) } } else null,
@@ -1076,9 +1134,11 @@ private fun MiniPlayer(vm: PlayerViewModel, art: ImageBitmap?, onExpand: () -> U
                 Icon(NextIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
             }
         }
-        // Hairline progress along the card's bottom edge.
-        Box(Modifier.fillMaxWidth().height(2.dp).background(theme.border.a(0.10f))) {
-            Box(Modifier.fillMaxWidth(if (vm.durationMs > 0) (position.toFloat() / vm.durationMs).coerceIn(0f, 1f) else 0f).height(2.dp).background(theme.accent))
+        // Hairline progress along the card's bottom edge (locked LTR for RTL locales).
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Box(Modifier.fillMaxWidth().height(2.dp).background(theme.border.a(0.10f))) {
+                Box(Modifier.fillMaxWidth(if (vm.durationMs > 0) (position.toFloat() / vm.durationMs).coerceIn(0f, 1f) else 0f).height(2.dp).background(theme.accent))
+            }
         }
     }
 }
@@ -1208,25 +1268,27 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
             }
         }
 
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            val shownFraction = if (dragFraction >= 0f) dragFraction else if (duration > 0) position.toFloat() / duration else 0f
-            HairlineSlider(
-                value = shownFraction,
-                onMove = { dragFraction = it },
-                // Seek on release, like desktop, so dragging doesn't spam the player.
-                onRelease = { fraction ->
-                    if (duration > 0) {
-                        vm.seekTo((fraction * duration).toLong())
-                    }
-                    dragFraction = -1f
-                },
-                modifier = Modifier.fillMaxWidth(),
-                label = "Seek",
-            )
-            Row(Modifier.fillMaxWidth()) {
-                Text(formatDuration((shownFraction * duration).toLong()), color = theme.border.a(0.55f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
-                Spacer(Modifier.weight(1f))
-                Text(formatDuration(duration), color = theme.border.a(0.55f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val shownFraction = if (dragFraction >= 0f) dragFraction else if (duration > 0) position.toFloat() / duration else 0f
+                HairlineSlider(
+                    value = shownFraction,
+                    onMove = { dragFraction = it },
+                    // Seek on release, like desktop, so dragging doesn't spam the player.
+                    onRelease = { fraction ->
+                        if (duration > 0) {
+                            vm.seekTo((fraction * duration).toLong())
+                        }
+                        dragFraction = -1f
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = "Seek",
+                )
+                Row(Modifier.fillMaxWidth()) {
+                    Text(formatDuration((shownFraction * duration).toLong()), color = theme.border.a(0.55f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
+                    Spacer(Modifier.weight(1f))
+                    Text(formatDuration(duration), color = theme.border.a(0.55f), fontFamily = theme.fontFamily, fontSize = 11.sp.scaled(theme.fontScale))
+                }
             }
         }
 
@@ -1275,23 +1337,45 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
             }
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Icon(VolumeIcon, contentDescription = null, tint = theme.border.a(0.68f), modifier = Modifier.size(15.dp))
-            HairlineSlider(
-                value = if (volumeDrag >= 0f) volumeDrag else vm.volume,
-                onMove = { value ->
-                    volumeDrag = value
-                    vm.changeVolume(value)
-                },
-                onRelease = { value ->
-                    vm.changeVolume(value)
-                    volumeDrag = -1f
-                },
-                modifier = Modifier.width(128.dp),
-                label = "Volume",
-            )
-            GlassButton(onClick = { current?.let(onAddToPlaylist) }, modifier = Modifier.widthIn(min = 92.dp).height(30.dp), enabled = current != null, shape = RoundedCornerShape(9.dp)) {
-                GlassText("+ Playlist")
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(VolumeIcon, contentDescription = null, tint = theme.border.a(0.68f), modifier = Modifier.size(15.dp))
+                HairlineSlider(
+                    value = if (volumeDrag >= 0f) volumeDrag else vm.volume,
+                    onMove = { value ->
+                        volumeDrag = value
+                        vm.changeVolume(value)
+                    },
+                    onRelease = { value ->
+                        vm.changeVolume(value)
+                        volumeDrag = -1f
+                    },
+                    modifier = Modifier.width(128.dp),
+                    label = "Volume",
+                )
+                GlassButton(
+                    onClick = { current?.let(onAddToPlaylist) },
+                    modifier = Modifier.widthIn(min = 96.dp).height(30.dp),
+                    enabled = current != null,
+                    shape = RoundedCornerShape(9.dp),
+                    contentDescription = "Add to Playlist",
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(PlaylistAddIcon, contentDescription = null, tint = theme.accent, modifier = Modifier.size(14.dp))
+                        Text(
+                            "Playlist",
+                            color = Color.White,
+                            fontSize = 11.5.sp.scaled(theme.fontScale),
+                            fontFamily = theme.fontFamily,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1391,6 +1475,7 @@ private fun ArtistSheet(vm: PlayerViewModel, onPick: (Track) -> Unit, onEdit: (T
                             onPlay = { vm.play(vm.artistTracks, index) },
                             onLongPress = { vm.prewarmTrack(track); onPick(track) },
                             onFavorite = { vm.toggleFavorite(track) },
+                            onAddToPlaylist = { vm.prewarmTrack(track); onPick(track) },
                             onQueue = { vm.prewarmTrack(track); vm.queueNext(track) },
                             onEdit = if (track.isLocal) { { onEdit(track) } } else null,
                             height = 54.dp,
@@ -1406,7 +1491,7 @@ private fun ArtistSheet(vm: PlayerViewModel, onPick: (Track) -> Unit, onEdit: (T
 }
 
 @Composable
-private fun ModalHost(vm: PlayerViewModel, modal: Modal, settings: UiSettings, onPreview: (UiSettings) -> Unit, onClose: () -> Unit) {
+private fun ModalHost(vm: PlayerViewModel, modal: Modal, settings: UiSettings, onPreview: (UiSettings) -> Unit, onClearPlaylistFilter: () -> Unit, onClose: () -> Unit) {
     val theme = LocalFlyTheme.current
     when (modal) {
         Modal.Settings -> SettingsModal(settings, onPreview, onClose) { draft ->
@@ -1414,47 +1499,39 @@ private fun ModalHost(vm: PlayerViewModel, modal: Modal, settings: UiSettings, o
             onClose()
         }
         is Modal.Picker -> {
-            GlassModal(onDismiss = onClose, maxWidth = 300.dp) {
-                ModalTitle("Add to Playlist")
-                if (vm.playlists.isEmpty()) {
-                    Text("No playlists yet. Create one in Playlists tab.", color = theme.border.a(0.6f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
-                }
-                LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(vm.playlists, key = { it.id }) { playlist ->
-                        GlassButton(
-                            onClick = {
-                                vm.addToPlaylist(playlist, modal.track)
-                                onClose()
-                            },
-                            modifier = Modifier.fillMaxWidth().height(34.dp),
-                        ) {
-                            Text(playlist.name, color = Color.White, fontFamily = theme.fontFamily, fontSize = 12.5.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp))
-                        }
-                    }
-                }
-                GlassButton(onClick = onClose, modifier = Modifier.fillMaxWidth().height(30.dp)) {
-                    Text("Close", color = theme.border.a(0.8f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
-                }
-            }
+            PlaylistPickerModal(vm, modal.track, onClearPlaylistFilter, onClose)
         }
         Modal.NewPlaylist -> {
-            NameModal("New Playlist", "", onClose) { name -> vm.createPlaylist(name) }
+            NameModal("New Playlist", "", onClose) { name ->
+                onClearPlaylistFilter()
+                vm.createPlaylist(name)
+            }
         }
         is Modal.Rename -> {
-            NameModal("Rename Playlist", modal.playlist.name, onClose) { name -> vm.renamePlaylist(modal.playlist, name) }
+            val target = resolvePlaylist(vm.playlists, modal.playlistId)
+            if (target == null) {
+                LaunchedEffect(modal.playlistId) { onClose() }
+            } else {
+                NameModal("Rename Playlist", target.name, onClose) { name -> vm.renamePlaylist(target, name) }
+            }
         }
         is Modal.Delete -> {
-            GlassModal(onDismiss = onClose) {
-                ModalTitle("Delete \"${modal.playlist.name}\"?")
-                Text("The songs stay where they are; only the playlist is removed.", color = theme.border.a(0.6f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
-                ModalButtons("Cancel", onClose, "Delete", {
-                    vm.deletePlaylist(modal.playlist)
-                    onClose()
-                }, confirmColor = theme.danger)
+            val target = resolvePlaylist(vm.playlists, modal.playlistId)
+            if (target == null) {
+                LaunchedEffect(modal.playlistId) { onClose() }
+            } else {
+                GlassModal(onDismiss = onClose) {
+                    ModalTitle("Delete \"${target.name}\"?")
+                    Text("The songs stay where they are; only the playlist is removed.", color = theme.border.a(0.6f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
+                    ModalButtons("Cancel", onClose, "Delete", {
+                        vm.deletePlaylist(target)
+                        onClose()
+                    }, confirmColor = theme.danger)
+                }
             }
         }
         is Modal.Share -> {
-            ShareModal(vm, modal.playlist, onClose)
+            ShareModal(vm, modal.playlistId, onClose)
         }
         Modal.Import -> {
             ShareModal(vm, null, onClose)
@@ -1847,6 +1924,83 @@ private fun TagEditorModal(vm: PlayerViewModel, track: Track, onClose: () -> Uni
 }
 
 @Composable
+private fun PlaylistPickerModal(vm: PlayerViewModel, track: Track, onClearPlaylistFilter: () -> Unit, onClose: () -> Unit) {
+    val theme = LocalFlyTheme.current
+    var newName by rememberSaveable { mutableStateOf("") }
+    val createAndAdd = {
+        val trimmed = newName.trim()
+        if (trimmed.isNotEmpty()) {
+            onClearPlaylistFilter()
+            vm.createPlaylistAndAdd(trimmed, track)
+            onClose()
+        }
+    }
+    GlassModal(onDismiss = onClose, maxWidth = 340.dp) {
+        ModalTitle("Add to Playlist")
+        RtlLabel(track.title, color = theme.border.a(0.72f))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            GlassInput(
+                value = newName,
+                onValue = { newName = it },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                onDone = createAndAdd,
+                placeholder = "New Playlist",
+            )
+            GlassButton(
+                onClick = createAndAdd,
+                enabled = newName.trim().isNotEmpty(),
+                active = true,
+                modifier = Modifier.height(34.dp),
+            ) {
+                GlassText("Create & Add", color = theme.accent, size = 11.sp)
+            }
+        }
+        if (vm.playlists.isEmpty()) {
+            Text("No playlists yet. Create one above.", color = theme.border.a(0.6f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
+        }
+        LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            items(vm.playlists, key = { it.id }) { playlist ->
+                val alreadyAdded = playlist.tracks.any { it.id == track.id }
+                GlassButton(
+                    onClick = {
+                        vm.addToPlaylist(playlist.id, track)
+                        onClose()
+                    },
+                    active = alreadyAdded,
+                    modifier = Modifier.fillMaxWidth().height(38.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            playlist.name,
+                            color = Color.White,
+                            fontFamily = theme.fontFamily,
+                            fontSize = 12.5.sp.scaled(theme.fontScale),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            if (alreadyAdded) "Added" else "${playlist.tracks.size}",
+                            color = if (alreadyAdded) theme.accent else theme.border.a(0.62f),
+                            fontFamily = theme.fontFamily,
+                            fontSize = 11.sp.scaled(theme.fontScale),
+                        )
+                    }
+                }
+            }
+        }
+        GlassButton(onClick = onClose, modifier = Modifier.fillMaxWidth().height(30.dp)) {
+            Text("Close", color = theme.border.a(0.8f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
+        }
+    }
+}
+
+@Composable
 private fun NameModal(title: String, initial: String, onClose: () -> Unit, onSave: (String) -> Unit) {
     var name by rememberSaveable { mutableStateOf(initial) }
     val focus = remember { FocusRequester() }
@@ -1865,7 +2019,15 @@ private fun NameModal(title: String, initial: String, onClose: () -> Unit, onSav
 }
 
 @Composable
-private fun GlassInput(value: String, onValue: (String) -> Unit, modifier: Modifier = Modifier, singleLine: Boolean, onDone: () -> Unit = {}, minHeight: Int = 34) {
+private fun GlassInput(
+    value: String,
+    onValue: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean,
+    onDone: () -> Unit = {},
+    minHeight: Int = 34,
+    placeholder: String = "",
+) {
     val theme = LocalFlyTheme.current
     val shape = RoundedCornerShape(9.dp)
     BasicTextField(
@@ -1878,6 +2040,21 @@ private fun GlassInput(value: String, onValue: (String) -> Unit, modifier: Modif
         cursorBrush = SolidColor(theme.accent),
         keyboardOptions = KeyboardOptions(imeAction = if (singleLine) ImeAction.Done else ImeAction.Default),
         keyboardActions = KeyboardActions(onDone = { onDone() }),
+        decorationBox = { innerTextField ->
+            Box {
+                if (value.isEmpty() && placeholder.isNotEmpty()) {
+                    Text(
+                        placeholder,
+                        color = theme.border.a(0.42f),
+                        fontFamily = theme.fontFamily,
+                        fontSize = 12.sp.scaled(theme.fontScale),
+                        maxLines = if (singleLine) 1 else 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                innerTextField()
+            }
+        },
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = minHeight.dp)
@@ -1893,13 +2070,18 @@ private fun GlassInput(value: String, onValue: (String) -> Unit, modifier: Modif
  * a Spotify / YouTube / SoundCloud playlist link, or playlist JSON.
  */
 @Composable
-private fun ShareModal(vm: PlayerViewModel, playlist: Playlist?, onClose: () -> Unit) {
+private fun ShareModal(vm: PlayerViewModel, playlistId: String?, onClose: () -> Unit) {
     val theme = LocalFlyTheme.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val isImport = playlist == null
+    val isImport = playlistId == null
+    val playlist = resolvePlaylist(vm.playlists, playlistId)
+    if (!isImport && playlist == null) {
+        LaunchedEffect(playlistId) { onClose() }
+        return
+    }
     var text by rememberSaveable { mutableStateOf("") }
-    var status by rememberSaveable { mutableStateOf(if (isImport) "Paste a GP1: share code, playlist URL, or JSON" else "Creating share code...") }
+    var status by rememberSaveable { mutableStateOf(if (isImport) "Paste Spotify playlist URL, GP1: code, or links (one per line)" else "Creating share code...") }
     var busy by remember { mutableStateOf(!isImport) }
     val porting = vm.portProgress != null
     var scanQr by remember { mutableStateOf(false) }
@@ -1959,7 +2141,14 @@ private fun ShareModal(vm: PlayerViewModel, playlist: Playlist?, onClose: () -> 
             }
             return@GlassModal
         }
-        GlassInput(text, { text = it }, Modifier.heightIn(max = 160.dp), singleLine = false, minHeight = 96)
+        GlassInput(
+            value = text,
+            onValue = { text = it },
+            modifier = Modifier.heightIn(max = 160.dp),
+            singleLine = false,
+            minHeight = 96,
+            placeholder = if (isImport) "Paste Spotify playlist URL, GP1: code, or links (one per line)" else "",
+        )
         qr?.let { bitmap ->
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Image(bitmap, contentDescription = "Playlist QR code", modifier = Modifier.size(180.dp).background(Color.White))
@@ -1970,6 +2159,21 @@ private fun ShareModal(vm: PlayerViewModel, playlist: Playlist?, onClose: () -> 
                 if (context.has(Manifest.permission.CAMERA)) scanQr = true else cameraPermission.launch(Manifest.permission.CAMERA)
             }, enabled = !busy, modifier = Modifier.fillMaxWidth().height(32.dp), contentDescription = "Scan QR") {
                 GlassText("Scan QR", color = theme.accent)
+            }
+        } else if (playlist != null) {
+            val plainLinks = remember(playlist.tracks) { ShareCode.exportPlainUrls(playlist) }
+            val linkCount = remember(plainLinks) { if (plainLinks.isEmpty()) 0 else plainLinks.lineSequence().count() }
+            GlassButton(
+                onClick = {
+                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                    clipboard.setPrimaryClip(ClipData.newPlainText("FlyPlayer links", plainLinks))
+                    status = "Copied $linkCount links to clipboard"
+                },
+                enabled = linkCount > 0,
+                modifier = Modifier.fillMaxWidth().height(32.dp),
+                contentDescription = "Copy Links",
+            ) {
+                GlassText(if (linkCount > 0) "Copy Links ($linkCount)" else "Copy Links (no online tracks)", color = theme.accent)
             }
         }
         if (status.isNotEmpty()) {
@@ -2015,7 +2219,7 @@ private fun PortDoneModal(summary: PortSummary, onClose: () -> Unit) {
         if (summary.failed.isNotEmpty()) {
             Text("Not found:", color = theme.danger, fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale), fontWeight = FontWeight.SemiBold)
             LazyColumn(Modifier.heightIn(max = 220.dp)) {
-                items(summary.failed) { line ->
+                itemsIndexed(summary.failed, key = { index, line -> "$index-$line" }) { _, line ->
                     Text(line, color = theme.border.a(0.7f), fontFamily = theme.fontFamily, fontSize = 11.5.sp.scaled(theme.fontScale), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 2.dp))
                 }
             }
