@@ -3,11 +3,16 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (25.72 MiB clean-XDG RSS, 3.43 MiB Private_Dirty, 0.00% idle CPU) open-source Linux/Wayland & Windows frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
+  A minimalist, ultra-low-RAM (26.27 MiB single-buffer norm clean-XDG RSS, 3.21 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
 </p>
 
 ## Key Features
 
+- **Multi-Listener HTTPS Jam, Session Resume, Radio Autoplay, Sleep Timer & Loudness Norm (v1.6.0):**
+  - **HTTPS Jam (`ntfy.sh`):** 1-to-many Host/Guest synchronized playback (`FPJAM-...` codes, `1.5s` drift nudge) with clickable `flyplayer://jam/` deep links (`docs/jam.html` Discord redirect page), zero idle threads/RAM when inactive, and optional custom `jam_relay_url`.
+  - **Lyrics Overhaul:** Strips YouTube presentation/featured tags and generic channel suffixes; cascades LRCLIB `/get` → duration-scored `/search` (`<= 8s` delta) → `lyrics.ovh` plain fallback.
+  - **Speed & Discovery:** Remembers the last working YouTube InnerTube `/player` client, persists SoundCloud `sc_client_id` to disk (auto-invalidated on 401/403), pre-warms next tracks at `<= 30s` and gapless PCM at `<= 12s`.
+  - **Playback QoL:** Home **Session Resume** (`session.json`), **YouTube Radio Autoplay** (`/next` `RD<videoId>`), **Sleep Timer** (`Off`/`15m`/`30m`/`60m`/`End of Track`, 3s fade-out + volume restore, `0.00%` idle CPU), opt-in **Loudness Normalization** (`dynaudnorm` on desktop, `LoudnessEnhancer` on Android), and full **Android v1.6.0 parity**.
 - **Extra-Compact Home Screen:** Quick-launch greeting, recent tracks, top playlists, and listening stats summary on startup, with a **Keep Legacy Screen** toggle (`start_on_home = false`) in Settings.
 - **In-App Artist View, Direct SoundCloud Search & Instant Suggestions (v1.5.0):** Clickable artist names across track rows, Now Playing, and Home open an in-app Artist View (YouTube `/browse` `lockupViewModel` & SoundCloud tracks, plus external browser action); direct zero-subprocess SoundCloud track search (~342 ms) with prefix-read `client_id` lookup; debounced search suggestions (`suggestqueries`, ~234 ms); and expanded top-5 speculative hover prewarm.
 - **Custom Fonts, Scale, Presets & Density:** Lazy system font picker (`fonts.rs`), UI font scale (`Normal`/`Large`/`XL`), one-click **Accent** and **Glass Theme Presets**, and a **Compact** UI density mode.
@@ -88,7 +93,8 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | Private_Dirty | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
-| **FlyPlayer v1.5.0 (clean XDG, double-buf / norm)** | **28.47 MiB (25.90 MiB norm)** | **3.20 MiB (`Anonymous`)** | **0.00%** | **384 passed** | **2026-12-25** |
+| **FlyPlayer v1.6.0 (clean XDG, double-buf / norm)** | **28.84 MiB (26.27 MiB norm)** | **3.21 MiB (`Anonymous`)** | **0.00%** | **417 passed** | **2026-12-25** |
+| FlyPlayer v1.5.0 (clean XDG, double-buf / norm) | 28.47 MiB (25.90 MiB norm) | 3.20 MiB (`Anonymous`) | 0.00% | 384 passed | 2026-12-25 |
 | FlyPlayer v1.3.0 (Home & Legacy, normalized clean XDG) | ~25,780 kB (25.18 MiB) | 3,692 kB (3.61 MiB) | 0.00% | 336 passed | 2026-12-13 |
 | FlyPlayer v1.1.0 (Rust + Slint + miniaudio, clean XDG) | 26,336 kB (25.72 MiB) | 3,508 kB (3.43 MiB) | 0.00% | 264 passed | 2026-12-12 |
 | FlyPlayer v1.0.8 (Rust + Slint + libmpv, clean XDG) | 57,768 kB (56.41 MiB) | 15,552 kB (15.19 MiB) | 0.00% | 238 passed | 2026-12-12 |
