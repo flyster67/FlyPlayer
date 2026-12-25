@@ -1,10 +1,10 @@
-//! Persistent recent/played mix cache, stored as newline-delimited JSON.
+//! Persistent recent/played mix cache (JSONL) and playback session (JSON).
 
 use crate::types::{RepeatMode, ShuffleState, SourceMode, Track};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +20,99 @@ fn now_ts() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub track: Track,
+    #[serde(deserialize_with = "deserialize_position_secs")]
+    pub position_secs: f64,
+}
+
+impl PartialEq for SavedSession {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (&self.track, &other.track);
+        self.position_secs == other.position_secs
+            && a.id == b.id
+            && a.title == b.title
+            && a.artist == b.artist
+            && a.url == b.url
+            && a.art_url == b.art_url
+            && a.duration == b.duration
+            && a.source == b.source
+            && a.channel_id == b.channel_id
+            && a.channel_url == b.channel_url
+    }
+}
+
+fn sanitize_position_secs(pos: f64) -> f64 {
+    if pos.is_finite() {
+        pos.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn deserialize_position_secs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    // serde_json encodes NaN and infinities as null.
+    let pos = Option::<f64>::deserialize(d)?.unwrap_or_default();
+    Ok(sanitize_position_secs(pos))
+}
+
+pub fn default_session_path() -> PathBuf {
+    TrackCache::default_dir().join("session.json")
+}
+
+#[allow(dead_code)]
+pub fn load_session() -> Option<SavedSession> {
+    load_session_from(&default_session_path())
+}
+
+pub fn load_session_from(path: &Path) -> Option<SavedSession> {
+    let session: SavedSession = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    if session.track.url.is_empty() && session.track.id.is_empty() {
+        return None;
+    }
+    Some(session)
+}
+
+#[allow(dead_code)]
+pub fn save_session(track: &Track, position_secs: f64) -> io::Result<()> {
+    save_session_to(&default_session_path(), track, position_secs)
+}
+
+pub fn save_session_to(path: &Path, track: &Track, position_secs: f64) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec(&SavedSession {
+        track: track.clone(),
+        position_secs: sanitize_position_secs(position_secs),
+    })
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Concurrent saves in this process must not share a temporary file.
+    static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_SAVE.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{sequence}.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let result = fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[allow(dead_code)]
+pub fn clear_session() -> io::Result<()> {
+    clear_session_at(&default_session_path())
+}
+
+pub fn clear_session_at(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -601,6 +694,70 @@ mod tests {
             stream_duration_secs: None,
             container_fmt: None,
         }
+    }
+
+    #[test]
+    fn saved_session_roundtrip_and_clear() {
+        let dir = tmp_dir("session");
+        let path = dir.join("nested/session.json");
+        let expected = SavedSession {
+            track: Track {
+                art_url: "https://example.test/art".into(),
+                channel_id: Some("UC1".into()),
+                channel_url: Some("https://example.test/channel/UC1".into()),
+                ..track("1", SourceMode::YouTube)
+            },
+            position_secs: 12.75,
+        };
+        save_session_to(&path, &expected.track, expected.position_secs).unwrap();
+        let loaded = load_session_from(&path).unwrap();
+        assert_eq!(loaded.track.id, "1");
+        assert_eq!(loaded.position_secs, 12.75);
+        assert_eq!(loaded, expected);
+        clear_session_at(&path).unwrap();
+        assert_eq!(load_session_from(&path), None);
+        clear_session_at(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_session_clamps_invalid_positions() {
+        let dir = tmp_dir("session_positions");
+        let path = dir.join("session.json");
+        let song = track("1", SourceMode::YouTube);
+        for pos in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -5.0] {
+            save_session_to(&path, &song, pos).unwrap();
+            let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(raw["position_secs"].as_f64(), Some(0.0));
+
+            let unsanitized = serde_json::json!({"track": song, "position_secs": pos});
+            fs::write(&path, unsanitized.to_string()).unwrap();
+            assert_eq!(load_session_from(&path).unwrap().position_secs, 0.0);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_session_rejects_empty_track_and_corrupt_json() {
+        let dir = tmp_dir("session_invalid");
+        let path = dir.join("session.json");
+        save_session_to(&path, &Track::default(), 1.0).unwrap();
+        assert_eq!(load_session_from(&path), None);
+        fs::write(&path, "{broken").unwrap();
+        assert_eq!(load_session_from(&path), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_session_atomic_write_leaves_no_tmp_file() {
+        let dir = tmp_dir("session_atomic");
+        let path = dir.join("session.json");
+        let song = track("", SourceMode::YouTube);
+        save_session_to(&path, &song, 1.0).unwrap();
+        save_session_to(&path, &song, 2.0).unwrap();
+        assert_eq!(load_session_from(&path).unwrap().position_secs, 2.0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

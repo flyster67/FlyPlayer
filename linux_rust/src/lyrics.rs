@@ -1,11 +1,13 @@
-//! LRCLIB lyrics lookup and dependency-free LRC parsing.
+//! LRCLIB and lyrics.ovh lookup and dependency-free LRC parsing.
 
 use crate::search::is_rtl_text;
 use crate::types::trim_allocator;
 use serde_json::Value;
 use std::io::Read;
+use std::time::Duration;
 
 const LRCLIB_URL: &str = "https://lrclib.net/api";
+const LYRICS_OVH_URL: &str = "https://api.lyrics.ovh/v1";
 const USER_AGENT: &str = concat!("FlyPlayer/", env!("CARGO_PKG_VERSION"));
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
 
@@ -115,23 +117,103 @@ pub fn active_line_index(lines: &[LyricLine], position_sec: f64) -> Option<usize
         .checked_sub(1)
 }
 
-/// Removes presentation tags and infers an absent artist from `Artist - Title`.
+/// Infer the artist from `Artist - Title` for placeholders and uploader channels.
 pub fn clean_track_metadata(title: &str, artist: &str) -> (String, String) {
-    let mut title = clean_metadata_field(title);
-    let mut artist = clean_metadata_field(artist);
-    if artist.is_empty()
-        || artist.eq_ignore_ascii_case("Local")
-        || artist.eq_ignore_ascii_case("Unknown Artist")
-    {
-        artist.clear();
-        if let Some((prefix, suffix)) = title.split_once(" - ") {
-            if !prefix.trim().is_empty() && !suffix.trim().is_empty() {
-                artist = prefix.trim().to_string();
-                title = suffix.trim().to_string();
-            }
+    let title = clean_metadata_field(title, true);
+    let channel = clean_metadata_field(artist, false);
+    let artist = strip_channel_suffixes(&channel);
+    let placeholder = matches!(
+        artist.to_ascii_lowercase().as_str(),
+        "" | "local" | "unknown artist" | "various artists" | "release"
+    );
+    let uploader = channel != artist
+        || channel
+            .to_ascii_lowercase()
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|token| {
+                [
+                    "lyric", "lyrics", "vevo", "records", "music", "topic", "official", "channel",
+                    "tv", "promo",
+                ]
+                .contains(&token)
+            });
+    if placeholder || (uploader && !title.to_lowercase().starts_with(&artist.to_lowercase())) {
+        if let Some((prefix, suffix)) = split_track(&title) {
+            return (
+                suffix.to_string(),
+                strip_channel_suffixes(prefix).to_string(),
+            );
         }
     }
-    (title, artist)
+    let artist = if placeholder { "" } else { artist };
+    (title, artist.to_string())
+}
+
+fn split_track(text: &str) -> Option<(&str, &str)> {
+    [" - ", " – ", " — "]
+        .iter()
+        .filter_map(|sep| text.split_once(sep))
+        .min_by_key(|(prefix, _)| prefix.len())
+}
+
+fn strip_channel_suffixes(mut artist: &str) -> &str {
+    const SUFFIXES: [&str; 9] = [
+        " - topic",
+        " – topic",
+        " — topic",
+        " official channel",
+        " official music",
+        " music official",
+        " music channel",
+        " official",
+        "vevo",
+    ];
+    let lower = artist.to_ascii_lowercase();
+    loop {
+        let Some(suffix) = SUFFIXES
+            .into_iter()
+            .find(|suffix| lower[..artist.len()].ends_with(*suffix))
+        else {
+            break;
+        };
+        let prefix = artist[..artist.len() - suffix.len()].trim_end();
+        if prefix.is_empty() || (suffix == "vevo" && prefix.chars().nth(1).is_none()) {
+            break;
+        }
+        artist = prefix;
+    }
+    artist
+}
+
+fn is_feature(tag: &str) -> bool {
+    let mut words = tag.split_whitespace();
+    let marker = words.next().unwrap_or_default();
+    ["feat.", "ft.", "featuring"]
+        .iter()
+        .any(|name| marker.eq_ignore_ascii_case(name))
+        && words.next().is_some()
+}
+
+// Only scan outside bracketed groups. Keep the song after an artist-side credit.
+fn append_text(output: &mut String, mut text: &str, is_title: bool) {
+    if !is_title {
+        output.push_str(text);
+        return;
+    }
+    while let Some(index) = text
+        .match_indices(' ')
+        .map(|(i, _)| i)
+        .find(|&i| is_feature(&text[i..]))
+    {
+        output.push_str(&text[..index]);
+        let tail = &text[index..];
+        let Some((credit, _)) = split_track(tail) else {
+            output.push(' ');
+            return;
+        };
+        text = &tail[credit.len()..];
+    }
+    output.push_str(text);
 }
 
 fn is_presentation_tag(tag: &str) -> bool {
@@ -152,11 +234,12 @@ fn is_presentation_tag(tag: &str) -> bool {
     has_marker
 }
 
-fn clean_metadata_field(raw: &str) -> String {
+fn clean_metadata_field(raw: &str, is_title: bool) -> String {
     let mut cleaned = String::with_capacity(raw.len());
-    let mut rest = raw.trim();
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut rest = normalized.as_str();
     while let Some(start) = rest.find(['(', '[']) {
-        cleaned.push_str(&rest[..start]);
+        append_text(&mut cleaned, &rest[..start], is_title);
         let tail = &rest[start..];
         let open = tail.chars().next().unwrap();
         let close = if open == '(' { ')' } else { ']' };
@@ -173,17 +256,19 @@ fn clean_metadata_field(raw: &str) -> String {
             None
         });
         let Some(end) = end else {
-            rest = tail;
+            cleaned.push_str(tail);
+            rest = "";
             break;
         };
-        if is_presentation_tag(&tail[1..end]) {
+        let tag = &tail[1..end];
+        if is_presentation_tag(tag) || (is_title && is_feature(tag)) {
             cleaned.push(' ');
         } else {
             cleaned.push_str(&tail[..=end]);
         }
         rest = &tail[end + 1..];
     }
-    cleaned.push_str(rest);
+    append_text(&mut cleaned, rest, is_title);
     let mut cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     loop {
         let suffix = [" | ", " - ", " – ", " — "].iter().find_map(|separator| {
@@ -196,6 +281,10 @@ fn clean_metadata_field(raw: &str) -> String {
             cleaned = head.to_string();
         } else if let Some((head, "|" | "-" | "–" | "—")) = cleaned.rsplit_once(' ') {
             cleaned = head.to_string();
+        } else if let Some(("|" | "-" | "–" | "—", tail)) = cleaned.split_once(' ') {
+            cleaned = tail.to_string();
+        } else if matches!(cleaned.as_str(), "|" | "-" | "–" | "—") {
+            cleaned.clear();
         } else {
             break;
         }
@@ -203,20 +292,27 @@ fn clean_metadata_field(raw: &str) -> String {
     cleaned
 }
 
-/// Looks up cleaned metadata in LRCLIB, falling back to search on a missed or
-/// failed exact lookup. The supplied agent controls connection reuse/timeouts.
+/// Try LRCLIB exact lookup, LRCLIB search, then plain lyrics from lyrics.ovh.
 pub fn fetch_lyrics(
     agent: &ureq::Agent,
     title: &str,
     artist: &str,
     duration_sec: i32,
 ) -> Result<Option<LyricsResult>, String> {
-    fetch_lyrics_from(agent, LRCLIB_URL, title, artist, duration_sec)
+    fetch_lyrics_with_urls(
+        agent,
+        LRCLIB_URL,
+        LYRICS_OVH_URL,
+        title,
+        artist,
+        duration_sec,
+    )
 }
 
-fn fetch_lyrics_from(
+fn fetch_lyrics_with_urls(
     agent: &ureq::Agent,
-    base_url: &str,
+    lrclib_base_url: &str,
+    lyrics_ovh_base_url: &str,
     title: &str,
     artist: &str,
     duration_sec: i32,
@@ -226,7 +322,7 @@ fn fetch_lyrics_from(
         return Ok(None);
     }
     let mut request = agent
-        .get(&format!("{base_url}/get"))
+        .get(&format!("{lrclib_base_url}/get"))
         .query("track_name", &title);
     if !artist.is_empty() {
         request = request.query("artist_name", &artist);
@@ -239,17 +335,65 @@ fn fetch_lyrics_from(
     }
 
     let mut request = agent
-        .get(&format!("{base_url}/search"))
+        .get(&format!("{lrclib_base_url}/search"))
         .query("track_name", &title);
     if !artist.is_empty() {
         request = request.query("artist_name", &artist);
     }
-    request_lyrics(request, duration_sec)
+    let search = request_lyrics(request, duration_sec);
+    if artist.is_empty() || matches!(search, Ok(Some(_))) {
+        return search;
+    }
+
+    let url = format!(
+        "{lyrics_ovh_base_url}/{}/{}",
+        encode_segment(&artist),
+        encode_segment(&title)
+    );
+    let request = agent.get(&url).timeout(Duration::from_secs(4));
+    let fallback = request_json(request, "lyrics.ovh", |body| {
+        let value: Value = serde_json::from_slice(body)
+            .map_err(|error| format!("Invalid lyrics.ovh JSON: {error}"))?;
+        Ok(value
+            .get("lyrics")
+            .and_then(Value::as_str)
+            .and_then(plain_result))
+    });
+    match (search, fallback) {
+        (_, Ok(Some(lyrics))) => Ok(Some(lyrics)),
+        (Err(error), _) => Err(error),
+        (_, result) => result,
+    }
+}
+
+fn encode_segment(text: &str) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    encoded
 }
 
 fn request_lyrics(
     request: ureq::Request,
     duration_sec: i32,
+) -> Result<Option<LyricsResult>, String> {
+    request_json(request, "LRCLIB", |body| {
+        parse_lrclib_json(body, duration_sec)
+    })
+}
+
+fn request_json(
+    request: ureq::Request,
+    provider: &str,
+    parse: impl FnOnce(&[u8]) -> Result<Option<LyricsResult>, String>,
 ) -> Result<Option<LyricsResult>, String> {
     let result = (|| {
         let response = match request
@@ -259,29 +403,25 @@ fn request_lyrics(
         {
             Ok(response) => response,
             Err(ureq::Error::Status(404, _)) => return Ok(None),
-            Err(error) => return Err(format!("LRCLIB request failed: {error}")),
+            Err(error) => return Err(format!("{provider} request failed: {error}")),
         };
         if response
             .header("Content-Length")
             .and_then(|length| length.parse::<u64>().ok())
             .is_some_and(|length| length > MAX_RESPONSE_BYTES)
         {
-            return Err("LRCLIB response exceeds 256 KiB".to_string());
+            return Err(format!("{provider} response exceeds 256 KiB"));
         }
         let mut body = Vec::new();
-        let read = response
+        response
             .into_reader()
             .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut body);
-        let parsed = match read {
-            Err(error) => Err(format!("Failed to read LRCLIB response: {error}")),
-            Ok(_) if body.len() as u64 > MAX_RESPONSE_BYTES => {
-                Err("LRCLIB response exceeds 256 KiB".to_string())
-            }
-            Ok(_) => parse_lrclib_json(&body, duration_sec),
-        };
-        drop(body);
-        parsed
+            .read_to_end(&mut body)
+            .map_err(|error| format!("Failed to read {provider} response: {error}"))?;
+        if body.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(format!("{provider} response exceeds 256 KiB"));
+        }
+        parse(&body)
     })();
     // All response/JSON buffers are gone before returning memory to the OS.
     trim_allocator();
@@ -301,7 +441,11 @@ fn parse_lrclib_record(record: &Value) -> Option<LyricsResult> {
             });
         }
     }
-    let lines = parse_plain_lyrics(record.get("plainLyrics").and_then(Value::as_str)?);
+    plain_result(record.get("plainLyrics")?.as_str()?)
+}
+
+fn plain_result(raw: &str) -> Option<LyricsResult> {
+    let lines = parse_plain_lyrics(raw);
     (!lines.is_empty()).then_some(LyricsResult {
         synced: false,
         lines,
@@ -326,11 +470,11 @@ fn parse_lrclib_json(bytes: &[u8], duration_sec: i32) -> Result<Option<LyricsRes
                     });
                 Some((lyrics, distance))
             })
-            // Prefer synced lyrics, then the closest duration, then API order.
+            // Within each duration band, prefer sync, proximity, then API order.
             .min_by(|(left, left_distance), (right, right_distance)| {
-                right
-                    .synced
-                    .cmp(&left.synced)
+                (*left_distance > 8.0)
+                    .cmp(&(*right_distance > 8.0))
+                    .then_with(|| right.synced.cmp(&left.synced))
                     .then_with(|| left_distance.total_cmp(right_distance))
             })
             .map(|(lyrics, _)| lyrics)),
@@ -344,7 +488,6 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread;
-    use std::time::Duration;
 
     fn line(time_sec: f64, text: &str) -> LyricLine {
         LyricLine {
@@ -552,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn infers_artist_only_for_missing_or_placeholder_artists() {
+    fn infers_artist_for_missing_or_placeholder_artists() {
         for artist in [
             "",
             " ",
@@ -560,6 +703,9 @@ mod tests {
             " local ",
             "Unknown Artist",
             "UNKNOWN ARTIST",
+            "Various Artists",
+            "Release - Topic",
+            "Release",
         ] {
             assert_eq!(
                 clean_track_metadata(" Artist - Song - Part 2 (Official Video)", artist),
@@ -578,11 +724,88 @@ mod tests {
     }
 
     #[test]
+    fn strips_guest_credits_and_keeps_other_groups() {
+        for title in [
+            "Song (feat. Guest)",
+            "Song (ft. X)",
+            "Song [feat. Y]",
+            "Song [FT. X]",
+            "Song (featuring Guest)",
+            "Song [Featuring Guest]",
+            "Song feat. Z",
+            "Song FT. X [Lyrics]",
+            "Song Featuring Z",
+            "[Lyrics] - Song | (feat. Guest)",
+        ] {
+            assert_eq!(clean_track_metadata(title, "Artist").0, "Song", "{title}");
+        }
+        assert_eq!(
+            clean_track_metadata("Artist feat. X — Song ft. Y (Live)", "Local"),
+            ("Song (Live)".into(), "Artist".into())
+        );
+    }
+
+    #[test]
+    fn cleans_channel_suffixes_without_stripping_artist_names() {
+        for suffix in [
+            " - Topic",
+            " – TOPIC",
+            " — topic",
+            "VEVO",
+            " vevo",
+            " Official",
+            " Official Channel",
+            " Official Music",
+            " Music Official",
+            " Music Channel",
+            "VEVO - Topic",
+        ] {
+            assert_eq!(
+                clean_track_metadata("Song", &format!("Artist{suffix}")).1,
+                "Artist"
+            );
+        }
+        for artist in ["Roxy Music", "City Music", "VEVO", "AVEVO", "Official"] {
+            assert_eq!(clean_track_metadata("Song", artist).1, artist);
+        }
+    }
+
+    #[test]
+    fn splits_uploader_titles_unless_the_artist_is_already_the_prefix() {
+        for channel in [
+            "Lyric Cloud",
+            "Lyrics Hub",
+            "Cool Music TV",
+            "Top Records",
+            "VEVO",
+            "Promo Channel",
+            "UploaderVEVO",
+        ] {
+            for dash in ["-", "—", "–"] {
+                assert_eq!(
+                    clean_track_metadata(&format!("Björk {dash} Jóga [Lyrics]"), channel),
+                    ("Jóga".into(), "Björk".into()),
+                    "{channel}"
+                );
+            }
+        }
+        assert_eq!(
+            clean_track_metadata("ROXY MUSIC - Song", "Roxy Music"),
+            ("ROXY MUSIC - Song".into(), "Roxy Music".into())
+        );
+        assert_eq!(
+            clean_track_metadata("Artist - Song", "Musician").0,
+            "Artist - Song"
+        );
+    }
+
+    #[test]
     fn preserves_meaningful_groups_punctuation_and_unicode() {
         for title in [
             "Song (Live)",
             "Song [Remix]",
-            "Song (feat. Guest)",
+            "Song (feat. Guest",
+            "Song (Live feat. Guest)",
             "Song (Live (Acoustic))",
             "(Music)",
             "שלום (עולם)",
@@ -687,6 +910,27 @@ mod tests {
     }
 
     #[test]
+    fn search_prioritizes_the_eight_second_window_then_sync_then_distance() {
+        for (plain, synced, expected) in [
+            (122, 150, "plain"),
+            (128, 129, "plain"),
+            (120, 123, "sync"),
+            (120, 112, "sync"),
+            (130, 150, "sync"),
+        ] {
+            let body = serde_json::json!([
+                {"duration": plain, "plainLyrics": "plain"},
+                {"duration": synced, "syncedLyrics": "[00:01]sync"},
+                {"duration": synced + 40, "syncedLyrics": "[00:02]farther"}
+            ]);
+            let result = parse_lrclib_json(body.to_string().as_bytes(), 120)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.lines[0].text, expected);
+        }
+    }
+
+    #[test]
     fn search_keeps_api_order_for_equal_matches_and_can_return_plain() {
         let body =
             br#"[{"duration":10,"plainLyrics":"first"},{"duration":10,"plainLyrics":"second"}]"#;
@@ -745,9 +989,10 @@ mod tests {
     #[test]
     fn exact_lookup_sends_encoded_metadata_duration_and_user_agent() {
         let (base, server) = mock_server(vec![response(200, r#"{"syncedLyrics":"[00:01]hello"}"#)]);
-        let lyrics = fetch_lyrics_from(&agent(), &base, "A&B - Song? #1 (HD)", "Local", 123)
-            .unwrap()
-            .unwrap();
+        let lyrics =
+            fetch_lyrics_with_urls(&agent(), &base, &base, "A&B - Song? #1 (HD)", "Local", 123)
+                .unwrap()
+                .unwrap();
         assert!(lyrics.synced);
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 1);
@@ -774,7 +1019,7 @@ mod tests {
         ] {
             let (base, server) =
                 mock_server(vec![first, response(200, r#"[{"plainLyrics":"found"}]"#)]);
-            let lyrics = fetch_lyrics_from(&agent(), &base, "Song", "Artist", 120)
+            let lyrics = fetch_lyrics_with_urls(&agent(), &base, &base, "Song", "Artist", 120)
                 .unwrap()
                 .unwrap();
             assert_eq!(lyrics.lines, vec![line(-1.0, "found")]);
@@ -789,7 +1034,7 @@ mod tests {
     fn omits_unknown_artist_and_duration_and_returns_none_for_no_matches() {
         let (base, server) = mock_server(vec![response(404, ""), response(200, "[]")]);
         assert_eq!(
-            fetch_lyrics_from(&agent(), &base, "Song", "Unknown Artist", -1).unwrap(),
+            fetch_lyrics_with_urls(&agent(), &base, &base, "Song", "Unknown Artist", -1).unwrap(),
             None
         );
         let requests = server.join().unwrap();
@@ -803,11 +1048,66 @@ mod tests {
 
     #[test]
     fn search_failure_is_reported_as_an_error() {
-        let (base, server) = mock_server(vec![response(404, ""), response(503, "unavailable")]);
-        assert!(fetch_lyrics_from(&agent(), &base, "Song", "Artist", 1)
-            .unwrap_err()
-            .contains("503"));
-        server.join().unwrap();
+        for status in [404, 500] {
+            let (base, server) = mock_server(vec![
+                response(404, ""),
+                response(503, "unavailable"),
+                response(status, ""),
+            ]);
+            assert!(
+                fetch_lyrics_with_urls(&agent(), &base, &base, "Song", "Artist", 1)
+                    .unwrap_err()
+                    .contains("503")
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ovh_fallback_encodes_clean_segments_and_parses_plain_lines() {
+        for search in [response(200, "[]"), response(503, "")] {
+            let (base, server) = mock_server(vec![
+                response(404, ""),
+                search,
+                response(200, r#"{"lyrics":" Hello \n\n שלום "}"#),
+            ]);
+            let lyrics = fetch_lyrics_with_urls(
+                &agent(),
+                &base,
+                &format!("{base}/v1"),
+                "Jóga #1?% (feat. Guest)",
+                "Björk & A/B - Topic",
+                120,
+            )
+            .unwrap();
+            assert_eq!(
+                lyrics,
+                Some(LyricsResult {
+                    synced: false,
+                    lines: vec![line(-1.0, "Hello"), line(-1.0, "שלום")]
+                })
+            );
+            let requests = server.join().unwrap();
+            assert!(
+                requests[2].starts_with(
+                    "GET /v1/Bj%C3%B6rk%20%26%20A%2FB/J%C3%B3ga%20%231%3F%25 HTTP/1.1\r\n"
+                ),
+                "{}",
+                requests[2]
+            );
+        }
+    }
+
+    #[test]
+    fn ovh_missing_or_blank_lyrics_are_a_miss() {
+        for reply in [response(404, ""), response(200, r#"{"lyrics":" \n "}"#)] {
+            let (base, server) = mock_server(vec![response(404, ""), response(200, "[]"), reply]);
+            assert_eq!(
+                fetch_lyrics_with_urls(&agent(), &base, &base, "Song", "Artist", 0).unwrap(),
+                None
+            );
+            server.join().unwrap();
+        }
     }
 
     #[test]
@@ -817,9 +1117,20 @@ mod tests {
             response(200, &body),
             format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}"),
         ] {
-            let (base, server) = mock_server(vec![reply]);
+            let (base, server) = mock_server(vec![
+                reply.clone(),
+                response(404, ""),
+                response(200, "[]"),
+                reply,
+            ]);
             let error = request_lyrics(agent().get(&base), 0).unwrap_err();
             assert!(error.contains("256 KiB"), "{error}");
+            let error =
+                fetch_lyrics_with_urls(&agent(), &base, &base, "Song", "Artist", 0).unwrap_err();
+            assert!(
+                error.contains("lyrics.ovh response exceeds 256 KiB"),
+                "{error}"
+            );
             server.join().unwrap();
         }
     }

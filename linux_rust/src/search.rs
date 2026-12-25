@@ -4,8 +4,9 @@ use crate::types::{hide_window, SourceMode, Track};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ const MAX_SOUNDCLOUD_SCRIPTS: usize = 4;
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const INNERTUBE_NEXT_URL: &str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
 const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
 const SOUNDCLOUD_API_BASE: &str = "https://api-v2.soundcloud.com";
 const SOUNDCLOUD_RESOLVE_URL: &str = "https://api-v2.soundcloud.com/resolve";
@@ -36,6 +38,7 @@ const YOUTUBE_SEARCH_PARAMS: &str = "EgIQAQ==";
 const YOUTUBE_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
 
 static PLAYER_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+static LAST_WORKING_YT_CLIENT: AtomicU8 = AtomicU8::new(0);
 static SOUNDCLOUD_CLIENT_ID: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1426,6 +1429,106 @@ impl InnertubePage {
     }
 }
 
+pub fn parse_innertube_next_tracks(
+    bytes: &[u8],
+    seed_video_id: &str,
+    played_ids: &HashSet<String>,
+    max_tracks: usize,
+) -> Vec<Track> {
+    fn walk(node: &Value, page: &mut InnertubePage, played: &HashSet<String>, depth: usize) {
+        if depth > 32 || page.tracks.len() >= page.max_tracks {
+            return;
+        }
+        match node {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if page.tracks.len() >= page.max_tracks {
+                        break;
+                    }
+                    let before = page.tracks.len();
+                    match key.as_str() {
+                        "playlistPanelVideoRenderer" | "compactVideoRenderer" => {
+                            page.push_video(child);
+                        }
+                        "lockupViewModel" => {
+                            if child.get("upcomingEventData").is_none() {
+                                page.push_lockup(child);
+                            }
+                        }
+                        _ => {
+                            walk(child, page, played, depth + 1);
+                            continue;
+                        }
+                    }
+                    if let Some(track) = page.tracks.get_mut(before) {
+                        if played.contains(&track.id) {
+                            page.tracks.pop();
+                            continue;
+                        }
+                        track.source.make_ascii_lowercase();
+                        if key == "lockupViewModel" {
+                            track.art_url =
+                                format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id);
+                        }
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, page, played, depth + 1);
+                    if page.tracks.len() >= page.max_tracks {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    let mut page = InnertubePage::new(max_tracks);
+    page.seen.insert(seed_video_id.to_owned());
+    walk(&root, &mut page, played_ids, 0);
+    page.tracks
+}
+
+#[allow(dead_code)]
+pub fn fetch_radio_tracks(
+    video_id: &str,
+    played_ids: &HashSet<String>,
+) -> Result<Vec<Track>, String> {
+    let result = (|| {
+        if !is_youtube_video_id(video_id) {
+            return Err("Invalid YouTube video ID".to_string());
+        }
+        let body = serde_json::json!({
+            "context": {"client": {
+                "clientName": "WEB", "clientVersion": INNERTUBE_CLIENT_VERSION,
+                "hl": "en", "gl": "US"
+            }},
+            "videoId": video_id,
+            "playlistId": format!("RD{video_id}")
+        });
+        let response = player_http_agent()
+            .post(INNERTUBE_NEXT_URL)
+            .set("Content-Type", "application/json")
+            .set("User-Agent", YOUTUBE_USER_AGENT)
+            .set("Origin", "https://www.youtube.com")
+            .set("Referer", "https://www.youtube.com/")
+            .send_string(&body.to_string())
+            .map_err(|e| format!("YouTube radio request failed: {e}"))?;
+        let buf = read_bounded_response(response)
+            .ok_or_else(|| "Unreadable or oversized YouTube radio response".to_string())?;
+        let tracks = parse_innertube_next_tracks(&buf, video_id, played_ids, PAGE_SIZE);
+        drop(buf);
+        Ok(tracks)
+    })();
+    crate::types::trim_allocator();
+    result
+}
+
 fn collect_innertube_browse_videos(node: &Value, page: &mut InnertubePage, depth: usize) {
     if depth > 24 || page.tracks.len() >= page.max_tracks {
         return;
@@ -1809,6 +1912,14 @@ pub fn extract_youtube_video_id(url: &str) -> Option<String> {
         _ => return None,
     };
     is_youtube_video_id(&id).then_some(id)
+}
+
+#[allow(dead_code)]
+pub fn extract_youtube_video_id_from_track(track: &Track) -> Option<String> {
+    if track.source.eq_ignore_ascii_case("youtube") && is_youtube_video_id(&track.id) {
+        return Some(track.id.clone());
+    }
+    extract_youtube_video_id(&track.url)
 }
 
 fn json_value_id(val: &Value) -> Option<String> {
@@ -2229,19 +2340,64 @@ pub fn parse_soundcloud_stream_url_json(bytes: &[u8]) -> Option<String> {
     is_http_url(url).then(|| url.to_string())
 }
 
-fn clear_soundcloud_client_id() {
-    if let Some(cell) = SOUNDCLOUD_CLIENT_ID.get() {
-        if let Ok(mut guard) = cell.lock() {
-            *guard = None;
+pub fn default_soundcloud_client_id_path() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+        });
+    base.join("flyplayer").join("sc_client_id")
+}
+
+fn load_soundcloud_client_id_from(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let id = raw.trim();
+    ((8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| id.to_owned())
+}
+
+fn save_soundcloud_client_id_to(path: &Path, client_id: &str) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
         }
     }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, client_id)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .is_err()
+    {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+fn clear_soundcloud_client_id_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn clear_soundcloud_client_id() {
+    let cell = SOUNDCLOUD_CLIENT_ID.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+    clear_soundcloud_client_id_at(&default_soundcloud_client_id_path());
 }
 
 fn get_or_discover_soundcloud_client_id(
     is_stale: &dyn Fn() -> bool,
 ) -> Option<(String, bool)> {
     let cell = SOUNDCLOUD_CLIENT_ID.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cell.lock() {
+    {
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = load_soundcloud_client_id_from(&default_soundcloud_client_id_path());
+        }
         if let Some(id) = guard.as_ref() {
             return Some((id.clone(), true));
         }
@@ -2282,12 +2438,11 @@ fn get_or_discover_soundcloud_client_id(
             }
         }
     }
-    if let Some(ref id) = found {
-        if let Ok(mut guard) = cell.lock() {
-            *guard = Some(id.clone());
-        }
-    }
-    found.map(|id| (id, false))
+    let id = found?;
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(id.clone());
+    save_soundcloud_client_id_to(&default_soundcloud_client_id_path(), &id);
+    Some((id, false))
 }
 
 fn soundcloud_get_bounded(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, bool> {
@@ -3042,6 +3197,35 @@ pub fn parse_innertube_player_stream(bytes: &[u8], user_agent: &str) -> Option<R
     })
 }
 
+pub fn yt_player_client_order(preferred: u8) -> [usize; 3] {
+    match preferred {
+        1 => [1, 0, 2],
+        2 => [2, 0, 1],
+        _ => [0, 1, 2],
+    }
+}
+
+fn try_yt_player_clients(
+    is_stale: impl Fn() -> bool,
+    mut resolve: impl FnMut(usize) -> Option<ResolvedStream>,
+) -> Option<ResolvedStream> {
+    for idx in yt_player_client_order(LAST_WORKING_YT_CLIENT.load(Ordering::Relaxed)) {
+        if is_stale() {
+            return None;
+        }
+        let parsed = resolve(idx);
+        crate::types::trim_allocator();
+        if is_stale() {
+            return None;
+        }
+        if parsed.is_some() {
+            LAST_WORKING_YT_CLIENT.store(idx as u8, Ordering::Relaxed);
+            return parsed;
+        }
+    }
+    None
+}
+
 pub fn try_resolve_youtube_innertube(
     video_id: &str,
     generation: Option<(&AtomicU64, u64)>,
@@ -3051,11 +3235,11 @@ pub fn try_resolve_youtube_innertube(
         return None;
     }
     let agent = player_http_agent();
-    for (context, user_agent) in youtube_innertube_clients() {
-        if is_stale() {
-            return None;
-        }
-        let parsed = (|| {
+    let clients = youtube_innertube_clients();
+    try_yt_player_clients(
+        is_stale,
+        |idx| {
+            let (context, user_agent) = &clients[idx];
             let body = serde_json::json!({
                 "context": context, "videoId": video_id,
                 "contentCheckOk": true, "racyCheckOk": true
@@ -3073,23 +3257,13 @@ pub fn try_resolve_youtube_innertube(
                 return None;
             }
             let buf = read_bounded_response(response)?;
-            let parsed = if is_stale() {
+            if is_stale() {
                 None
             } else {
                 parse_innertube_player_stream(&buf, user_agent)
-            };
-            drop(buf);
-            parsed
-        })();
-        crate::types::trim_allocator();
-        if is_stale() {
-            return None;
-        }
-        if parsed.is_some() {
-            return parsed;
-        }
-    }
-    None
+            }
+        },
+    )
 }
 
 pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
@@ -3352,6 +3526,177 @@ pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_prefers_last_successful_original_index() {
+        assert_eq!(yt_player_client_order(0), [0, 1, 2]);
+        assert_eq!(yt_player_client_order(1), [1, 0, 2]);
+        assert_eq!(yt_player_client_order(2), [2, 0, 1]);
+        assert_eq!(yt_player_client_order(99), [0, 1, 2]);
+
+        let previous = LAST_WORKING_YT_CLIENT.swap(2, Ordering::Relaxed);
+        let mut attempts = Vec::new();
+        let stream = try_yt_player_clients(
+            || false,
+            |idx| {
+                attempts.push(idx);
+                (idx == 0).then(ResolvedStream::default)
+            },
+        );
+        assert!(stream.is_some());
+        assert_eq!(attempts, [2, 0]);
+        assert_eq!(LAST_WORKING_YT_CLIENT.load(Ordering::Relaxed), 0);
+        assert!(
+            try_yt_player_clients(|| false, |idx| (idx == 1).then(ResolvedStream::default))
+                .is_some()
+        );
+        assert!(try_resolve_youtube_innertube("invalid", None).is_none());
+        attempts.clear();
+        assert!(try_yt_player_clients(
+            || false,
+            |idx| {
+                attempts.push(idx);
+                None
+            }
+        )
+        .is_none());
+        assert_eq!(attempts, [1, 0, 2]);
+        assert_eq!(LAST_WORKING_YT_CLIENT.swap(previous, Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn soundcloud_disk_cache_roundtrip() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fly-sc-{}-{nonce}", std::process::id()));
+        let path = dir.join("sc_client_id");
+        assert_eq!(load_soundcloud_client_id_from(&path), None);
+        save_soundcloud_client_id_to(&path, "Abc12345");
+        assert_eq!(load_soundcloud_client_id_from(&path), Some("Abc12345".into()));
+        let long = "Z".repeat(64);
+        save_soundcloud_client_id_to(&path, &long);
+        assert_eq!(load_soundcloud_client_id_from(&path), Some(long));
+        std::fs::write(&path, "  Abc12345\n").unwrap();
+        assert_eq!(load_soundcloud_client_id_from(&path), Some("Abc12345".into()));
+        for bad in ["", "1234567", "abc_defg", "12345678é", &"x".repeat(65)] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(load_soundcloud_client_id_from(&path), None);
+        }
+        clear_soundcloud_client_id_at(&path);
+        assert!(!path.exists());
+        clear_soundcloud_client_id_at(&path);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn soundcloud_cache_path_respects_nonempty_xdg_cache_home() {
+        const EXPECTED: &str = "FLY_TEST_SC_CACHE_BASE";
+        if let Some(base) = std::env::var_os(EXPECTED) {
+            assert_eq!(
+                default_soundcloud_client_id_path(),
+                PathBuf::from(base).join("flyplayer/sc_client_id")
+            );
+            return;
+        }
+        for (xdg, expected) in [("/custom", "/custom"), ("", "/home/flying/.cache")] {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap()])
+                .env(EXPECTED, expected)
+                .env("XDG_CACHE_HOME", xdg)
+                .env("HOME", "/home/flying")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    #[test]
+    fn radio_seed_prefers_youtube_track_id_then_url() {
+        let mut track = Track {
+            source: "YouTube".into(),
+            id: "abcDEF_1234".into(),
+            url: "https://youtu.be/xyzXYZ_5678".into(),
+            ..Track::default()
+        };
+        assert_eq!(
+            extract_youtube_video_id_from_track(&track),
+            Some(track.id.clone())
+        );
+        track.source = "Local".into();
+        assert_eq!(
+            extract_youtube_video_id_from_track(&track).as_deref(),
+            Some("xyzXYZ_5678")
+        );
+        track.url = "/music/local.mp3".into();
+        assert_eq!(extract_youtube_video_id_from_track(&track), None);
+        assert!(fetch_radio_tracks("bad", &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn radio_filters_before_limiting_and_preserves_renderer_metadata() {
+        let bytes = br#"{"contents":{"twoColumnWatchNextResults":{
+            "playlist":{"playlist":{"contents":[
+                {"playlistPanelVideoRenderer":{"videoId":"seed0000001","title":{"simpleText":"Seed"}}},
+                {"playlistPanelVideoRenderer":{"videoId":"past0000001","title":{"simpleText":"Played"}}},
+                {"playlistPanelVideoRenderer":{
+                    "videoId":"song0000001","title":{"runs":[{"text":"First"}]},
+                    "shortBylineText":{"runs":[{"text":"DJ","navigationEndpoint":{
+                        "browseEndpoint":{"browseId":"UCdj","canonicalBaseUrl":"/@dj"}
+                    }}]},"lengthText":{"simpleText":"2:30"}
+                }}
+            ]}},
+            "secondaryResults":{"watchNextSecondaryResultsRenderer":{"results":[
+                {"compactVideoRenderer":{"videoId":"song0000001","title":{"simpleText":"Duplicate"}}},
+                {"compactVideoRenderer":{"videoId":"short","title":{"simpleText":"Invalid"}}},
+                {"compactVideoRenderer":{"videoId":"soon0000001","title":{"simpleText":"Soon"},"upcomingEventData":{}}},
+                {"compactVideoRenderer":{"videoId":"song0000002","title":{"simpleText":"Second"},
+                    "longBylineText":{"simpleText":"Band"},"lengthText":{"simpleText":"3:05"}}},
+                {"lockupViewModel":{"contentId":"soon0000002","upcomingEventData":{},
+                    "metadata":{"lockupMetadataViewModel":{"title":{"content":"Future"}}}}},
+                {"lockupViewModel":{"contentId":"song0000003",
+                    "metadata":{"lockupMetadataViewModel":{"title":{"content":"Third"}}},
+                    "contentImage":{"thumbnailViewModel":{"image":{"sources":[{"url":"https://img.test/custom"}]}}}}}
+            ]}}
+        }}}"#;
+        let played = HashSet::from(["past0000001".to_string()]);
+        let parse = |max| parse_innertube_next_tracks(bytes, "seed0000001", &played, max);
+        assert!(parse(0).is_empty());
+        assert_eq!(parse(2).len(), 2);
+        let tracks = parse(PAGE_SIZE);
+        assert_eq!(tracks.len(), 3);
+        for (i, track) in tracks.iter().enumerate() {
+            let id = format!("song{:07}", i + 1);
+            assert_eq!(track.id, id);
+            assert_eq!(track.source, "youtube");
+            assert_eq!(track.url, format!("https://www.youtube.com/watch?v={id}"));
+            assert_eq!(
+                track.art_url,
+                format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+            );
+        }
+        assert_eq!(tracks[0].title, "First");
+        assert_eq!(tracks[0].artist, "DJ");
+        assert_eq!(tracks[0].duration, 150);
+        assert_eq!(tracks[0].channel_id.as_deref(), Some("UCdj"));
+        assert_eq!(
+            tracks[0].channel_url.as_deref(),
+            Some("https://www.youtube.com/@dj")
+        );
+        assert_eq!(tracks[1].artist, "Band");
+        assert_eq!(tracks[1].duration, 185);
+        assert_eq!(tracks[2].title, "Third");
+        assert!(parse_innertube_next_tracks(b"{", "", &played, 1).is_empty());
+        let deep = format!(
+            "{}{}{}",
+            "[".repeat(33),
+            std::str::from_utf8(bytes).unwrap(),
+            "]".repeat(33)
+        );
+        assert!(parse_innertube_next_tracks(deep.as_bytes(), "", &played, 1).is_empty());
+    }
 
     #[test]
     fn extracts_youtube_video_ids() {

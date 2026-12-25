@@ -11,6 +11,7 @@ mod download;
 // Both platform parsers are compiled, but only one is used on each OS.
 #[allow(dead_code)]
 mod fonts;
+mod jam;
 mod local;
 mod local_tag_write;
 mod local_tags;

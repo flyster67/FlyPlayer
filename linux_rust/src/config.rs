@@ -208,6 +208,9 @@ pub struct AppConfig {
     pub discord_rpc_icon_key: String,
     pub local_folders: Vec<String>,
     pub slider_center_out: bool,
+    pub loudness_norm: bool,
+    pub radio_autoplay: bool,
+    pub jam_relay_url: String,
 }
 
 impl Default for AppConfig {
@@ -236,6 +239,9 @@ impl Default for AppConfig {
             discord_rpc_icon_key: "flyplayer_icon".into(),
             local_folders: Vec::new(),
             slider_center_out: false,
+            loudness_norm: false,
+            radio_autoplay: false,
+            jam_relay_url: String::new(),
         }
     }
 }
@@ -302,7 +308,14 @@ impl AppConfig {
              local_folders = {}\n\
              \n\
              # FluidSlider fill style: false = classic left-to-right, true = center-out\n\
-             slider_center_out = {}\n",
+             slider_center_out = {}\n\
+             \n\
+             # Normalize loudness across tracks\n\
+             loudness_norm = {}\n\
+             # Continue with radio when the queue ends\n\
+             radio_autoplay = {}\n\
+             # Jam relay URL (optional)\n\
+             jam_relay_url = {}\n",
             config.opacity,
             config.background_mode.as_str(),
             config.wallpaper_path,
@@ -326,6 +339,9 @@ impl AppConfig {
             config.local_folders.first().map(String::as_str).unwrap_or(""),
             config.local_folders.join("|"),
             config.slider_center_out,
+            config.loudness_norm,
+            config.radio_autoplay,
+            config.jam_relay_url,
         );
 
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -346,6 +362,7 @@ impl AppConfig {
         self.accent_hex = normalize_hex_color(&self.accent_hex, ice.accent_hex);
         self.font_family = self.font_family.trim().to_string();
         self.display_name = self.display_name.trim().replace(['\r', '\n'], " ");
+        self.jam_relay_url = self.jam_relay_url.trim().replace(['\r', '\n'], "");
         self.opacity = if self.opacity.is_finite() {
             self.opacity.clamp(0.0, 1.0)
         } else {
@@ -695,6 +712,17 @@ fn load_from(path: &Path) -> io::Result<AppConfig> {
                     config.slider_center_out = v;
                 }
             }
+            "loudness_norm" => {
+                if let Ok(v) = value.parse() {
+                    config.loudness_norm = v;
+                }
+            }
+            "radio_autoplay" => {
+                if let Ok(v) = value.parse() {
+                    config.radio_autoplay = v;
+                }
+            }
+            "jam_relay_url" => config.jam_relay_url = value.into(),
             _ => {}
         }
     }
@@ -742,6 +770,44 @@ mod tests {
         let dir = env::temp_dir().join(format!("flyplayer-config-{name}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn v160_config_keys_defaults_and_backward_compat() {
+        let dir = temp_dir("v160-defaults");
+        let path = dir.join("config.config");
+        for text in ["", "opacity = 0.4\nslider_center_out = true\n"] {
+            fs::write(&path, text).unwrap();
+            let config = load_from(&path).unwrap();
+            assert!(!config.loudness_norm);
+            assert!(!config.radio_autoplay);
+            assert!(config.jam_relay_url.is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v160_config_keys_roundtrip_and_clamp() {
+        let dir = temp_dir("v160-roundtrip");
+        let path = dir.join("config.config");
+        let mut config = AppConfig {
+            loudness_norm: true,
+            radio_autoplay: true,
+            jam_relay_url: "  https://relay.\r\nexample  ".into(),
+            ..AppConfig::default()
+        };
+        config.save(&path).unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert!(loaded.loudness_norm);
+        assert!(loaded.radio_autoplay);
+        assert_eq!(loaded.jam_relay_url, "https://relay.example");
+
+        config.jam_relay_url = " \t\r\n ".into();
+        config.clamp();
+        assert!(config.jam_relay_url.is_empty());
+        config.save(&path).unwrap();
+        assert_eq!(load_from(&path).unwrap(), config);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
