@@ -555,11 +555,14 @@ object Online {
         }
         if (collection == null) return emptyList<Track>() to false
         val tracks = mutableListOf<Track>()
+        val seenIds = HashSet<String>()
         for (i in 0 until collection.length()) {
             val item = collection.optJSONObject(i) ?: continue
             val track = parseSoundCloudTrackObject(item) ?: continue
-            tracks.add(track)
-            if (tracks.size >= maxTracks) break
+            if (seenIds.add(track.id)) {
+                tracks.add(track)
+                if (tracks.size >= maxTracks) break
+            }
         }
         val hasMore = hasNextHref || collection.length() >= maxTracks
         return tracks to hasMore
@@ -626,9 +629,8 @@ object Online {
         if (node == null || depth > 24 || out.size >= maxTracks) return
         when (node) {
             is JSONObject -> {
-                val videoObj = node.optJSONObject("richItemRenderer")
-                    ?.optJSONObject("content")
-                    ?.optJSONObject("videoRenderer")
+                val richContent = node.optJSONObject("richItemRenderer")?.optJSONObject("content")
+                val videoObj = richContent?.optJSONObject("videoRenderer")
                     ?: node.optJSONObject("gridVideoRenderer")
                     ?: node.optJSONObject("videoRenderer")
                     ?: node.optJSONObject("playlistVideoRenderer")
@@ -636,7 +638,15 @@ object Online {
                     val track = parseVideoRenderer(videoObj, fallbackArtist, fallbackChannelId, fallbackChannelUrl)
                     if (track != null && seenIds.add(track.id)) {
                         out.add(track)
-                        if (out.size >= maxTracks) return
+                    }
+                    return
+                }
+                val lockupObj = richContent?.optJSONObject("lockupViewModel")
+                    ?: node.optJSONObject("lockupViewModel")
+                if (lockupObj != null) {
+                    val track = parseLockupViewModel(lockupObj, fallbackArtist, fallbackChannelId, fallbackChannelUrl)
+                    if (track != null && seenIds.add(track.id)) {
+                        out.add(track)
                     }
                     return
                 }
@@ -844,28 +854,104 @@ object Online {
         )
     }
 
+    private fun parseLockupViewModel(
+        lockup: JSONObject,
+        fallbackArtist: String,
+        fallbackChannelId: String?,
+        fallbackChannelUrl: String?,
+    ): Track? {
+        val contentType = lockup.optString("contentType").trim()
+        if (contentType.isNotEmpty() && contentType != "LOCKUP_CONTENT_TYPE_VIDEO") return null
+        val videoId = lockup.optString("contentId").trim().ifEmpty {
+            lockup.optJSONObject("rendererContext")
+                ?.optJSONObject("commandContext")
+                ?.optJSONObject("onTap")
+                ?.optJSONObject("innertubeCommand")
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId")
+                ?.trim()
+                .orEmpty()
+        }
+        if (videoId.isBlank()) return null
+        val titleObj = lockup.optJSONObject("metadata")
+            ?.optJSONObject("lockupMetadataViewModel")
+            ?.optJSONObject("title")
+        val title = titleObj?.optString("content")?.trim()?.ifEmpty { null }
+            ?: readInnertubeText(titleObj).orEmpty()
+        if (title.isBlank()) return null
+        val thumbVm = lockup.optJSONObject("contentImage")?.optJSONObject("thumbnailViewModel")
+        val artUrl = pickInnertubeThumb(thumbVm?.optJSONObject("image")?.optJSONArray("sources"))
+        val durationSec = extractLockupDurationSec(thumbVm?.optJSONArray("overlays"))
+            .takeIf { it > 0 }
+            ?: extractLockupDurationSec(lockup.optJSONArray("overlays"))
+        val channelId = fallbackChannelId?.trim()?.ifEmpty { null }
+        val channelUrl = fallbackChannelUrl?.trim()?.takeIf { isHttpUrl(it) }
+            ?: channelId?.let { "https://www.youtube.com/channel/$it" }
+        return Track(
+            id = videoId,
+            title = title,
+            artist = fallbackArtist,
+            url = "https://www.youtube.com/watch?v=$videoId",
+            artUrl = artUrl,
+            durationSec = durationSec,
+            source = Track.SOURCE_YOUTUBE,
+            channelId = channelId,
+            channelUrl = channelUrl,
+        )
+    }
+
+    private fun extractLockupDurationSec(overlays: JSONArray?): Int {
+        if (overlays == null) return 0
+        for (i in 0 until overlays.length()) {
+            val badges = overlays.optJSONObject(i)
+                ?.optJSONObject("thumbnailBottomOverlayViewModel")
+                ?.optJSONArray("badges") ?: continue
+            for (j in 0 until badges.length()) {
+                val text = badges.optJSONObject(j)
+                    ?.optJSONObject("thumbnailBadgeViewModel")
+                    ?.optString("text")
+                val sec = parseDurationText(text)
+                if (sec > 0) return sec
+            }
+        }
+        return 0
+    }
+
     private fun extractInnertubeChannel(video: JSONObject): Pair<String?, String?> {
         val fields = listOf("ownerText", "longBylineText", "shortBylineText")
         var browseId: String? = null
         var channelUrl: String? = null
-        for (field in fields) {
-            val runs = video.optJSONObject(field)?.optJSONArray("runs") ?: continue
-            for (i in 0 until runs.length()) {
-                val browse = runs.optJSONObject(i)
-                    ?.optJSONObject("navigationEndpoint")
-                    ?.optJSONObject("browseEndpoint") ?: continue
-                if (browseId == null) {
-                    browseId = browse.optString("browseId").trim().ifEmpty { null }
-                }
-                if (channelUrl == null) {
-                    val canonical = browse.optString("canonicalBaseUrl").trim()
-                    channelUrl = when {
-                        canonical.startsWith("/") -> "https://www.youtube.com$canonical"
-                        isHttpUrl(canonical) -> canonical
-                        else -> null
+        fun readEndpoint(nav: JSONObject?) {
+            if (nav == null) return
+            val browse = nav.optJSONObject("browseEndpoint")
+            if (browseId == null) {
+                browseId = browse?.optString("browseId")?.trim()?.ifEmpty { null }
+            }
+            if (channelUrl == null) {
+                val rawUrl = browse?.optString("canonicalBaseUrl")?.trim().orEmpty()
+                    .ifEmpty {
+                        nav.optJSONObject("commandMetadata")
+                            ?.optJSONObject("webCommandMetadata")
+                            ?.optString("url")
+                            ?.trim()
+                            .orEmpty()
                     }
+                channelUrl = when {
+                    rawUrl.startsWith("/") -> "https://www.youtube.com$rawUrl"
+                    isHttpUrl(rawUrl) -> rawUrl
+                    else -> null
                 }
-                if (browseId != null && channelUrl != null) break
+            }
+        }
+        for (field in fields) {
+            val obj = video.optJSONObject(field) ?: continue
+            readEndpoint(obj.optJSONObject("navigationEndpoint"))
+            val runs = obj.optJSONArray("runs")
+            if (runs != null) {
+                for (i in 0 until runs.length()) {
+                    readEndpoint(runs.optJSONObject(i)?.optJSONObject("navigationEndpoint"))
+                    if (browseId != null && channelUrl != null) break
+                }
             }
             if (browseId != null && channelUrl != null) break
         }
