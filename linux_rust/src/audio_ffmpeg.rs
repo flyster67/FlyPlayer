@@ -24,6 +24,7 @@ pub struct StreamHeaders {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub container_fmt: Option<String>,
+    pub loudness_norm: bool,
 }
 
 fn sanitize_container_fmt(fmt: &str) -> Option<&str> {
@@ -219,18 +220,25 @@ pub fn build_ffmpeg_args_with_headers(
     if let Some(fmt) = container_fmt {
         args.extend(["-f".into(), fmt.into()]);
     }
-    args.extend(
-        ["-i", input, "-vn", "-sn", "-dn", "-f", "f32le", "-ac"]
-            .into_iter()
-            .map(String::from),
-    );
+    args.extend(["-i".into(), input.into()]);
+    append_pcm_output(&mut args, headers.is_some_and(|h| h.loudness_norm));
+    args
+}
+
+fn append_pcm_output(args: &mut Vec<String>, loudness_norm: bool) {
+    args.extend(["-vn", "-sn", "-dn"].map(String::from));
+    if loudness_norm {
+        args.extend(["-af".into(), "dynaudnorm=f=150:g=15".into()]);
+    }
     args.extend([
+        "-f".into(),
+        "f32le".into(),
+        "-ac".into(),
         FFMPEG_CHANNELS.to_string(),
         "-ar".into(),
         FFMPEG_SAMPLE_RATE.to_string(),
         "pipe:1".into(),
     ]);
-    args
 }
 
 pub fn build_ytdlp_pipe_args(webpage_url: &str) -> Vec<String> {
@@ -249,7 +257,12 @@ pub fn build_ytdlp_pipe_args(webpage_url: &str) -> Vec<String> {
     .collect()
 }
 
+#[allow(dead_code)]
 pub fn build_piped_ffmpeg_args(start_sec: f64) -> Vec<String> {
+    build_piped_ffmpeg_args_with_loudness(start_sec, false)
+}
+
+pub fn build_piped_ffmpeg_args_with_loudness(start_sec: f64, loudness_norm: bool) -> Vec<String> {
     let mut args: Vec<String> = [
         "-nostdin",
         "-hide_banner",
@@ -270,13 +283,7 @@ pub fn build_piped_ffmpeg_args(start_sec: f64) -> Vec<String> {
     if start_sec > 0.0 {
         args.extend(["-ss".into(), format!("{start_sec:.3}")]);
     }
-    args.extend(
-        [
-            "-vn", "-sn", "-dn", "-f", "f32le", "-ac", "2", "-ar", "48000", "pipe:1",
-        ]
-        .into_iter()
-        .map(String::from),
-    );
+    append_pcm_output(&mut args, loudness_norm);
     args
 }
 
@@ -681,9 +688,36 @@ impl FfmpegPcmStream {
         Self::spawn_reader(child, None, push_pcm, on_ready, on_eof, on_error)
     }
 
+    #[allow(dead_code)]
     pub fn spawn_ytdlp_piped_ffmpeg<FPush, FReady, FEof, FErr>(
         webpage_url: String,
         start_sec: f64,
+        push_pcm: FPush,
+        on_ready: FReady,
+        on_eof: FEof,
+        on_error: FErr,
+    ) -> Result<Self, String>
+    where
+        FPush: FnMut(&[f32]) -> usize + Send + 'static,
+        FReady: FnOnce() + Send + 'static,
+        FEof: FnOnce() + Send + 'static,
+        FErr: FnOnce(StreamError) + Send + 'static,
+    {
+        Self::spawn_ytdlp_piped_ffmpeg_with_loudness(
+            webpage_url,
+            start_sec,
+            false,
+            push_pcm,
+            on_ready,
+            on_eof,
+            on_error,
+        )
+    }
+
+    pub fn spawn_ytdlp_piped_ffmpeg_with_loudness<FPush, FReady, FEof, FErr>(
+        webpage_url: String,
+        start_sec: f64,
+        loudness_norm: bool,
         push_pcm: FPush,
         on_ready: FReady,
         on_eof: FEof,
@@ -719,7 +753,10 @@ impl FfmpegPcmStream {
             let mut command = Command::new(&bin);
             hide_window(&mut command);
             command
-                .args(build_piped_ffmpeg_args(start_sec))
+                .args(build_piped_ffmpeg_args_with_loudness(
+                    start_sec,
+                    loudness_norm,
+                ))
                 .stdin(Stdio::from(ytdlp_stdout))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1082,11 +1119,39 @@ mod tests {
     }
 
     #[test]
+    fn loudness_filter_is_optional_for_local_and_http_inputs() {
+        for input in ["song.wav", "https://cdn.test/song"] {
+            let mut headers = StreamHeaders::default();
+            let args = build_ffmpeg_args_with_headers(input, 0.0, Some(&headers));
+            assert_eq!(args, build_ffmpeg_args(input, 0.0));
+            assert!(!args.iter().any(|arg| arg == "-af"));
+
+            headers.loudness_norm = true;
+            let args = build_ffmpeg_args_with_headers(input, 0.0, Some(&headers));
+            assert!(args
+                .windows(4)
+                .any(|w| w == ["-af", "dynaudnorm=f=150:g=15", "-f", "f32le"]));
+        }
+    }
+
+    #[test]
+    fn loudness_filter_is_optional_for_piped_input() {
+        let args = build_piped_ffmpeg_args_with_loudness(0.0, false);
+        assert_eq!(args, build_piped_ffmpeg_args(0.0));
+        assert!(!args.iter().any(|arg| arg == "-af"));
+        let args = build_piped_ffmpeg_args_with_loudness(0.0, true);
+        assert!(args
+            .windows(4)
+            .any(|w| w == ["-af", "dynaudnorm=f=150:g=15", "-f", "f32le"]));
+    }
+
+    #[test]
     fn http_headers_and_low_latency_options_precede_input() {
         let headers = StreamHeaders {
             user_agent: Some("FlyPlayer/1.0".into()),
             referer: Some("https://example.test/watch".into()),
             container_fmt: Some("matroska".into()),
+            ..Default::default()
         };
         let input = "https://cdn.test/song";
         let args = build_ffmpeg_args_with_headers(input, 12.34567, Some(&headers));
@@ -1134,6 +1199,7 @@ mod tests {
             user_agent: Some(" \tFly\rPlayer\n/1.0\r\n ".into()),
             referer: Some(" \r\nhttps://example.test/\r\nwatch\n ".into()),
             container_fmt: Some(" mp4 ".into()),
+            ..Default::default()
         };
         let args = build_ffmpeg_args_with_headers(input, 0.0, Some(&headers));
         let ua = args.iter().position(|arg| arg == "-user_agent").unwrap();
@@ -1148,6 +1214,7 @@ mod tests {
                 user_agent: Some(" \r\n\t".into()),
                 referer: Some("\n \r\n".into()),
                 container_fmt: Some("   ".into()),
+                ..Default::default()
             },
         ] {
             assert_eq!(

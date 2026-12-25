@@ -546,7 +546,7 @@ component TrackRow inherits Rectangle {
                     accessible-role: button;
                     accessible-label: "Move up";
                     clicked => { root.move-up-clicked(); }
-                    Text { text: "↑"; color: parent.has-hover && root.can-move-up ? Theme.accent-color : Theme.border-color.with-alpha(root.can-move-up ? 0.85 : 0.25); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                    Path { width: 12px; height: 12px; viewbox-width: 16; viewbox-height: 16; commands: "M7 15V5L3 9 2 8 8 1 14 8 13 9 9 5V15Z"; fill: parent.has-hover && root.can-move-up ? Theme.accent-color : Theme.border-color.with-alpha(root.can-move-up ? 0.85 : 0.25); }
                 }
                 TouchArea {
                     height: 19px;
@@ -555,7 +555,7 @@ component TrackRow inherits Rectangle {
                     accessible-role: button;
                     accessible-label: "Move down";
                     clicked => { root.move-down-clicked(); }
-                    Text { text: "↓"; color: parent.has-hover && root.can-move-down ? Theme.accent-color : Theme.border-color.with-alpha(root.can-move-down ? 0.85 : 0.25); font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                    Path { width: 12px; height: 12px; viewbox-width: 16; viewbox-height: 16; commands: "M7 1V11L3 7 2 8 8 15 14 8 13 7 9 11V1Z"; fill: parent.has-hover && root.can-move-down ? Theme.accent-color : Theme.border-color.with-alpha(root.can-move-down ? 0.85 : 0.25); }
                 }
             }
 
@@ -687,6 +687,36 @@ component ColorHexRow inherits HorizontalLayout {
     }
 }
 
+component JamInput inherits Rectangle {
+    in-out property <string> value;
+    in property <string> placeholder;
+    callback accepted();
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    clip: true;
+    background: Theme.border-color.with-alpha(0.08);
+    border-width: 1px;
+    border-color: field.has-focus ? Theme.accent-color.with-alpha(0.7) : Theme.border-color.with-alpha(0.16);
+    if root.value == "" : Text {
+        x: 8px; width: parent.width - 16px;
+        text: root.placeholder;
+        color: Theme.border-color.with-alpha(0.42);
+        font-size: 12px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    field := TextInput {
+        x: 8px; width: parent.width - 16px; height: parent.height;
+        text <=> root.value;
+        accessible-label: root.placeholder;
+        color: #FFFFFF;
+        font-size: 12px;
+        vertical-alignment: center;
+        single-line: true;
+        accepted => { root.accepted(); }
+    }
+}
+
 export component AppWindow inherits Window {
     default-font-family: Theme.font-family;
     title: "FlyPlayer";
@@ -710,6 +740,10 @@ export component AppWindow inherits Window {
     in-out property <[HomeTrackItem]> home-top-tracks: [];
     in-out property <[HomePlaylistItem]> home-playlists: [];
     in-out property <[HomeTrackItem]> home-recent-tracks: [];
+    in-out property <bool> has-saved-session: false;
+    in-out property <string> saved-session-title: "";
+    in-out property <string> saved-session-artist: "";
+    in-out property <string> saved-session-pos-str: "0:00";
     in-out property <int> active-source: 0; // 0:YT, 1:SC, 2:Local, 3:Fav, 4:Playlists
     in-out property <string> search-query: "";
     in-out property <bool> search-is-rtl: false;
@@ -814,12 +848,26 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-discord-rpc-show-song: true;
     in-out property <string> cfg-discord-client-id: "";
     in-out property <int> cfg-discord-rpc-status: 0;
+    in-out property <bool> cfg-loudness-norm: false;
+    in-out property <bool> cfg-radio-autoplay: false;
+    in-out property <string> cfg-jam-relay-url: "";
     in-out property <bool> cfg-slider-center-out: false;
     in-out property <[string]> cfg-local-folders: [];
     in-out property <string> updater-current-version: "v1.0.8";
     in-out property <string> updater-status-text: "";
     in-out property <bool> updater-checking: false;
     in-out property <bool> updater-has-update: false;
+
+    in-out property <bool> show-jam-modal: false;
+    in-out property <int> jam-role: 0; // 0: Idle, 1: Host, 2: Guest
+    in-out property <string> jam-room-code: "";
+    in-out property <string> jam-join-input: "";
+    in-out property <string> jam-status-text: "Not connected";
+    in-out property <bool> jam-status-is-error: false;
+
+    in-out property <bool> show-sleep-popover: false;
+    in-out property <int> sleep-mode: 0; // 0: Off, 1: 15m, 2: 30m, 3: 60m, 4: End of Track
+    in-out property <string> sleep-remaining-text: "";
 
     // Listening stats modal state
     in-out property <bool> show-stats-modal: false;
@@ -853,6 +901,7 @@ export component AppWindow inherits Window {
     callback source-selected(int);
     callback select-home-tab();
     callback home-resume();
+    callback dismiss-saved-session();
     callback home-shuffle-favorites();
     callback home-open-wrapped();
     callback home-play-top(int);
@@ -890,6 +939,16 @@ export component AppWindow inherits Window {
     callback open-stats-modal();
     callback close-stats-modal();
     callback reset-stats();
+    callback open-jam-modal();
+    callback close-jam-modal();
+    callback jam-host();
+    callback jam-join(string);
+    callback jam-leave();
+    callback jam-copy-code();
+    callback jam-copy-invite();
+    callback toggle-sleep-popover();
+    callback close-sleep-popover();
+    callback set-sleep-mode(int);
     callback open-tag-editor(int);
     callback tag-editor-choose-cover();
     callback save-tag-editor();
@@ -992,7 +1051,8 @@ export component AppWindow inherits Window {
         || root.show-share-modal || root.show-settings-modal || root.show-tiktok-modal
         || root.show-delete-modal || root.show-spotify-done-modal
         || root.show-queue-overlay || root.show-lyrics-drawer || root.show-artist-view
-        || root.show-stats-modal || root.show-tag-editor-modal;
+        || root.show-stats-modal || root.show-tag-editor-modal
+        || root.show-jam-modal || root.show-sleep-popover;
 
     forward-focus: key-handler;
 
@@ -1034,6 +1094,8 @@ export component AppWindow inherits Window {
                 if (root.show-stats-modal) {
                     root.close-stats-modal();
                 }
+                if (root.show-jam-modal) { root.close-jam-modal(); }
+                if (root.show-sleep-popover) { root.close-sleep-popover(); }
                 if (root.show-tag-editor-modal && !root.tag-editor-saving) {
                     root.close-tag-editor();
                 }
@@ -1184,9 +1246,11 @@ export component AppWindow inherits Window {
                                 { name: "Playlists", icon: "M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z" },
                             ] : Rectangle {
                                 private property <bool> selected: root.active-tab != "home" && root.active-source == idx;
-                                private property <bool> narrow: root.width < 940px && (root.start-on-home || root.active-source == 2);
+                                private property <bool> local-tab: root.active-tab != "home" && root.active-source == 2;
+                                private property <bool> narrow: root.width < (local-tab ? 1020px : 940px);
                                 height: Theme.compact-density ? 28px : 32px;
-                                min-width: narrow ? (root.start-on-home ? 62px : 76px) : 88px;
+                                min-width: !narrow ? 88px : local-tab && root.width < 880px
+                                    ? (root.start-on-home ? 52px : 64px) : (root.start-on-home ? 62px : 76px);
                                 border-radius: 10px;
                                 background: selected ? Theme.border-color.with-alpha(0.16)
                                           : tab-touch.has-hover ? Theme.border-color.with-alpha(0.08)
@@ -1243,7 +1307,7 @@ export component AppWindow inherits Window {
                     }
 
                     if root.active-tab != "home" && root.active-source == 2 : GlassButton {
-                        width: root.width < 940px ? 88px : 112px;
+                        width: root.width < 1020px ? 88px : 112px;
                         height: 32px;
                         clicked => { root.browse-local(); }
                         Text {
@@ -1292,6 +1356,40 @@ export component AppWindow inherits Window {
                                 viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
                                 fill: root.show-stats-modal ? Theme.accent-color : Theme.border-color.with-alpha(0.8);
                                 commands: "M4 18h4V10H4v8zm6 0h4V4h-4v14zm6 0h4v-6h-4v6z";
+                            }
+                        }
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            active: root.show-jam-modal || root.jam-role != 0;
+                            accessible-label: "Jam session";
+                            clicked => { root.open-jam-modal(); }
+                            Path {
+                                width: 17px; height: 17px;
+                                viewbox-width: 24; viewbox-height: 24;
+                                stroke: parent.active ? Theme.accent-color : Theme.border-color.with-alpha(0.8);
+                                stroke-width: 1.7px;
+                                fill: transparent;
+                                commands: "M8 11L15 6M8 13L15 18M9 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0M21 5a3 3 0 1 1-6 0a3 3 0 1 1 6 0M21 19a3 3 0 1 1-6 0a3 3 0 1 1 6 0";
+                            }
+                            if root.jam-role != 0 : Rectangle {
+                                x: 22px; y: 2px; width: 6px; height: 6px;
+                                border-radius: 3px; background: #4ADE80;
+                            }
+                        }
+                        GlassButton {
+                            width: 30px; height: 30px; border-radius: 9px;
+                            active: root.show-sleep-popover || root.sleep-mode != 0;
+                            accessible-label: "Sleep timer";
+                            clicked => { root.toggle-sleep-popover(); }
+                            Path {
+                                width: 17px; height: 17px;
+                                viewbox-width: 24; viewbox-height: 24;
+                                fill: parent.active ? Theme.accent-color : Theme.border-color.with-alpha(0.8);
+                                commands: "M10 2a10 10 0 1 0 12 12A9 9 0 0 1 10 2z";
+                            }
+                            if root.sleep-mode != 0 : Rectangle {
+                                x: 22px; y: 2px; width: 6px; height: 6px;
+                                border-radius: 3px; background: #FBBF24;
                             }
                         }
                         GlassButton {
@@ -1383,6 +1481,37 @@ export component AppWindow inherits Window {
                         Chip { width: 76px; label: "Resume"; active: true; clicked => { root.home-resume(); } }
                         Chip { width: 104px; label: "Shuffle Favs"; clicked => { root.home-shuffle-favorites(); } }
                         Chip { width: 82px; label: "Wrapped"; clicked => { root.home-open-wrapped(); } }
+                    }
+
+                    if root.has-saved-session : HomeCard {
+                        height: 42px;
+                        HorizontalLayout {
+                            padding: 7px;
+                            padding-left: 12px;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Resume: " + root.saved-session-title + (root.saved-session-artist == "" ? "" : " - " + root.saved-session-artist);
+                                color: #FFFFFF;
+                                font-size: 12px * Theme.font-scale;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: saved-pos.preferred-width + 18px;
+                                border-radius: 14px;
+                                background: Theme.accent-color.with-alpha(0.12);
+                                saved-pos := Text {
+                                    text: root.saved-session-pos-str;
+                                    color: Theme.accent-color;
+                                    font-size: 11px * Theme.font-scale;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Chip { width: 76px; label: "Resume"; active: true; clicked => { root.home-resume(); } }
+                            Chip { width: 66px; label: "Dismiss"; clicked => { root.dismiss-saved-session(); } }
+                        }
                     }
 
                     HorizontalLayout {
@@ -2544,12 +2673,11 @@ export component AppWindow inherits Window {
                                                     source: track.art;
                                                     image-fit: cover;
                                                 }
-                                                if !track.has-art : Text {
-                                                    text: "♪";
-                                                    color: Theme.border-color.with-alpha(0.5);
-                                                    font-size: 20px;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                                if !track.has-art : Path {
+                                                    width: 20px; height: 20px;
+                                                    viewbox-width: 24; viewbox-height: 24;
+                                                    commands: "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z";
+                                                    fill: Theme.border-color.with-alpha(0.5);
                                                 }
                                             }
                                             VerticalLayout {
@@ -2567,7 +2695,7 @@ export component AppWindow inherits Window {
                                                 accessible-role: button;
                                                 accessible-label: "Move up";
                                                 clicked => { root.up-next-move(idx, -1); }
-                                                Text { text: "↑"; color: parent.has-hover && idx > 0 ? Theme.accent-color : Theme.border-color.with-alpha(idx > 0 ? 0.85 : 0.25); font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                                                Path { width: 13px; height: 13px; viewbox-width: 16; viewbox-height: 16; commands: "M7 15V5L3 9 2 8 8 1 14 8 13 9 9 5V15Z"; fill: parent.has-hover && idx > 0 ? Theme.accent-color : Theme.border-color.with-alpha(idx > 0 ? 0.85 : 0.25); }
                                             }
                                             TouchArea {
                                                 width: 24px; height: 24px;
@@ -2577,7 +2705,7 @@ export component AppWindow inherits Window {
                                                 accessible-role: button;
                                                 accessible-label: "Move down";
                                                 clicked => { root.up-next-move(idx, 1); }
-                                                Text { text: "↓"; color: parent.has-hover && idx < root.up-next-tracks.length - 1 ? Theme.accent-color : Theme.border-color.with-alpha(idx < root.up-next-tracks.length - 1 ? 0.85 : 0.25); font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                                                Path { width: 13px; height: 13px; viewbox-width: 16; viewbox-height: 16; commands: "M7 1V11L3 7 2 8 8 15 14 8 13 7 9 11V1Z"; fill: parent.has-hover && idx < root.up-next-tracks.length - 1 ? Theme.accent-color : Theme.border-color.with-alpha(idx < root.up-next-tracks.length - 1 ? 0.85 : 0.25); }
                                             }
                                             TouchArea {
                                                 width: 24px; height: 24px;
@@ -2586,7 +2714,7 @@ export component AppWindow inherits Window {
                                                 accessible-role: button;
                                                 accessible-label: "Remove from queue";
                                                 clicked => { root.up-next-remove(idx); }
-                                                Text { text: "×"; color: parent.has-hover ? #FB7185 : Theme.border-color.with-alpha(0.75); font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                                                Path { width: 10px; height: 10px; viewbox-width: 12; viewbox-height: 12; commands: "M1 1L11 11M1 11L11 1"; stroke-width: 1.5px; stroke: parent.has-hover ? #FB7185 : Theme.border-color.with-alpha(0.75); }
                                             }
                                         }
                                     }
@@ -2636,7 +2764,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             Text {
                                 horizontal-stretch: 1;
-                                text: root.lyrics-synced ? "Lyrics · Synced" : "Lyrics";
+                                text: root.lyrics-synced ? "Lyrics - Synced" : "Lyrics";
                                 color: #FFFFFF;
                                 font-size: 15px;
                                 font-weight: 700;
@@ -3365,7 +3493,7 @@ export component AppWindow inherits Window {
                                     HomeCard {
                                         width: 216px;
                                         Text {
-                                            text: "FlyPlayer — עברית 123";
+                                            text: "FlyPlayer - ABC 123";
                                             font-family: root.cfg-font-family;
                                             font-size: 14px * Theme.font-scale;
                                             color: Theme.accent-color;
@@ -3634,7 +3762,7 @@ export component AppWindow inherits Window {
                                                 y: (parent.height - self.height) / 2;
                                                 accessible-label: "Remove local folder";
                                                 clicked => { root.settings-remove-local-folder(idx); }
-                                                Text { text: "×"; color: #FB7185; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                                                Path { width: 10px; height: 10px; viewbox-width: 12; viewbox-height: 12; commands: "M1 1L11 11M1 11L11 1"; stroke-width: 1.5px; stroke: #FB7185; }
                                             }
                                         }
                                     }
@@ -3748,6 +3876,38 @@ export component AppWindow inherits Window {
                                                 single-line: true;
                                             }
                                         }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "Playback & Jam";
+                                        color: #FFFFFF;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                    CheckBox {
+                                        height: 24px;
+                                        text: "Loudness Normalization (FFmpeg)";
+                                        checked <=> root.cfg-loudness-norm;
+                                    }
+                                    CheckBox {
+                                        height: 24px;
+                                        text: "YouTube Radio Autoplay";
+                                        checked <=> root.cfg-radio-autoplay;
+                                    }
+                                    HorizontalLayout {
+                                        height: 28px;
+                                        spacing: 8px;
+                                        Text {
+                                            width: 96px;
+                                            text: "Jam Relay URL";
+                                            color: Theme.border-color.with-alpha(0.75);
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        JamInput { value <=> root.cfg-jam-relay-url; placeholder: "https://ntfy.sh"; }
                                     }
                                 }
 
@@ -4577,6 +4737,140 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+
+            if !root.mini-mode && root.show-jam-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.38);
+                TouchArea { clicked => { root.close-jam-modal(); } }
+
+                HomeCard {
+                    width: 420px;
+                    height: jam-body.preferred-height;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    background: Theme.card-color.with-alpha(max(Theme.opacity, 0.94));
+                    TouchArea {}
+                    jam-body := VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            height: 30px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Jam Session";
+                                color: #FFFFFF;
+                                font-size: 15px * Theme.font-scale;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Chip { width: 58px; label: "Close"; clicked => { root.close-jam-modal(); } }
+                        }
+                        Rectangle {
+                            private property <color> tint: root.jam-status-is-error ? #FB7185 : root.jam-role != 0 ? #4ADE80 : Theme.border-color;
+                            height: 26px;
+                            border-radius: 13px;
+                            background: tint.with-alpha(0.10);
+                            Text {
+                                x: 10px; width: parent.width - 20px;
+                                text: root.jam-status-text;
+                                color: parent.tint;
+                                font-size: 12px * Theme.font-scale;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        if root.jam-role == 0 : VerticalLayout {
+                            spacing: 8px;
+                            Chip { height: 34px; label: "Host a Jam"; active: true; clicked => { root.jam-host(); } }
+                            Text {
+                                text: "Join a Jam";
+                                color: #FFFFFF;
+                                font-size: 12px * Theme.font-scale;
+                                font-weight: 600;
+                            }
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 8px;
+                                JamInput {
+                                    value <=> root.jam-join-input;
+                                    placeholder: "Paste FPJAM code or link";
+                                    accepted => { root.jam-join(root.jam-join-input); }
+                                }
+                                Chip { width: 68px; label: "Join"; active: true; clicked => { root.jam-join(root.jam-join-input); } }
+                            }
+                        }
+                        if root.jam-role != 0 : VerticalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                height: 38px;
+                                border-radius: 9px;
+                                background: Theme.border-color.with-alpha(0.08);
+                                Text {
+                                    x: 10px; width: parent.width - 20px;
+                                    text: root.jam-room-code;
+                                    color: Theme.accent-color;
+                                    font-size: 14px * Theme.font-scale;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 8px;
+                                Chip { horizontal-stretch: 1; label: "Copy Code"; clicked => { root.jam-copy-code(); } }
+                                Chip { horizontal-stretch: 1; label: "Copy Invite Link"; clicked => { root.jam-copy-invite(); } }
+                            }
+                            Chip { height: 32px; label: "Leave Jam"; clicked => { root.jam-leave(); } }
+                        }
+                    }
+                }
+            }
+
+            if !root.mini-mode && root.show-sleep-popover : Rectangle {
+                width: 100%; height: 100%;
+                TouchArea { clicked => { root.close-sleep-popover(); } }
+                HomeCard {
+                    width: 220px;
+                    height: sleep-body.preferred-height;
+                    x: parent.width - self.width - (Theme.compact-density ? 10px : 16px);
+                    y: Theme.compact-density ? 50px : 62px;
+                    background: Theme.card-color.with-alpha(max(Theme.opacity, 0.96));
+                    TouchArea {}
+                    sleep-body := VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        Text {
+                            text: "Sleep Timer";
+                            color: #FFFFFF;
+                            font-size: 14px * Theme.font-scale;
+                            font-weight: 700;
+                        }
+                        if root.sleep-remaining-text != "" : Text {
+                            text: root.sleep-remaining-text;
+                            color: Theme.accent-color;
+                            font-size: 12px * Theme.font-scale;
+                            overflow: elide;
+                        }
+                        for option[idx] in ["Off", "15m", "30m", "60m", "End of Track"] : GlassButton {
+                            height: 30px;
+                            accessible-label: option;
+                            active: root.sleep-mode == idx;
+                            clicked => { root.set-sleep-mode(idx); }
+                            Text {
+                                text: option;
+                                color: parent.active ? Theme.accent-color : #FFFFFF;
+                                font-size: 12px * Theme.font-scale;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Compact mini pill shares the unified glass shell.
             if root.mini-mode : Rectangle {
                 width: 100%;

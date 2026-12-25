@@ -65,6 +65,50 @@ slint::include_modules!();
 const STREAM_URL_TTL_SECS: u64 = 2 * 3600;
 const ART_CACHE_MAX: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SleepMode {
+    Off,
+    Minutes15,
+    Minutes30,
+    Minutes60,
+    EndOfTrack,
+}
+
+impl SleepMode {
+    fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Minutes15,
+            2 => Self::Minutes30,
+            3 => Self::Minutes60,
+            4 => Self::EndOfTrack,
+            _ => Self::Off,
+        }
+    }
+
+    fn as_i32(self) -> i32 {
+        match self {
+            Self::Off => 0,
+            Self::Minutes15 => 1,
+            Self::Minutes30 => 2,
+            Self::Minutes60 => 3,
+            Self::EndOfTrack => 4,
+        }
+    }
+
+    fn duration_secs(self) -> Option<u64> {
+        match self {
+            Self::Minutes15 => Some(15 * 60),
+            Self::Minutes30 => Some(30 * 60),
+            Self::Minutes60 => Some(60 * 60),
+            Self::Off | Self::EndOfTrack => None,
+        }
+    }
+}
+
+const SLEEP_FADE_SECS: u64 = 3;
+const SLEEP_FADE_STEP_MS: u64 = 150;
+const SLEEP_FADE_STEPS: u8 = 20;
+
 struct AppState {
     config: AppConfig,
     watcher: ConfigWatcher,
@@ -82,6 +126,19 @@ struct AppState {
     tiktok_manager: Arc<tiktok::TiktokManager>,
     downloader: Arc<download::SaveToLocalManager>,
     prewarm: cache::PrewarmManager,
+    jam: jam::JamClient,
+    jam_suppress_publish: bool,
+    jam_pending_seek: Option<f64>,
+    saved_session: Option<cache::SavedSession>,
+    pending_resume_seek: Option<f64>,
+    sleep_mode: SleepMode,
+    sleep_deadline: Option<std::time::Instant>,
+    sleep_fade_active: bool,
+    sleep_pre_fade_vol: Option<i32>,
+    sleep_fade_step: u8,
+    radio_played_ids: HashSet<String>,
+    radio_fetching: bool,
+    prewarm_triggered_url: String,
     tiktok_ready_track: Option<Track>,
     spotify_cancel: Option<Arc<AtomicBool>>,
     track_model: Rc<VecModel<TrackItem>>,
@@ -137,6 +194,224 @@ fn format_plays_label(plays: u64) -> String {
         "1 play".to_string()
     } else {
         format!("{plays} plays")
+    }
+}
+
+fn sync_saved_session_to_ui(ui: &AppWindow, session: Option<&cache::SavedSession>) {
+    if let Some(session) = session {
+        ui.set_has_saved_session(true);
+        ui.set_saved_session_title(session.track.title.as_str().into());
+        ui.set_saved_session_artist(session.track.artist.as_str().into());
+        ui.set_saved_session_pos_str(format_duration(session.position_secs.max(0.0) as i32).into());
+    } else {
+        ui.set_has_saved_session(false);
+        ui.set_saved_session_title(SharedString::default());
+        ui.set_saved_session_artist(SharedString::default());
+        ui.set_saved_session_pos_str("0:00".into());
+    }
+}
+
+fn save_current_session(state: &AppState) {
+    if let Some(track) = state.current_track.as_ref() {
+        if !track.url.trim().is_empty() {
+            let _ = cache::save_session(track, state.audio.position);
+        }
+    }
+}
+
+fn format_sleep_remaining(deadline: Option<std::time::Instant>, mode: SleepMode) -> String {
+    match mode {
+        SleepMode::Off => String::new(),
+        SleepMode::EndOfTrack => "End of track".to_string(),
+        SleepMode::Minutes15 | SleepMode::Minutes30 | SleepMode::Minutes60 => {
+            let Some(deadline) = deadline else {
+                return String::new();
+            };
+            let rem = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs();
+            let mins = rem / 60;
+            let secs = rem % 60;
+            format!("{mins}:{secs:02} left")
+        }
+    }
+}
+
+fn restore_sleep_fade_volume(state: &mut AppState, ui: &AppWindow) {
+    if let Some(prev) = state.sleep_pre_fade_vol.take() {
+        state.audio.set_volume(prev);
+        ui.set_volume(prev as f32);
+    }
+    state.sleep_fade_active = false;
+    state.sleep_fade_step = 0;
+}
+
+fn jam_role_to_i32(role: jam::JamRole) -> i32 {
+    match role {
+        jam::JamRole::Idle => 0,
+        jam::JamRole::Host => 1,
+        jam::JamRole::Guest => 2,
+    }
+}
+
+fn build_jam_payload(state: &AppState) -> jam::JamPayload {
+    let (track_url, title, artist, source) = match state.current_track.as_ref() {
+        Some(t) => (t.url.clone(), t.title.clone(), t.artist.clone(), t.source.clone()),
+        None => (String::new(), String::new(), String::new(), String::new()),
+    };
+    let paused = state.current_track.is_none()
+        || !(state.audio.is_playing || state.audio.autoplay_on_load);
+    let host_name =
+        config::resolve_welcome_name(&state.config.display_name).unwrap_or_else(|| "Host".into());
+    jam::JamPayload {
+        track_url,
+        title,
+        artist,
+        source,
+        paused,
+        pos_secs: state.audio.position.max(0.0),
+        updated_at_ms: jam::now_unix_ms(),
+        host_name,
+    }
+}
+
+fn publish_jam_state(state: &AppState) {
+    if state.jam.role() == jam::JamRole::Host && !state.jam_suppress_publish {
+        state.jam.publish(build_jam_payload(state));
+    }
+}
+
+fn apply_guest_jam_state(state: &mut AppState, ui: &AppWindow, payload: jam::JamPayload) {
+    if state.jam.role() != jam::JamRole::Guest {
+        return;
+    }
+    let target_pos = jam::compute_target_position(&payload, jam::now_unix_ms());
+    let prev_suppress = state.jam_suppress_publish;
+    state.jam_suppress_publish = true;
+
+    if payload.track_url.trim().is_empty() {
+        if state.current_track.is_some()
+            && (state.audio.is_playing || state.audio.autoplay_on_load)
+        {
+            state.audio.set_paused(true);
+            ui.set_is_playing(false);
+            sync_external_media_state(state);
+        }
+        state.jam_suppress_publish = prev_suppress;
+        return;
+    }
+
+    let same_track = state
+        .current_track
+        .as_ref()
+        .is_some_and(|t| t.url == payload.track_url);
+
+    if !same_track {
+        let track = Track {
+            id: payload.track_url.clone(),
+            title: payload.title,
+            artist: payload.artist,
+            url: payload.track_url,
+            source: if payload.source.trim().is_empty() {
+                "Web".into()
+            } else {
+                payload.source
+            },
+            ..Default::default()
+        };
+        play_track(state, ui, track, None);
+        if target_pos > 0.5 {
+            state.jam_pending_seek = Some(target_pos);
+        }
+        if payload.paused {
+            state.audio.set_paused(true);
+            ui.set_is_playing(false);
+            sync_external_media_state(state);
+        }
+    } else {
+        let currently_playing = state.audio.is_playing || state.audio.autoplay_on_load;
+        if payload.paused && currently_playing {
+            state.audio.set_paused(true);
+            ui.set_is_playing(false);
+            sync_external_media_state(state);
+        } else if !payload.paused && !currently_playing {
+            state.audio.set_paused(false);
+            ui.set_is_playing(true);
+            sync_external_media_state(state);
+        }
+        if jam::should_nudge_seek(state.audio.position, target_pos) {
+            state.audio.seek_absolute(target_pos);
+            state.audio.position = target_pos;
+            update_playback_position(ui, target_pos);
+        }
+    }
+
+    state.jam_suppress_publish = prev_suppress;
+}
+
+fn make_jam_event_handler(
+    weak: slint::Weak<AppWindow>,
+) -> impl Fn(jam::JamEvent) + Send + Sync + 'static {
+    move |event: jam::JamEvent| {
+        let weak = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                match event {
+                    jam::JamEvent::Connected { code, role } => {
+                        ui.set_jam_role(jam_role_to_i32(role));
+                        ui.set_jam_room_code(code.as_str().into());
+                        ui.set_jam_status_text(
+                            match role {
+                                jam::JamRole::Host => "Hosting",
+                                jam::JamRole::Guest => "Connected",
+                                jam::JamRole::Idle => "Not connected",
+                            }
+                            .into(),
+                        );
+                        ui.set_jam_status_is_error(false);
+                    }
+                    jam::JamEvent::State(payload) => {
+                        apply_guest_jam_state(&mut s, &ui, payload);
+                    }
+                    jam::JamEvent::Status(msg) => {
+                        ui.set_jam_status_text(msg.into());
+                        ui.set_jam_status_is_error(false);
+                    }
+                    jam::JamEvent::Error(err) => {
+                        ui.set_jam_status_text(err.into());
+                        ui.set_jam_status_is_error(true);
+                    }
+                    jam::JamEvent::Left => {
+                        ui.set_jam_role(0);
+                        ui.set_jam_room_code(SharedString::default());
+                        ui.set_jam_status_text("Not connected".into());
+                        ui.set_jam_status_is_error(false);
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn start_jam_join(state: &mut AppState, ui: &AppWindow, input: &str) {
+    let relay = jam::normalize_relay_url(&state.config.jam_relay_url);
+    let handler = make_jam_event_handler(ui.as_weak());
+    match state.jam.join(input, &relay, handler) {
+        Ok(code) => {
+            ui.set_jam_role(jam_role_to_i32(jam::JamRole::Guest));
+            ui.set_jam_room_code(code.as_str().into());
+            ui.set_jam_join_input(SharedString::default());
+            ui.set_jam_status_text("Connecting...".into());
+            ui.set_jam_status_is_error(false);
+            set_status(ui, &format!("Joining Jam {code}..."), false);
+        }
+        Err(err) => {
+            ui.set_jam_status_text(err.as_str().into());
+            ui.set_jam_status_is_error(true);
+            set_status(ui, &err, true);
+        }
     }
 }
 
@@ -680,6 +955,9 @@ fn sync_settings_to_ui(ui: &AppWindow, cfg: &AppConfig) {
     ui.set_cfg_discord_rpc_show_song(cfg.discord_rpc_show_song);
     ui.set_cfg_discord_client_id(cfg.discord_client_id.as_str().into());
     ui.set_cfg_slider_center_out(cfg.slider_center_out);
+    ui.set_cfg_loudness_norm(cfg.loudness_norm);
+    ui.set_cfg_radio_autoplay(cfg.radio_autoplay);
+    ui.set_cfg_jam_relay_url(cfg.jam_relay_url.as_str().into());
 }
 
 fn clear_settings_fonts(state: &mut AppState, ui: &AppWindow) {
@@ -688,6 +966,7 @@ fn clear_settings_fonts(state: &mut AppState, ui: &AppWindow) {
 }
 
 fn apply_saved_settings(state: &mut AppState, ui: &AppWindow) {
+    state.audio.set_loudness_norm(state.config.loudness_norm);
     if !state.config.start_on_home && ui.get_active_tab() == "home" {
         ui.set_active_tab("library".into());
         clear_home_models(state, ui);
@@ -736,6 +1015,9 @@ fn read_settings_from_ui(ui: &AppWindow, config: &AppConfig) -> AppConfig {
         discord_rpc_show_song: ui.get_cfg_discord_rpc_show_song(),
         discord_client_id: ui.get_cfg_discord_client_id().trim().to_string(),
         slider_center_out: ui.get_cfg_slider_center_out(),
+        loudness_norm: ui.get_cfg_loudness_norm(),
+        radio_autoplay: ui.get_cfg_radio_autoplay(),
+        jam_relay_url: ui.get_cfg_jam_relay_url().trim().to_string(),
         ..config.clone()
     };
     cfg.clamp();
@@ -837,7 +1119,11 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
                 state.audio.toggle_play_pause();
                 ui.set_is_playing(state.audio.is_playing || state.audio.autoplay_on_load);
                 if state.audio.paused != paused {
+                    if state.audio.paused {
+                        save_current_session(state);
+                    }
                     sync_external_media_state(state);
+                    publish_jam_state(state);
                 }
             }
         }
@@ -850,6 +1136,7 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
                 state.audio.set_paused(false);
                 ui.set_is_playing(true);
                 sync_external_media_state(state);
+                publish_jam_state(state);
             }
         }
         remote::MediaCommand::Pause => {
@@ -858,7 +1145,9 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
             {
                 state.audio.set_paused(true);
                 ui.set_is_playing(false);
+                save_current_session(state);
                 sync_external_media_state(state);
+                publish_jam_state(state);
             }
         }
         remote::MediaCommand::Stop => {
@@ -871,6 +1160,7 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
             ui.set_position_sec(0.0);
             ui.set_position_str("0:00".into());
             sync_external_media_state(state);
+            publish_jam_state(state);
         }
         remote::MediaCommand::Next => {
             if let Some(next_track) = state.up_next.pop_front() {
@@ -890,6 +1180,10 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
             if let Some(idx) = state.shuffle.manual_prev(current, queue_len) {
                 play_track_at(state, ui, idx);
             }
+        }
+        remote::MediaCommand::JoinJam(code) => {
+            ui.set_show_jam_modal(true);
+            start_jam_join(state, ui, &code);
         }
     }
 }
@@ -1648,6 +1942,12 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
     }
     state.playing_index = idx;
     state.current_track = Some(track.clone());
+    state.prewarm_triggered_url.clear();
+    state.pending_resume_seek = None;
+    state.jam_pending_seek = None;
+    if let Some(vid) = search::extract_youtube_video_id_from_track(&track) {
+        state.radio_played_ids.insert(vid);
+    }
     if ui.get_active_tab() == "home" {
         for model in [ui.get_home_top_tracks(), ui.get_home_recent_tracks()] {
             for (i, mut row) in model.iter().enumerate() {
@@ -1726,6 +2026,7 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
     );
 
     sync_external_media_state(state);
+    publish_jam_state(state);
     schedule_next_prewarm(state);
     if ui.get_show_lyrics_drawer() {
         fetch_lyrics_for_current(state, ui);
@@ -2093,9 +2394,16 @@ fn main() {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 65_536);
     }
 
+    let mut startup_join_jam: Option<String> = None;
     match remote::parse_cli_args(std::env::args().skip(1)) {
         remote::CliAction::RunApp => {}
         remote::CliAction::Remote(req) => std::process::exit(remote::run_cli_remote(req)),
+        remote::CliAction::JoinJam(code) => {
+            if remote::try_send_join_jam(&code).is_ok() {
+                return;
+            }
+            startup_join_jam = Some(code);
+        }
         remote::CliAction::PrintHelp => {
             print!("{}", remote::help_text());
             return;
@@ -2114,11 +2422,13 @@ fn main() {
     let watcher = ConfigWatcher::new(config_path);
     let storage = Storage::new_default();
     let cache = TrackCache::load_default();
+    let saved_session = cache::load_session();
 
     let ui = AppWindow::new().expect("Failed to initialize Slint UI");
     let mut loaded_wallpaper_path = String::new();
     apply_theme(&ui, &config, None, &mut loaded_wallpaper_path);
     ui.set_active_tab(if config.start_on_home { "home" } else { "library" }.into());
+    sync_saved_session_to_ui(&ui, saved_session.as_ref());
 
     let weak_audio = ui.as_weak();
     let mut audio = AudioEngine::new(move || {
@@ -2138,6 +2448,13 @@ fn main() {
                                 is_playing,
                                 &stats::default_stats_path(),
                             );
+                            if is_playing
+                                && audio_engine::should_trigger_prewarm(pos, state.audio.duration)
+                                && state.prewarm_triggered_url != state.audio.current_url
+                            {
+                                state.prewarm_triggered_url = state.audio.current_url.clone();
+                                schedule_next_prewarm(&state);
+                            }
                             if is_playing
                                 && audio_engine::should_trigger_gapless(pos, state.audio.duration)
                             {
@@ -2191,6 +2508,22 @@ fn main() {
                             let was_buffering = ui.get_is_buffering();
                             ui.set_is_buffering(false);
                             ui.set_is_playing(playing);
+                            if playing {
+                                if let Some(pos) = state.pending_resume_seek.take() {
+                                    if pos > 0.5 {
+                                        state.audio.seek_absolute(pos);
+                                        state.audio.position = pos;
+                                        update_playback_position(&ui, pos);
+                                    }
+                                }
+                                if let Some(target_pos) = state.jam_pending_seek.take() {
+                                    if jam::should_nudge_seek(state.audio.position, target_pos) {
+                                        state.audio.seek_absolute(target_pos);
+                                        state.audio.position = target_pos;
+                                        update_playback_position(&ui, target_pos);
+                                    }
+                                }
+                            }
                             if playing && was_buffering {
                                 if let Some(track) = &state.current_track {
                                     set_status(&ui, &format!("Playing: {}", track.title), false);
@@ -2205,6 +2538,19 @@ fn main() {
                         AudioUpdate::TrackFinished => {
                             ui.set_is_buffering(false);
                             state.play_tracker.on_finished(&stats::default_stats_path());
+                            if state.sleep_mode == SleepMode::EndOfTrack {
+                                state.sleep_mode = SleepMode::Off;
+                                state.sleep_deadline = None;
+                                ui.set_sleep_mode(0);
+                                ui.set_sleep_remaining_text(SharedString::default());
+                                state.audio.set_paused(true);
+                                ui.set_is_playing(false);
+                                save_current_session(&state);
+                                set_status(&ui, "Sleep timer paused at end of track", false);
+                                sync_external_media_state(&state);
+                                publish_jam_state(&state);
+                                continue;
+                            }
                             let mode = state.audio.repeat_mode;
                             let queue_len = state.queue.len();
                             let current = state
@@ -2224,10 +2570,76 @@ fn main() {
                                 match state.shuffle.on_track_finished(mode, current, queue_len) {
                                     Some(next) => play_track_at(&mut state, &ui, next),
                                     None => {
-                                        if !state.queue.is_empty() {
-                                            set_status(&ui, "Queue finished.", false);
+                                        let radio_vid = if mode == RepeatMode::Off
+                                            && state.config.radio_autoplay
+                                            && !state.radio_fetching
+                                        {
+                                            state
+                                                .current_track
+                                                .as_ref()
+                                                .and_then(search::extract_youtube_video_id_from_track)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(video_id) = radio_vid {
+                                            state.radio_fetching = true;
+                                            state.radio_played_ids.insert(video_id.clone());
+                                            let played_ids = state.radio_played_ids.clone();
+                                            let weak_radio = ui.as_weak();
+                                            set_status(&ui, "Loading YouTube Radio...", false);
+                                            let _ = std::thread::Builder::new()
+                                                .name("fp-radio".into())
+                                                .stack_size(128 * 1024)
+                                                .spawn(move || {
+                                                    let result = search::fetch_radio_tracks(
+                                                        &video_id,
+                                                        &played_ids,
+                                                    );
+                                                    trim_allocator();
+                                                    let _ = slint::invoke_from_event_loop(move || {
+                                                        let Some(ui) = weak_radio.upgrade() else {
+                                                            return;
+                                                        };
+                                                        with_global_state(|rc| {
+                                                            let mut s = rc.borrow_mut();
+                                                            s.radio_fetching = false;
+                                                            match result {
+                                                                Ok(tracks) => {
+                                                                    let fresh: Vec<Track> = tracks
+                                                                        .into_iter()
+                                                                        .filter(|t| {
+                                                                            search::extract_youtube_video_id_from_track(t)
+                                                                                .is_none_or(|id| !s.radio_played_ids.contains(&id))
+                                                                        })
+                                                                        .collect();
+                                                                    if fresh.is_empty() {
+                                                                        set_status(&ui, "Queue finished.", false);
+                                                                        sync_external_media_state(&s);
+                                                                        return;
+                                                                    }
+                                                                    let start_idx = s.queue.len();
+                                                                    apply_queue_to_ui(&mut s, &ui, fresh, true);
+                                                                    play_track_at(&mut s, &ui, start_idx);
+                                                                    set_status(
+                                                                        &ui,
+                                                                        "Radio: playing similar tracks",
+                                                                        false,
+                                                                    );
+                                                                }
+                                                                Err(_) => {
+                                                                    set_status(&ui, "Queue finished.", false);
+                                                                    sync_external_media_state(&s);
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                        } else {
+                                            if !state.queue.is_empty() {
+                                                set_status(&ui, "Queue finished.", false);
+                                            }
+                                            sync_external_media_state(&state);
                                         }
-                                        sync_external_media_state(&state);
                                     }
                                 }
                             }
@@ -2254,6 +2666,7 @@ fn main() {
 
     let initial_vol = config::volume_to_mpv(config::load_volume());
     audio.set_volume(initial_vol);
+    audio.set_loudness_norm(config.loudness_norm);
     ui.set_volume(initial_vol as f32);
 
     let weak_art = ui.as_weak();
@@ -2417,6 +2830,19 @@ fn main() {
         tiktok_manager: Arc::new(tiktok::TiktokManager::new()),
         downloader: Arc::new(download::SaveToLocalManager::new()),
         prewarm: cache::PrewarmManager::new(),
+        jam: jam::JamClient::new(),
+        jam_suppress_publish: false,
+        jam_pending_seek: None,
+        saved_session,
+        pending_resume_seek: None,
+        sleep_mode: SleepMode::Off,
+        sleep_deadline: None,
+        sleep_fade_active: false,
+        sleep_pre_fade_vol: None,
+        sleep_fade_step: 0,
+        radio_played_ids: HashSet::new(),
+        radio_fetching: false,
+        prewarm_triggered_url: String::new(),
         tiktok_ready_track: None,
         spotify_cancel: None,
         track_model,
@@ -2477,6 +2903,10 @@ fn main() {
         } else {
             refresh_view_for_source(&mut s, &ui, "");
         }
+        if let Some(code) = startup_join_jam.take() {
+            ui.set_show_jam_modal(true);
+            start_jam_join(&mut s, &ui, &code);
+        }
     }
     trim_allocator();
     spawn_startup_prefetch(prefetch_list);
@@ -2485,6 +2915,8 @@ fn main() {
     let debounce_timer = Rc::new(Timer::default());
     let suggestion_timer = Rc::new(Timer::default());
     let volume_timer = Rc::new(Timer::default());
+    let sleep_timer = Rc::new(Timer::default());
+    let sleep_fade_timer = Rc::new(Timer::default());
     // Install the callback once; drags only restart this existing single-shot timer.
     volume_timer.start(TimerMode::SingleShot, Duration::from_millis(350), || {
         with_global_state(|rc| flush_dirty_volume(&mut rc.borrow_mut()));
@@ -2521,10 +2953,20 @@ fn main() {
     }
     {
         let vtimer = volume_timer.clone();
+        let stimer = sleep_timer.clone();
+        let ftimer = sleep_fade_timer.clone();
+        let weak_close = ui.as_weak();
         ui.on_close_window(move || {
             vtimer.stop();
+            stimer.stop();
+            ftimer.stop();
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                if let Some(ui) = weak_close.upgrade() {
+                    restore_sleep_fade_volume(&mut s, &ui);
+                }
+                save_current_session(&s);
+                s.jam.leave();
                 s.search.cancel();
                 s.prewarm.cancel();
                 s.downloader.cancel();
@@ -2544,10 +2986,20 @@ fn main() {
     }
     {
         let vtimer = volume_timer.clone();
+        let stimer = sleep_timer.clone();
+        let ftimer = sleep_fade_timer.clone();
+        let weak_close = ui.as_weak();
         ui.window().on_close_requested(move || {
             vtimer.stop();
+            stimer.stop();
+            ftimer.stop();
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                if let Some(ui) = weak_close.upgrade() {
+                    restore_sleep_fade_volume(&mut s, &ui);
+                }
+                save_current_session(&s);
+                s.jam.leave();
                 s.search.cancel();
                 s.prewarm.cancel();
                 s.downloader.cancel();
@@ -2626,6 +3078,15 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                if s.current_track.is_none() {
+                    if let Some(session) = s.saved_session.take() {
+                        sync_saved_session_to_ui(&ui, None);
+                        let resume_pos = (session.position_secs > 0.5).then_some(session.position_secs);
+                        play_track(&mut s, &ui, session.track, None);
+                        s.pending_resume_seek = resume_pos;
+                        return;
+                    }
+                }
                 if s.current_track.is_some() || !s.queue.is_empty() {
                     handle_media_command(&mut s, &ui, remote::MediaCommand::Play);
                 } else if let Some(track) = s.home_recent_tracks.first().cloned() {
@@ -2634,6 +3095,17 @@ fn main() {
                     set_status(&ui, "No recent tracks to resume", false);
                 }
             });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_dismiss_saved_session(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let _ = cache::clear_session();
+            with_global_state(|rc| {
+                rc.borrow_mut().saved_session = None;
+            });
+            sync_saved_session_to_ui(&ui, None);
         });
     }
     {
@@ -3646,6 +4118,7 @@ fn main() {
                 let previous = s.audio.position;
                 s.audio.seek_absolute(ui.get_position_sec() as f64);
                 s.audio.position = ui.get_position_sec() as f64;
+                publish_jam_state(&s);
                 if (s.audio.position - previous).abs() > 2.0 {
                     sync_external_media_state(&s);
                 }
@@ -3695,6 +4168,7 @@ fn main() {
                 if let Some(ui) = weak.upgrade() {
                     preview_seek(&ui, s.audio.position as f32);
                 }
+                publish_jam_state(&s);
                 if (s.audio.position - previous).abs() > 2.0 {
                     push_discord_rpc(&s);
                 }
@@ -5328,6 +5802,232 @@ fn main() {
         });
     }
 
+    // Jam session modal callbacks
+    {
+        let weak = ui.as_weak();
+        ui.on_open_jam_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let s = rc.borrow();
+                ui.set_jam_role(jam_role_to_i32(s.jam.role()));
+                ui.set_jam_room_code(s.jam.room_code().unwrap_or_default().into());
+            });
+            ui.set_show_jam_modal(true);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_close_jam_modal(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_show_jam_modal(false);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_jam_host(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let relay = jam::normalize_relay_url(&s.config.jam_relay_url);
+                let handler = make_jam_event_handler(weak.clone());
+                let code = s.jam.host(&relay, handler);
+                ui.set_jam_role(jam_role_to_i32(jam::JamRole::Host));
+                ui.set_jam_room_code(code.as_str().into());
+                ui.set_jam_status_text("Hosting".into());
+                ui.set_jam_status_is_error(false);
+                if s.current_track.is_some() {
+                    publish_jam_state(&s);
+                }
+                set_status(&ui, &format!("Hosting Jam {code}"), false);
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_jam_join(move |input| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                start_jam_join(&mut s, &ui, input.as_str());
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_jam_leave(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                s.jam.leave();
+            });
+            ui.set_jam_role(0);
+            ui.set_jam_room_code(SharedString::default());
+            ui.set_jam_status_text("Not connected".into());
+            ui.set_jam_status_is_error(false);
+            set_status(&ui, "Left Jam session", false);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_jam_copy_code(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let code = ui.get_jam_room_code().to_string();
+            if code.is_empty() {
+                return;
+            }
+            let copied = playlist_share::copy_to_clipboard(&code);
+            let msg = if copied {
+                "Room code copied"
+            } else {
+                "Clipboard unavailable"
+            };
+            ui.set_jam_status_text(msg.into());
+            ui.set_jam_status_is_error(!copied);
+            set_status(&ui, msg, !copied);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_jam_copy_invite(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let code = ui.get_jam_room_code().to_string();
+            if code.is_empty() {
+                return;
+            }
+            let link = jam::jam_invite_link(&code);
+            let copied = playlist_share::copy_to_clipboard(&link);
+            let msg = if copied {
+                "Invite link copied"
+            } else {
+                "Clipboard unavailable"
+            };
+            ui.set_jam_status_text(msg.into());
+            ui.set_jam_status_is_error(!copied);
+            set_status(&ui, msg, !copied);
+        });
+    }
+
+    // Sleep timer popover callbacks (0.00% idle CPU when Off or waiting)
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_sleep_popover(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let open = !ui.get_show_sleep_popover();
+            if open {
+                with_global_state(|rc| {
+                    let s = rc.borrow();
+                    ui.set_sleep_remaining_text(
+                        format_sleep_remaining(s.sleep_deadline, s.sleep_mode).into(),
+                    );
+                });
+            }
+            ui.set_show_sleep_popover(open);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_close_sleep_popover(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_show_sleep_popover(false);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let stimer = sleep_timer.clone();
+        let ftimer = sleep_fade_timer.clone();
+        ui.on_set_sleep_mode(move |mode_idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            stimer.stop();
+            ftimer.stop();
+            let mode = SleepMode::from_index(mode_idx);
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                restore_sleep_fade_volume(&mut s, &ui);
+                s.sleep_mode = mode;
+                if let Some(total_secs) = mode.duration_secs() {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(total_secs);
+                    s.sleep_deadline = Some(deadline);
+                    let wait_secs = total_secs.saturating_sub(SLEEP_FADE_SECS);
+                    let weak_fade = weak.clone();
+                    let ftimer_arm = ftimer.clone();
+                    stimer.start(
+                        TimerMode::SingleShot,
+                        Duration::from_secs(wait_secs),
+                        move || {
+                            let Some(ui) = weak_fade.upgrade() else { return };
+                            with_global_state(|rc| {
+                                let mut s = rc.borrow_mut();
+                                if s.sleep_mode.duration_secs().is_none() {
+                                    return;
+                                }
+                                let pre_vol = s.audio.volume;
+                                s.sleep_pre_fade_vol = Some(pre_vol);
+                                s.sleep_fade_active = true;
+                                s.sleep_fade_step = 0;
+                                let weak_step = ui.as_weak();
+                                let ftimer_stop = ftimer_arm.clone();
+                                ftimer_arm.start(
+                                    TimerMode::Repeated,
+                                    Duration::from_millis(SLEEP_FADE_STEP_MS),
+                                    move || {
+                                        let Some(ui) = weak_step.upgrade() else {
+                                            ftimer_stop.stop();
+                                            return;
+                                        };
+                                        let mut done = false;
+                                        with_global_state(|rc| {
+                                            let mut s = rc.borrow_mut();
+                                            if !s.sleep_fade_active {
+                                                done = true;
+                                                return;
+                                            }
+                                            let pre = s.sleep_pre_fade_vol.unwrap_or(s.audio.volume);
+                                            s.sleep_fade_step = s.sleep_fade_step.saturating_add(1);
+                                            if s.sleep_fade_step < SLEEP_FADE_STEPS {
+                                                let remain = (SLEEP_FADE_STEPS - s.sleep_fade_step) as i32;
+                                                let vol = (pre * remain) / (SLEEP_FADE_STEPS as i32);
+                                                s.audio.set_volume(vol);
+                                            } else {
+                                                done = true;
+                                                if s.current_track.is_some()
+                                                    && (s.audio.is_playing || s.audio.autoplay_on_load)
+                                                {
+                                                    s.audio.set_paused(true);
+                                                    ui.set_is_playing(false);
+                                                    save_current_session(&s);
+                                                    sync_external_media_state(&s);
+                                                    publish_jam_state(&s);
+                                                }
+                                                restore_sleep_fade_volume(&mut s, &ui);
+                                                s.sleep_mode = SleepMode::Off;
+                                                s.sleep_deadline = None;
+                                                ui.set_sleep_mode(0);
+                                                ui.set_sleep_remaining_text(SharedString::default());
+                                                set_status(&ui, "Sleep timer paused playback", false);
+                                            }
+                                        });
+                                        if done {
+                                            ftimer_stop.stop();
+                                        }
+                                    },
+                                );
+                            });
+                        },
+                    );
+                } else {
+                    s.sleep_deadline = None;
+                }
+                ui.set_sleep_mode(mode.as_i32());
+                ui.set_sleep_remaining_text(
+                    format_sleep_remaining(s.sleep_deadline, mode).into(),
+                );
+            });
+            ui.set_show_sleep_popover(false);
+        });
+    }
+
     let startup_trim_timer = Rc::new(Timer::default());
     startup_trim_timer.start(TimerMode::SingleShot, Duration::from_millis(400), || {
         trim_allocator();
@@ -5335,8 +6035,13 @@ fn main() {
 
     let run_result = ui.run();
     volume_timer.stop();
+    sleep_timer.stop();
+    sleep_fade_timer.stop();
     with_global_state(|rc| {
         let mut s = rc.borrow_mut();
+        restore_sleep_fade_volume(&mut s, &ui);
+        save_current_session(&s);
+        s.jam.leave();
         flush_dirty_volume(&mut s);
         s.discord_rpc.shutdown();
         s.remote_server.shutdown();
