@@ -44,6 +44,7 @@ fn sanitize_container_fmt(fmt: &str) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamError {
     HttpForbidden(String),
+    Ytdlp(String),
     NoAudioStream,
     Other(String),
 }
@@ -52,7 +53,9 @@ impl StreamError {
     pub fn message(&self) -> String {
         match self {
             Self::NoAudioStream => "No audio stream in file".into(),
-            Self::HttpForbidden(message) | Self::Other(message) => message.clone(),
+            Self::HttpForbidden(message) | Self::Ytdlp(message) | Self::Other(message) => {
+                message.clone()
+            }
         }
     }
 
@@ -245,13 +248,20 @@ fn append_pcm_output(args: &mut Vec<String>, loudness_norm: bool) {
     ]);
 }
 
-pub fn build_ytdlp_pipe_args(webpage_url: &str) -> Vec<String> {
+pub fn build_ytdlp_pipe_args(webpage_url: &str, generic: bool) -> Vec<String> {
     [
         "--no-config",
+        "--quiet",
         "--no-warnings",
+        "--no-progress",
         "--no-playlist",
+        "--hls-use-mpegts",
         "-f",
-        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+        if generic {
+            "bestaudio"
+        } else {
+            "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio"
+        },
         "-o",
         "-",
         webpage_url,
@@ -272,12 +282,6 @@ pub fn build_piped_ffmpeg_args_with_loudness(start_sec: f64, loudness_norm: bool
         "-hide_banner",
         "-loglevel",
         "error",
-        "-probesize",
-        "32768",
-        "-analyzeduration",
-        "200000",
-        "-fflags",
-        "+nobuffer+discardcorrupt",
         "-i",
         "pipe:0",
     ]
@@ -445,23 +449,41 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        // Reap and clear the PID under the same lock used by stop().
+        let mut active = self
+            .active_pid
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let status = self.child.try_wait()?;
+        if status.is_some() && *active == Some(self.child.id()) {
+            *active = None;
+        }
+        Ok(status)
+    }
+
     fn wait(&mut self) -> io::Result<ExitStatus> {
         loop {
-            let mut active = self
-                .active_pid
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            // Reap and clear the PID under the same lock used by stop(), so a
-            // recycled PID can never be killed. Never block stop() on wait().
-            if self.child.try_wait()?.is_some() {
-                if *active == Some(self.child.id()) {
-                    *active = None;
-                }
-                return self.child.wait();
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
             }
-            drop(active);
             thread::sleep(BACKPRESSURE_DELAY);
         }
+    }
+
+    fn producer_exit_code(&mut self, cancel: &AtomicBool) -> Option<i32> {
+        // EOF can precede process exit. Don't hang if FFmpeg rejected a live stream.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while !cancel.load(Ordering::Acquire) {
+            if let Some(status) = self.try_wait().ok()? {
+                return status.code();
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(BACKPRESSURE_DELAY);
+        }
+        None
     }
 }
 
@@ -574,6 +596,44 @@ fn drain_stderr(reader: impl Read) -> Result<String, String> {
     let kept = read_capped_and_drain(reader, STDERR_CAP)
         .map_err(|err| format!("Failed to read FFmpeg stderr: {err}"))?;
     Ok(String::from_utf8_lossy(&kept).trim().to_string())
+}
+
+fn drain_ytdlp_stderr(mut reader: impl Read) -> io::Result<String> {
+    // yt-dlp normally prints the actionable error last.
+    let mut tail = std::collections::VecDeque::with_capacity(STDERR_CAP);
+    let mut buf = [0; 4096];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        tail.drain(..(tail.len() + n).saturating_sub(STDERR_CAP));
+        tail.extend(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(tail.make_contiguous());
+    let mut lines = text.lines().rev().map(str::trim);
+    let detail = lines
+        .clone()
+        .find(|line| line.starts_with("ERROR:"))
+        .or_else(|| lines.find(|line| !line.is_empty()))
+        .unwrap_or_default();
+    Ok(detail.chars().take(400).collect())
+}
+
+pub fn is_selector_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "requested format is not available",
+        "invalid format selector",
+        "invalid format specification",
+        "invalid filter specification",
+        "invalid filter expression",
+        "invalid format filter",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
 }
 
 fn read_pcm<R, FPush, FReady>(
@@ -711,6 +771,7 @@ impl FfmpegPcmStream {
             webpage_url,
             start_sec,
             false,
+            false,
             push_pcm,
             on_ready,
             on_eof,
@@ -722,6 +783,7 @@ impl FfmpegPcmStream {
         webpage_url: String,
         start_sec: f64,
         loudness_norm: bool,
+        generic: bool,
         push_pcm: FPush,
         on_ready: FReady,
         on_eof: FEof,
@@ -737,10 +799,10 @@ impl FfmpegPcmStream {
         let mut command = Command::new(&bin);
         hide_window(&mut command);
         let child = command
-            .args(build_ytdlp_pipe_args(&webpage_url))
+            .args(build_ytdlp_pipe_args(&webpage_url, generic))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| format!("Failed to start yt-dlp ('{}'): {err}", bin.display()))?;
         let mut aux_child = ChildGuard {
@@ -772,7 +834,7 @@ impl FfmpegPcmStream {
 
     fn spawn_reader<FPush, FReady, FEof, FErr>(
         child: Child,
-        aux_child: Option<ChildGuard>,
+        mut aux_child: Option<ChildGuard>,
         push_pcm: FPush,
         on_ready: FReady,
         on_eof: FEof,
@@ -803,6 +865,17 @@ impl FfmpegPcmStream {
             .stderr
             .take()
             .ok_or_else(|| "FFmpeg stderr pipe unavailable".to_string())?;
+        let producer_reader = aux_child
+            .as_mut()
+            .and_then(|aux| aux.child.stderr.take())
+            .map(|pipe| {
+                thread::Builder::new()
+                    .name("fp-ytdlp-stderr".into())
+                    .stack_size(128 * 1024)
+                    .spawn(move || drain_ytdlp_stderr(pipe))
+            })
+            .transpose()
+            .map_err(|err| format!("Failed to start yt-dlp stderr reader: {err}"))?;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_ref = Arc::clone(&cancel);
         let pid_ref = Arc::clone(&active_pid);
@@ -835,12 +908,32 @@ impl FfmpegPcmStream {
                 }
                 let status = child.wait();
                 drop(child);
+                let producer_code =
+                    if matches!(pcm, Ok(0)) && status.as_ref().is_ok_and(|s| !s.success()) {
+                        aux_child
+                            .as_mut()
+                            .and_then(|aux| aux.producer_exit_code(&cancel_ref))
+                    } else {
+                        None
+                    };
                 drop(aux_child);
+                let producer_error = producer_reader
+                    .and_then(|reader| reader.join().ok()?.ok())
+                    .unwrap_or_default();
                 let stderr = stderr_reader
                     .join()
                     .map_err(|_| "FFmpeg stderr reader panicked".to_string())
                     .and_then(|result| result);
                 if cancel_ref.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(code) = producer_code.filter(|code| *code != 0) {
+                    let message = if producer_error.is_empty() {
+                        format!("yt-dlp exited with code {code}")
+                    } else {
+                        format!("yt-dlp failed: {producer_error}")
+                    };
+                    on_error(StreamError::Ytdlp(message));
                     return;
                 }
                 match (pcm, status, stderr) {
@@ -1294,18 +1387,79 @@ mod tests {
     fn ytdlp_pipe_args_select_audio_and_stdout() {
         let url = "https://example.test/watch?v=123&list=456";
         assert_eq!(
-            build_ytdlp_pipe_args(url),
+            build_ytdlp_pipe_args(url, false),
             [
                 "--no-config",
+                "--quiet",
                 "--no-warnings",
+                "--no-progress",
                 "--no-playlist",
+                "--hls-use-mpegts",
                 "-f",
-                "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+                "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio",
                 "-o",
                 "-",
                 url,
             ]
         );
+        let mut expected = build_ytdlp_pipe_args(url, false);
+        expected[7] = "bestaudio".into();
+        assert_eq!(build_ytdlp_pipe_args(url, true), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn piped_failure_prefers_failed_producer_only_before_pcm() {
+        for (exit, pcm, producer_wins) in [(1, false, true), (0, false, false), (1, true, false)] {
+            let child = Command::new("sh")
+                .args([
+                    "-c",
+                    "head -c 262144 /dev/zero >&2; echo >&2; \
+                     echo 'ERROR: Requested format is not available' >&2; echo hint >&2; exit $1",
+                    "producer",
+                    &exit.to_string(),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut producer = ChildGuard {
+                active_pid: Arc::new(Mutex::new(Some(child.id()))),
+                child,
+            };
+            let decoder = Command::new("sh")
+                .args([
+                    "-c",
+                    "cat; printf '%s' \"$1\"; echo invalid >&2; exit 1",
+                    "decoder",
+                    if pcm { "12345678" } else { "" },
+                ])
+                .stdin(producer.child.stdout.take().unwrap())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut stream = FfmpegPcmStream::spawn_reader(
+                decoder,
+                Some(producer),
+                |samples| samples.len(),
+                || {},
+                || panic!("decoder failed"),
+                move |err| tx.send(err).unwrap(),
+            )
+            .unwrap();
+            let error = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            stream.stop();
+            assert!(stream.active_pid.lock().unwrap().is_none());
+            assert!(stream.aux_pid.lock().unwrap().is_none());
+            let expected = if producer_wins {
+                StreamError::Ytdlp("yt-dlp failed: ERROR: Requested format is not available".into())
+            } else {
+                StreamError::Other("FFmpeg failed: invalid".into())
+            };
+            assert_eq!(error, expected);
+        }
     }
 
     #[test]
@@ -1317,12 +1471,6 @@ mod tests {
                 "-hide_banner",
                 "-loglevel",
                 "error",
-                "-probesize",
-                "32768",
-                "-analyzeduration",
-                "200000",
-                "-fflags",
-                "+nobuffer+discardcorrupt",
                 "-i",
                 "pipe:0",
                 "-ss",

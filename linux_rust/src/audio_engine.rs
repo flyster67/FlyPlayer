@@ -64,6 +64,7 @@ enum EngineEvent {
     Update(AudioUpdate),
     HttpForbidden { tier: u8, message: String },
     ContainerFmtRetry { message: String },
+    PipeSelectorRetry(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +282,12 @@ fn dispatch_stream_error(
         events.send(EngineEvent::ContainerFmtRetry {
             message: error.message(),
         });
+    } else if let StreamError::Ytdlp(message) = error {
+        if audio_ffmpeg::is_selector_error(&message) {
+            events.send(EngineEvent::PipeSelectorRetry(message));
+        } else {
+            events.send(EngineEvent::Update(AudioUpdate::Error(message)));
+        }
     } else if let StreamError::Other(message) = error {
         events.send(EngineEvent::StreamError(message));
     } else {
@@ -381,6 +388,7 @@ pub struct AudioEngine {
     resolved_stream: Arc<Mutex<Option<crate::search::ResolvedStream>>>,
     use_pipe_fallback: Arc<AtomicBool>,
     container_fmt_retried: bool,
+    generic_pipe_selector: bool,
     network_retries: u8,
     pcm_bytes_seen: Arc<AtomicU64>,
     producer_eof: Arc<AtomicBool>,
@@ -420,6 +428,7 @@ impl AudioEngine {
             resolved_stream: Arc::new(Mutex::new(None)),
             use_pipe_fallback: Arc::new(AtomicBool::new(false)),
             container_fmt_retried: false,
+            generic_pipe_selector: false,
             network_retries: 0,
             pcm_bytes_seen: Arc::new(AtomicU64::new(0)),
             producer_eof: Arc::new(AtomicBool::new(false)),
@@ -799,6 +808,7 @@ impl AudioEngine {
         let events = self.load_events();
         let has_duration = self.duration > 0.0;
         let loudness_norm = self.loudness_norm;
+        let generic_pipe_selector = self.generic_pipe_selector;
         let loader = thread::Builder::new()
             .name("fp-loader".into())
             .stack_size(512 * 1024)
@@ -949,6 +959,7 @@ impl AudioEngine {
                         input,
                         start_sec,
                         loudness_norm,
+                        generic_pipe_selector,
                         push_pcm,
                         on_ready,
                         on_eof,
@@ -1087,6 +1098,7 @@ impl AudioEngine {
         self.resolved_stream.lock().unwrap().take();
         self.use_pipe_fallback.store(false, Ordering::Release);
         self.container_fmt_retried = false;
+        self.generic_pipe_selector = false;
         self.file_loaded = false;
         self.pcm_seek_offset = 0.0;
         self.current_url.clear();
@@ -1281,7 +1293,13 @@ impl AudioEngine {
                     };
                     updates.extend(self.recover_network_stream(resume_at, &error));
                 }
-                EngineEvent::StreamError(error)
+                EngineEvent::PipeSelectorRetry(_) if !self.generic_pipe_selector => {
+                    self.cancel_pending();
+                    self.generic_pipe_selector = true;
+                    self.reload_pcm(self.pcm_seek_offset, LoadTier::YtdlpPipe);
+                }
+                EngineEvent::PipeSelectorRetry(error)
+                | EngineEvent::StreamError(error)
                 | EngineEvent::Update(AudioUpdate::Error(error)) => {
                     self.stop();
                     updates.push(AudioUpdate::PlayState(false));
@@ -1512,6 +1530,38 @@ mod tests {
             [AudioUpdate::PlayState(false), AudioUpdate::TrackFinished]
         );
         assert!(!engine.tick.0.lock().unwrap().buffering);
+    }
+
+    #[test]
+    fn pipe_selector_retries_once_at_seek_offset_and_other_ytdlp_errors_are_terminal() {
+        for (message, retry) in [
+            ("ERROR: Requested format is not available", true),
+            ("ERROR: Invalid filter specification", true),
+            ("ERROR: Private video", false),
+        ] {
+            let mut engine = loading_engine();
+            engine.pcm_seek_offset = 23.5;
+            let fail = |engine: &mut AudioEngine| {
+                dispatch_stream_error(
+                    &engine.load_events(),
+                    StreamError::Ytdlp(message.into()),
+                    2,
+                    &engine.current_url,
+                    false,
+                    false,
+                );
+                engine.drain_events()
+            };
+            if retry {
+                assert!(fail(&mut engine).is_empty());
+                assert!(engine.generic_pipe_selector);
+                assert!(engine.use_pipe_fallback.load(Ordering::Acquire));
+                assert_eq!(engine.pcm_seek_offset, 23.5);
+                assert_eq!(engine.network_retries, 0);
+            }
+            assert!(fail(&mut engine).contains(&AudioUpdate::Error(message.into())));
+            assert!(!engine.generic_pipe_selector);
+        }
     }
 
     #[test]
