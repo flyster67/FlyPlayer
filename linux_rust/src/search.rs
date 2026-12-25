@@ -950,6 +950,16 @@ fn innertube_continuation_body(token: &str) -> String {
     .to_string()
 }
 
+fn read_prefix_from_reader(reader: impl Read, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn read_response_prefix(response: ureq::Response, max_bytes: u64) -> Option<Vec<u8>> {
+    read_prefix_from_reader(response.into_reader(), max_bytes)
+}
+
 fn read_bounded_response_limit(response: ureq::Response, max_bytes: u64) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     response
@@ -1322,6 +1332,98 @@ impl InnertubePage {
             channel_url,
         });
     }
+
+    fn push_lockup(&mut self, lockup: &Value) {
+        if self.tracks.len() >= self.max_tracks {
+            return;
+        }
+        if let Some(content_type) = lockup.get("contentType").and_then(Value::as_str) {
+            if content_type != "LOCKUP_CONTENT_TYPE_VIDEO" {
+                return;
+            }
+        }
+        let Some(video_id) = lockup
+            .get("contentId")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                lockup
+                    .pointer("/rendererContext/commandContext/onTap/innertubeCommand/watchEndpoint/videoId")
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+        else {
+            return;
+        };
+        if !is_youtube_video_id(video_id) {
+            return;
+        }
+        let Some(title) = lockup
+            .pointer("/metadata/lockupMetadataViewModel/title/content")
+            .and_then(Value::as_str)
+            .and_then(non_empty_opt)
+            .or_else(|| {
+                lockup
+                    .pointer("/metadata/lockupMetadataViewModel/title")
+                    .and_then(text_content)
+            })
+        else {
+            return;
+        };
+        let video_id = video_id.to_string();
+        if !self.seen.insert(video_id.clone()) {
+            return;
+        }
+        let art_url = lockup
+            .pointer("/contentImage/thumbnailViewModel/image/sources")
+            .and_then(Value::as_array)
+            .and_then(|sources| {
+                sources
+                    .iter()
+                    .filter_map(|s| {
+                        let url = s.get("url").and_then(Value::as_str).map(str::trim)?;
+                        if !is_http_url(url) {
+                            return None;
+                        }
+                        let w = s.get("width").and_then(Value::as_u64).unwrap_or(0);
+                        let h = s.get("height").and_then(Value::as_u64).unwrap_or(0);
+                        Some((w.saturating_mul(h), url.to_string()))
+                    })
+                    .max_by_key(|(area, _)| *area)
+                    .map(|(_, url)| url)
+            })
+            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+        let duration = lockup
+            .pointer("/contentImage/thumbnailViewModel/overlays")
+            .or_else(|| lockup.get("overlays"))
+            .and_then(Value::as_array)
+            .and_then(|overlays| {
+                overlays.iter().find_map(|ov| {
+                    ov.pointer("/thumbnailBottomOverlayViewModel/badges")
+                        .and_then(Value::as_array)
+                        .and_then(|badges| {
+                            badges.iter().find_map(|b| {
+                                b.pointer("/thumbnailBadgeViewModel/text")
+                                    .and_then(Value::as_str)
+                                    .map(parse_duration_text)
+                                    .filter(|&d| d > 0)
+                            })
+                        })
+                })
+            })
+            .unwrap_or(0);
+
+        self.tracks.push(Track {
+            url: format!("https://www.youtube.com/watch?v={video_id}"),
+            art_url,
+            id: video_id,
+            title,
+            artist: String::new(),
+            duration,
+            source: SourceMode::YouTube.as_str().to_string(),
+            channel_id: None,
+            channel_url: None,
+        });
+    }
 }
 
 fn collect_innertube_browse_videos(node: &Value, page: &mut InnertubePage, depth: usize) {
@@ -1338,6 +1440,10 @@ fn collect_innertube_browse_videos(node: &Value, page: &mut InnertubePage, depth
                 page.push_video(v);
                 return;
             }
+            if let Some(lockup) = map.get("lockupViewModel") {
+                page.push_lockup(lockup);
+                return;
+            }
             if let Some(rich) = map.get("richItemRenderer") {
                 if let Some(content) = rich.get("content") {
                     if let Some(v) = content
@@ -1345,6 +1451,10 @@ fn collect_innertube_browse_videos(node: &Value, page: &mut InnertubePage, depth
                         .or_else(|| content.get("gridVideoRenderer"))
                     {
                         page.push_video(v);
+                        return;
+                    }
+                    if let Some(lockup) = content.get("lockupViewModel") {
+                        page.push_lockup(lockup);
                         return;
                     }
                 }
@@ -2164,7 +2274,7 @@ fn get_or_discover_soundcloud_client_id(
         else {
             continue;
         };
-        if let Some(js_bytes) = read_bounded_response_limit(resp, MAX_SOUNDCLOUD_BYTES) {
+        if let Some(js_bytes) = read_response_prefix(resp, MAX_SOUNDCLOUD_BYTES) {
             let js = String::from_utf8_lossy(&js_bytes);
             found = extract_soundcloud_client_id(&js);
             if found.is_some() {
@@ -2463,6 +2573,7 @@ fn fetch_yt_dlp_artist_tracks(
                 if let Some(track) = parse_track_json(&line, source_str) {
                     tracks.push(track);
                     if tracks.len() >= MAX_ARTIST_TRACKS {
+                        let _ = child.kill();
                         break;
                     }
                 }
@@ -4397,6 +4508,137 @@ mod tests {
         assert_eq!(
             artist_browser_url("Local Art", Some("x"), Some("https://example.com"), SourceMode::Local),
             None
+        );
+    }
+
+    #[test]
+    fn parses_innertube_browse_lockup_view_models() {
+        let json = r#"{
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "richGridRenderer": {
+                                    "contents": [
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "lockupViewModel": {
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                        "contentId": "lkVid111111",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": {"content": "Lockup Rich"}
+                                                            }
+                                                        },
+                                                        "contentImage": {
+                                                            "thumbnailViewModel": {
+                                                                "image": {
+                                                                    "sources": [
+                                                                        {"url": "https://i.ytimg.com/vi/lkVid111111/mq.jpg", "width": 320, "height": 180},
+                                                                        {"url": "https://i.ytimg.com/vi/lkVid111111/hq.jpg", "width": 480, "height": 360}
+                                                                    ]
+                                                                },
+                                                                "overlays": [{
+                                                                    "thumbnailBottomOverlayViewModel": {
+                                                                        "badges": [{
+                                                                            "thumbnailBadgeViewModel": {"text": "3:42"}
+                                                                        }]
+                                                                    }
+                                                                }]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "lockupViewModel": {
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                                                        "contentId": "PLskipThis1",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": {"content": "Skip Playlist"}
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "horizontalListRenderer": {
+                                                "items": [{
+                                                    "lockupViewModel": {
+                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": {"content": "Lockup Watch Fallback"}
+                                                            }
+                                                        },
+                                                        "rendererContext": {
+                                                            "commandContext": {
+                                                                "onTap": {
+                                                                    "innertubeCommand": {
+                                                                        "watchEndpoint": {"videoId": "lkVid222222"}
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        }"#;
+        let tracks = parse_innertube_browse_json(
+            json.as_bytes(),
+            MAX_ARTIST_TRACKS,
+            "otuka",
+            Some("UCOsWiNp00nogLqQ0x0mwdhg"),
+            None,
+        );
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "lkVid111111");
+        assert_eq!(tracks[0].title, "Lockup Rich");
+        assert_eq!(tracks[0].artist, "otuka");
+        assert_eq!(tracks[0].duration, 222);
+        assert_eq!(tracks[0].art_url, "https://i.ytimg.com/vi/lkVid111111/hq.jpg");
+        assert_eq!(tracks[0].channel_id.as_deref(), Some("UCOsWiNp00nogLqQ0x0mwdhg"));
+        assert_eq!(
+            tracks[0].channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UCOsWiNp00nogLqQ0x0mwdhg")
+        );
+        assert_eq!(tracks[1].id, "lkVid222222");
+        assert_eq!(tracks[1].title, "Lockup Watch Fallback");
+        assert_eq!(
+            tracks[1].art_url,
+            "https://i.ytimg.com/vi/lkVid222222/hqdefault.jpg"
+        );
+    }
+
+    #[test]
+    fn soundcloud_js_prefix_reader_handles_bundles_larger_than_cap() {
+        let mut js = "a".repeat(975);
+        js.push_str(r#"client_id:"AbCdEfGhIjKlMnOpQrStUvWxYz012345""#);
+        js.push_str(&"z".repeat(MAX_SOUNDCLOUD_BYTES as usize + 1024));
+        assert!(js.len() > MAX_SOUNDCLOUD_BYTES as usize);
+
+        let prefix = read_prefix_from_reader(js.as_bytes(), MAX_SOUNDCLOUD_BYTES)
+            .expect("prefix reader must not reject oversized JS bundles");
+        assert_eq!(prefix.len(), MAX_SOUNDCLOUD_BYTES as usize);
+        let text = String::from_utf8_lossy(&prefix);
+        assert_eq!(
+            extract_soundcloud_client_id(&text).as_deref(),
+            Some("AbCdEfGhIjKlMnOpQrStUvWxYz012345")
         );
     }
 }
