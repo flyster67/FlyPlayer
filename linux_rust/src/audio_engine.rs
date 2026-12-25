@@ -9,15 +9,24 @@ use crate::audio_ffmpeg::{self, FfmpegPcmStream, StreamError, StreamHeaders};
 use crate::audio_miniaudio::{self, FP_MA_MODE_FILE, FP_MA_MODE_PCM};
 use crate::types::{trim_allocator, RepeatMode};
 
-pub const GAPLESS_TRIGGER_REMAINING_SECS: f64 = 5.0;
+pub const GAPLESS_TRIGGER_REMAINING_SECS: f64 = 12.0;
+pub const PREWARM_TRIGGER_REMAINING_SECS: f64 = 30.0;
 pub const GAPLESS_PREBUFFER_BYTES: usize = 128 * 1024;
 const GAPLESS_PREBUFFER_SAMPLES: usize = GAPLESS_PREBUFFER_BYTES / std::mem::size_of::<f32>();
 
 pub fn should_trigger_gapless(pos: f64, duration: f64) -> bool {
+    in_trigger_window(pos, duration, GAPLESS_TRIGGER_REMAINING_SECS)
+}
+
+pub fn should_trigger_prewarm(pos: f64, duration: f64) -> bool {
+    in_trigger_window(pos, duration, PREWARM_TRIGGER_REMAINING_SECS)
+}
+
+fn in_trigger_window(pos: f64, duration: f64, threshold: f64) -> bool {
     duration > 0.0
         && pos.is_finite()
         && duration.is_finite()
-        && (duration - pos) <= GAPLESS_TRIGGER_REMAINING_SECS
+        && (duration - pos) <= threshold
         && (duration - pos) > 0.1
 }
 
@@ -321,6 +330,7 @@ pub struct AudioEngine {
     resolved_stream: Arc<Mutex<Option<crate::search::ResolvedStream>>>,
     use_pipe_fallback: Arc<AtomicBool>,
     container_fmt_retried: bool,
+    loudness_norm: bool,
     gapless: Option<GaplessPrebuffer>,
     event_tx: mpsc::Sender<(u64, EngineEvent)>,
     event_rx: mpsc::Receiver<(u64, EngineEvent)>,
@@ -351,6 +361,7 @@ impl AudioEngine {
             resolved_stream: Arc::new(Mutex::new(None)),
             use_pipe_fallback: Arc::new(AtomicBool::new(false)),
             container_fmt_retried: false,
+            loudness_norm: false,
             gapless: None,
             event_tx,
             event_rx,
@@ -443,7 +454,7 @@ impl AudioEngine {
             return;
         }
         // miniaudio shim is a singleton; native local files load in <1 ms without pre-buffering.
-        if !audio_ffmpeg::is_http_url(trimmed) && audio_ffmpeg::is_native_miniaudio_ext(trimmed) {
+        if !self.loudness_norm && audio_ffmpeg::is_native_miniaudio_ext(trimmed) {
             self.cancel_gapless();
             return;
         }
@@ -465,6 +476,7 @@ impl AudioEngine {
         let resolved_slot = Arc::new(Mutex::new(cached.clone()));
 
         let worker_url = source_url.to_string();
+        let loudness_norm = self.loudness_norm;
         let worker_cancel = Arc::clone(&cancel);
         let worker_gen = Arc::clone(&cancel_gen);
         let worker_sink = Arc::clone(&sink);
@@ -518,6 +530,7 @@ impl AudioEngine {
                         user_agent: resolved.user_agent,
                         referer: resolved.referer,
                         container_fmt: resolved.container_fmt,
+                        loudness_norm,
                     }),
                     move |samples| push_sink.push_pcm(samples, &mut cached_target),
                     || {},
@@ -661,9 +674,7 @@ impl AudioEngine {
             prebuf.stop_and_free();
         }
 
-        if !audio_ffmpeg::is_http_url(source_url)
-            && audio_ffmpeg::is_native_miniaudio_ext(source_url)
-        {
+        if !self.loudness_norm && audio_ffmpeg::is_native_miniaudio_ext(source_url) {
             let result = {
                 let mut backend = self.backend.as_ref().unwrap().lock().unwrap();
                 backend.load_file(source_url).map(|()| backend.duration())
@@ -694,6 +705,7 @@ impl AudioEngine {
         let tick = Arc::clone(&self.tick);
         let events = self.load_events();
         let has_duration = self.duration > 0.0;
+        let loudness_norm = self.loudness_norm;
         let loader = thread::Builder::new()
             .name("fp-loader".into())
             .stack_size(512 * 1024)
@@ -840,8 +852,14 @@ impl AudioEngine {
                     );
                 };
                 let stream = if tier == LoadTier::YtdlpPipe {
-                    FfmpegPcmStream::spawn_ytdlp_piped_ffmpeg(
-                        input, start_sec, push_pcm, on_ready, on_eof, on_error,
+                    FfmpegPcmStream::spawn_ytdlp_piped_ffmpeg_with_loudness(
+                        input,
+                        start_sec,
+                        loudness_norm,
+                        push_pcm,
+                        on_ready,
+                        on_eof,
+                        on_error,
                     )
                 } else {
                     let stream = resolved.unwrap();
@@ -852,6 +870,7 @@ impl AudioEngine {
                             user_agent: stream.user_agent,
                             referer: stream.referer,
                             container_fmt: stream.container_fmt,
+                            loudness_norm,
                         }),
                         push_pcm,
                         on_ready,
@@ -1017,6 +1036,10 @@ impl AudioEngine {
 
     pub fn seek_relative(&mut self, delta: f64) {
         self.seek_absolute(self.position + delta);
+    }
+
+    pub fn set_loudness_norm(&mut self, enabled: bool) {
+        self.loudness_norm = enabled;
     }
 
     pub fn set_volume(&mut self, vol: i32) {
@@ -1299,15 +1322,39 @@ mod tests {
 
     #[test]
     fn gapless_trigger_window_checks_bounds() {
-        assert_eq!(GAPLESS_TRIGGER_REMAINING_SECS, 5.0);
+        assert_eq!(GAPLESS_TRIGGER_REMAINING_SECS, 12.0);
         assert_eq!(GAPLESS_PREBUFFER_BYTES, 128 * 1024);
-        assert!(should_trigger_gapless(175.0, 180.0));
+        assert!(should_trigger_gapless(168.0, 180.0));
         assert!(should_trigger_gapless(179.5, 180.0));
-        assert!(!should_trigger_gapless(174.9, 180.0));
+        assert!(!should_trigger_gapless(167.9, 180.0));
         assert!(!should_trigger_gapless(179.95, 180.0));
         assert!(!should_trigger_gapless(180.0, 180.0));
         assert!(!should_trigger_gapless(0.0, 0.0));
         assert!(!should_trigger_gapless(f64::NAN, 180.0));
+    }
+
+    #[test]
+    fn prewarm_trigger_window_checks_bounds() {
+        assert_eq!(PREWARM_TRIGGER_REMAINING_SECS, 30.0);
+        assert!(!should_trigger_prewarm(149.9, 180.0));
+        assert!(should_trigger_prewarm(150.0, 180.0));
+        assert!(should_trigger_prewarm(179.5, 180.0));
+        assert!(!should_trigger_prewarm(0.0, 0.1));
+        assert!(!should_trigger_prewarm(180.0, 180.0));
+        assert!(!should_trigger_prewarm(-1.0, 0.0));
+        assert!(!should_trigger_prewarm(f64::NAN, 180.0));
+        assert!(!should_trigger_prewarm(0.0, f64::INFINITY));
+    }
+
+    #[test]
+    fn set_loudness_norm_toggles_from_off() {
+        let mut engine = AudioEngine::new(|| {}).unwrap();
+        assert!(!engine.loudness_norm);
+        engine.set_loudness_norm(true);
+        assert!(engine.loudness_norm);
+        engine.set_loudness_norm(false);
+        assert!(!engine.loudness_norm);
+        assert!(engine.backend.is_none());
     }
 
     #[test]

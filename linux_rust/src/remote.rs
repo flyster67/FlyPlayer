@@ -1,4 +1,4 @@
-//! Unix-socket CLI remote control (`flyplayer --toggle|--next|--prev|--status`).
+//! Unix-socket CLI remote control (`flyplayer --toggle|--next|--prev|--status|--join-jam`).
 //!
 //! On Linux, binds a `UnixListener` at `$XDG_RUNTIME_DIR/flyplayer.sock`
 //! (falling back to `/tmp/flyplayer-<uid>.sock`) on a single 128 KiB thread
@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaCommand {
     Toggle,
     Play,
@@ -15,18 +15,21 @@ pub enum MediaCommand {
     Next,
     Previous,
     Stop,
+    JoinJam(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteRequest {
     Command(MediaCommand),
     Status,
+    JoinJam(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     RunApp,
     Remote(RemoteRequest),
+    JoinJam(String),
     PrintHelp,
     PrintVersion,
     Error(String),
@@ -80,6 +83,47 @@ impl RemoteStatus {
     }
 }
 
+pub fn extract_jam_code_arg(input: &str) -> Option<String> {
+    if input.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let input = input.trim().to_ascii_uppercase();
+    if input.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let code = if let Some(path) = input.strip_prefix("FLYPLAYER://JAM/") {
+        let path = path.split('?').next()?;
+        path.strip_suffix('/').unwrap_or(path)
+    } else if let Some(url) = input
+        .strip_prefix("HTTPS://")
+        .or_else(|| input.strip_prefix("HTTP://"))
+    {
+        let (location, fragment) = url.split_once('#')?;
+        let (host, _) = location.split_once('/')?;
+        if host.is_empty()
+            || location.contains('?')
+            || !(location.ends_with("/JAM") || location.ends_with("/JAM.HTML"))
+        {
+            return None;
+        }
+        fragment
+    } else {
+        &input
+    };
+    let suffix = code.strip_prefix("FPJAM-").unwrap_or(code);
+    if !(8..=32).contains(&suffix.len()) || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(format!("FPJAM-{suffix}"))
+}
+
+fn join_jam_action(input: &str) -> CliAction {
+    match extract_jam_code_arg(input) {
+        Some(code) => CliAction::JoinJam(code),
+        None => CliAction::Error("Invalid jam code or link.".into()),
+    }
+}
+
 pub fn parse_cli_args<I, S>(args: I) -> CliAction
 where
     I: IntoIterator<Item = S>,
@@ -90,12 +134,19 @@ where
         return CliAction::RunApp;
     };
     let arg = first.as_ref();
-    if iter.next().is_some() {
+    if let Some(second) = iter.next() {
+        if arg == "--join-jam" && iter.next().is_none() {
+            return join_jam_action(second.as_ref());
+        }
         return CliAction::Error(format!(
             "Unexpected extra arguments after '{arg}'. Run `flyplayer --help` for usage."
         ));
     }
+    if let Some(value) = arg.strip_prefix("--join-jam=") {
+        return join_jam_action(value);
+    }
     match arg {
+        "--join-jam" => CliAction::Error("--join-jam requires a code or link.".into()),
         "--toggle" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Toggle)),
         "--play" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Play)),
         "--pause" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Pause)),
@@ -105,9 +156,18 @@ where
         "--status" => CliAction::Remote(RemoteRequest::Status),
         "--help" | "-h" => CliAction::PrintHelp,
         "--version" | "-V" => CliAction::PrintVersion,
-        other => CliAction::Error(format!(
-            "Unknown option '{other}'. Run `flyplayer --help` for usage."
-        )),
+        other => {
+            let link = other.trim().to_ascii_lowercase();
+            if link.starts_with("flyplayer://jam/")
+                || ((link.starts_with("http://") || link.starts_with("https://"))
+                    && (link.contains("/jam#") || link.contains("/jam.html#")))
+            {
+                return join_jam_action(other);
+            }
+            CliAction::Error(format!(
+                "Unknown option '{other}'. Run `flyplayer --help` for usage."
+            ))
+        }
     }
 }
 
@@ -125,6 +185,8 @@ pub fn help_text() -> &'static str {
         "  flyplayer --prev       Go to previous track\n",
         "  flyplayer --stop       Stop playback\n",
         "  flyplayer --status     Print current playback status as single-line JSON\n",
+        "  flyplayer --join-jam <code|link>  Join a Jam room\n",
+        "  flyplayer flyplayer://jam/<code>  Open a Jam invitation\n",
         "  flyplayer --version    Print version\n",
         "  flyplayer --help       Show this help\n",
     )
@@ -145,7 +207,7 @@ mod imp {
 
     const IO_TIMEOUT: Duration = Duration::from_secs(2);
     const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
-    const MAX_CMD_BYTES: usize = 128;
+    const MAX_CMD_BYTES: usize = 256;
 
     struct WakePipe {
         read: OwnedFd,
@@ -184,8 +246,11 @@ mod imp {
         PathBuf::from(format!("/tmp/flyplayer-{uid}.sock"))
     }
 
-    fn request_wire_str(req: RemoteRequest) -> &'static str {
+    fn request_wire_str(req: RemoteRequest) -> String {
         match req {
+            RemoteRequest::JoinJam(code) | RemoteRequest::Command(MediaCommand::JoinJam(code)) => {
+                return format!("join-jam {code}");
+            }
             RemoteRequest::Command(MediaCommand::Toggle) => "toggle",
             RemoteRequest::Command(MediaCommand::Play) => "play",
             RemoteRequest::Command(MediaCommand::Pause) => "pause",
@@ -194,9 +259,14 @@ mod imp {
             RemoteRequest::Command(MediaCommand::Stop) => "stop",
             RemoteRequest::Status => "status",
         }
+        .to_owned()
     }
 
     pub fn send_request_to(path: &Path, req: RemoteRequest) -> Result<String, String> {
+        let cmd = request_wire_str(req);
+        if cmd.contains(['\r', '\n']) || cmd.len() >= MAX_CMD_BYTES {
+            return Err("invalid jam code".into());
+        }
         let mut stream = UnixStream::connect(path).map_err(|err| {
             format!(
                 "Could not connect to running FlyPlayer instance ({}): {err}",
@@ -206,7 +276,6 @@ mod imp {
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-        let cmd = request_wire_str(req);
         writeln!(stream, "{cmd}").map_err(|err| format!("Failed to send command: {err}"))?;
 
         let mut line = String::new();
@@ -224,11 +293,16 @@ mod imp {
         Ok(trimmed)
     }
 
+    pub fn try_send_join_jam(code: &str) -> Result<(), String> {
+        send_request_to(&socket_path(), RemoteRequest::JoinJam(code.to_string())).map(|_| ())
+    }
+
     pub fn run_cli_remote(req: RemoteRequest) -> i32 {
         let path = socket_path();
+        let print_status = matches!(req, RemoteRequest::Status);
         match send_request_to(&path, req) {
             Ok(resp) => {
-                if matches!(req, RemoteRequest::Status) {
+                if print_status {
                     println!("{resp}");
                 }
                 0
@@ -397,8 +471,23 @@ mod imp {
                 return;
             }
         }
-        let cmd = line.trim();
+        let cmd = line.strip_suffix('\n').unwrap_or(&line);
+        let cmd = cmd.strip_suffix('\r').unwrap_or(cmd).trim_start();
+        if let Some(arg) = cmd.strip_prefix("join-jam ") {
+            let code = extract_jam_code_arg(arg)
+                .filter(|_| line.len() < MAX_CMD_BYTES || line.ends_with('\n'));
+            let reply = if let Some(code) = code {
+                on_command(MediaCommand::JoinJam(code));
+                "ok\n"
+            } else {
+                "err: invalid jam code\n"
+            };
+            let _ = stream.write_all(reply.as_bytes());
+            return;
+        }
+        let cmd = cmd.trim_end();
         let reply = match cmd {
+            "join-jam" => "err: invalid jam code\n".to_string(),
             "status" => {
                 let json = status
                     .lock()
@@ -440,6 +529,10 @@ mod imp {
 mod imp {
     use super::*;
 
+    pub fn try_send_join_jam(_code: &str) -> Result<(), String> {
+        Err("CLI remote control is supported on Linux.".into())
+    }
+
     pub fn run_cli_remote(_req: RemoteRequest) -> i32 {
         eprintln!("CLI remote control is supported on Linux.");
         1
@@ -459,11 +552,148 @@ mod imp {
     }
 }
 
-pub use imp::{run_cli_remote, RemoteServer};
+pub use imp::{run_cli_remote, try_send_join_jam, RemoteServer};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_jam_codes_and_links() {
+        for input in [
+            "FPJAM-ABCD1234",
+            "  fpjam-abcd1234  ",
+            "aBcD1234",
+            "flyplayer://jam/fpjam-abcd1234",
+            "FlyPlayer://JAM/abcd1234/?from=share",
+            "https://flyster67.github.io/FlyPlayer/jam#FPJAM-ABCD1234",
+            "HTTPS://example.org/Jam.HTML#abcd1234",
+            "http://example.org/jam#abcd1234",
+        ] {
+            assert_eq!(
+                extract_jam_code_arg(input).as_deref(),
+                Some("FPJAM-ABCD1234"),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            extract_jam_code_arg(&"a".repeat(32)),
+            Some(format!("FPJAM-{}", "A".repeat(32)))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_jam_codes_and_links() {
+        for input in [
+            "",
+            "   ",
+            "FPJAM-",
+            "1234567",
+            &"a".repeat(33),
+            "FPJAM-1234 5678",
+            "abcd1234\n",
+            "\rabcd1234",
+            "abcd\t1234",
+            "abcd\x001234",
+            "abcd1234\x7f",
+            "abcd123!",
+            "abcd123é",
+            "flyplayer://jam/abcd1234/extra",
+            "flyplayer://jam/abcd1234?x=\n",
+            "https:///jam#abcd1234",
+            "https://example.org/other#abcd1234",
+            "https://example.org/jam#abcd1234?x=1",
+            "ftp://example.org/jam#abcd1234",
+        ] {
+            assert_eq!(extract_jam_code_arg(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn parses_join_jam_flags_and_positional_links() {
+        let expected = CliAction::JoinJam("FPJAM-ABCD1234".into());
+        assert_eq!(parse_cli_args(["--join-jam", "abcd1234"]), expected);
+        for arg in [
+            "--join-jam=fpjam-abcd1234",
+            "--join-jam=flyplayer://jam/abcd1234",
+            "FlyPlayer://Jam/abcd1234",
+            "https://example.org/jam#abcd1234",
+            "HTTP://example.org/JAM.HTML#FPJAM-ABCD1234",
+        ] {
+            assert_eq!(parse_cli_args([arg]), expected);
+        }
+        for args in [
+            &["--join-jam"][..],
+            &["--join-jam="],
+            &["--join-jam=bad"],
+            &["--join-jam", "bad"],
+            &["--join-jam", "abcd1234", "extra"],
+            &["--join-jam=abcd1234", "extra"],
+            &["--status", "abcd1234"],
+            &["flyplayer://jam/abcd1234", "extra"],
+            &["flyplayer://jam/bad"],
+            &["https://example.org/jam#"],
+            &["abcd1234"],
+            &["FPJAM-ABCD1234"],
+        ] {
+            assert!(
+                matches!(parse_cli_args(args), CliAction::Error(_)),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_socket_join_jam_roundtrip() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Give the helper a private runtime directory without changing other tests' environment.
+        if std::env::var_os("FLYPLAYER_TEST_JAM_CLIENT").is_some() {
+            try_send_join_jam("fpjam-87654321").unwrap();
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("flyplayer_jam_{}", std::process::id()));
+        let path = dir.join("flyplayer.sock");
+        let (tx, rx) = mpsc::channel();
+        let mut server = RemoteServer::start_at(path.clone(), Arc::default(), move |cmd| {
+            tx.send(cmd).unwrap();
+        });
+        let link = format!("https://example.org/{}/jam#abcd1234", "a".repeat(110));
+        assert_eq!(
+            imp::send_request_to(&path, RemoteRequest::JoinJam(link)).unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            MediaCommand::JoinJam("FPJAM-ABCD1234".into())
+        );
+        let result = Command::new(std::env::current_exe().unwrap())
+            .arg("unix_socket_join_jam_roundtrip")
+            .env("FLYPLAYER_TEST_JAM_CLIENT", "1")
+            .env("XDG_RUNTIME_DIR", &dir)
+            .status()
+            .unwrap();
+        assert!(result.success());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            MediaCommand::JoinJam("FPJAM-87654321".into())
+        );
+        for wire in ["join-jam bad\n", "join-jam \n", "join-jam abcd1234\t\n"] {
+            let mut stream = UnixStream::connect(&path).unwrap();
+            stream.write_all(wire.as_bytes()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(stream).read_line(&mut reply).unwrap();
+            assert_eq!(reply, "err: invalid jam code\n");
+        }
+        assert!(rx.try_recv().is_err());
+        server.shutdown();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn parses_cli_flags_and_errors() {

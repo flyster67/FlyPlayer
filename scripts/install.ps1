@@ -46,6 +46,13 @@ try {
 }
 
 $exePath = Join-Path $installDir 'flyplayer.exe'
+$protocolKey = 'HKCU:\Software\Classes\flyplayer'
+New-Item -Path $protocolKey -Force | Out-Null
+Set-ItemProperty -Path $protocolKey -Name '(Default)' -Value 'URL:FlyPlayer Protocol'
+Set-ItemProperty -Path $protocolKey -Name 'URL Protocol' -Value ''
+$commandKey = Join-Path $protocolKey 'shell\open\command'
+New-Item -Path $commandKey -Force | Out-Null
+Set-ItemProperty -Path $commandKey -Name '(Default)' -Value "`"$exePath`" `"%1`""
 $shortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'FlyPlayer.lnk'
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)

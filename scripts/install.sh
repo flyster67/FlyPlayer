@@ -14,6 +14,10 @@ install -m 755 "$SCRIPT_DIR/flyplayer" "$BIN_DIR/flyplayer"
 ln -sf flyplayer "$BIN_DIR/flyplayer-linux"
 install -m 644 "$SCRIPT_DIR/flyplayer.desktop" "$APP_DIR/flyplayer.desktop"
 install -m 644 "$SCRIPT_DIR/flyplayer_icon.png" "$ICON_DIR/flyplayer.png"
+xdg-mime default flyplayer.desktop x-scheme-handler/flyplayer >/dev/null 2>&1 || true
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+fi
 
 if [ ! -f "$CONFIG_DIR/config.config" ] && [ -f "$SCRIPT_DIR/config.config" ]; then
     install -m 644 "$SCRIPT_DIR/config.config" "$CONFIG_DIR/config.config"

@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FlyPlayer Jam Invite</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e17;
+      --card: rgba(22, 27, 40, 0.82);
+      --border: rgba(255, 255, 255, 0.14);
+      --text: #f3f6fc;
+      --muted: rgba(226, 232, 240, 0.72);
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.16);
+      --err: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background:
+        radial-gradient(circle at 20% 15%, rgba(56, 189, 248, 0.18), transparent 45%),
+        radial-gradient(circle at 80% 85%, rgba(99, 102, 241, 0.14), transparent 50%),
+        var(--bg);
+      color: var(--text);
+    }
+    body {
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      padding: 28px;
+      border-radius: 20px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      text-align: center;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      margin-bottom: 14px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    p {
+      margin: 0 0 20px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .code-box {
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: #ffffff;
+      word-break: break-all;
+      margin-bottom: 16px;
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      flex: 1 1 160px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 11px 16px;
+      border-radius: 12px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    }
+    .btn-primary {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: var(--accent);
+    }
+    .btn-primary:hover {
+      background: rgba(56, 189, 248, 0.26);
+    }
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text);
+    }
+    .btn-secondary:hover {
+      background: rgba(255, 255, 255, 0.13);
+    }
+    .status {
+      margin: 14px 0 0;
+      font-size: 12px;
+      min-height: 16px;
+      color: var(--muted);
+    }
+    .status.error { color: var(--err); }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">FlyPlayer Jam</div>
+    <h1 id="heading">Joining Jam Session...</h1>
+    <p id="subtitle">Opening FlyPlayer on this device. If nothing happens, use the buttons below.</p>
+    <div id="codeBox" class="code-box hidden"></div>
+    <div id="actions" class="actions hidden">
+      <a id="openBtn" class="btn btn-primary" href="#">Open in FlyPlayer</a>
+      <button id="copyBtn" class="btn btn-secondary" type="button">Copy Room Code</button>
+    </div>
+    <p id="status" class="status"></p>
+  </main>
+  <script>
+    (function () {
+      "use strict";
+      var rawHash = window.location.hash || "";
+      var candidate = rawHash.replace(/^#+/, "").trim();
+      var heading = document.getElementById("heading");
+      var subtitle = document.getElementById("subtitle");
+      var codeBox = document.getElementById("codeBox");
+      var actions = document.getElementById("actions");
+      var openBtn = document.getElementById("openBtn");
+      var copyBtn = document.getElementById("copyBtn");
+      var status = document.getElementById("status");
+
+      function normalizeCode(input) {
+        if (!input) return null;
+        var clean = input.trim();
+        if (/^FPJAM-/i.test(clean)) {
+          clean = clean.slice(6);
+        }
+        if (!/^[A-Za-z0-9]{8,32}$/.test(clean)) {
+          return null;
+        }
+        return "FPJAM-" + clean.toUpperCase();
+      }
+
+      var code = normalizeCode(candidate);
+      if (!code) {
+        heading.textContent = "Invalid Jam Invite";
+        subtitle.textContent = "This link does not contain a valid FlyPlayer Jam room code (expected FPJAM-XXXXXXXX...).";
+        status.textContent = "Ask the host to share a fresh invite link.";
+        status.className = "status error";
+        return;
+      }
+
+      var deepLink = "flyplayer://jam/" + code;
+      codeBox.textContent = code;
+      codeBox.className = "code-box";
+      openBtn.setAttribute("href", deepLink);
+      actions.className = "actions";
+
+      copyBtn.addEventListener("click", function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(code).then(function () {
+            status.textContent = "Room code copied to clipboard.";
+            status.className = "status";
+          }).catch(function () {
+            fallbackCopy(code);
+          });
+        } else {
+          fallbackCopy(code);
+        }
+      });
+
+      function fallbackCopy(text) {
+        try {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+          status.textContent = "Room code copied to clipboard.";
+          status.className = "status";
+        } catch (err) {
+          status.textContent = "Select and copy the room code above.";
+          status.className = "status error";
+        }
+      }
+
+      window.location.href = deepLink;
+    })();
+  </script>
+</body>
+</html>
