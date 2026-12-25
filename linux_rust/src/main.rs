@@ -136,8 +136,10 @@ struct AppState {
     sleep_fade_active: bool,
     sleep_pre_fade_vol: Option<i32>,
     sleep_fade_step: u8,
+    sleep_gen: u64,
     radio_played_ids: HashSet<String>,
     radio_fetching: bool,
+    radio_gen: u64,
     prewarm_triggered_url: String,
     tiktok_ready_track: Option<Track>,
     spotify_cancel: Option<Arc<AtomicBool>>,
@@ -246,6 +248,18 @@ fn restore_sleep_fade_volume(state: &mut AppState, ui: &AppWindow) {
     state.sleep_fade_step = 0;
 }
 
+fn cancel_sleep_fade_if_active(state: &mut AppState, ui: &AppWindow) {
+    if !state.sleep_fade_active {
+        return;
+    }
+    state.sleep_gen = state.sleep_gen.wrapping_add(1);
+    restore_sleep_fade_volume(state, ui);
+    state.sleep_mode = SleepMode::Off;
+    state.sleep_deadline = None;
+    ui.set_sleep_mode(0);
+    ui.set_sleep_remaining_text(SharedString::default());
+}
+
 fn jam_role_to_i32(role: jam::JamRole) -> i32 {
     match role {
         jam::JamRole::Idle => 0,
@@ -320,13 +334,14 @@ fn apply_guest_jam_state(state: &mut AppState, ui: &AppWindow, payload: jam::Jam
             ..Default::default()
         };
         play_track(state, ui, track, None);
-        if target_pos > 0.5 {
-            state.jam_pending_seek = Some(target_pos);
-        }
         if payload.paused {
             state.audio.set_paused(true);
+            state.audio.position = target_pos;
+            update_playback_position(ui, target_pos);
             ui.set_is_playing(false);
             sync_external_media_state(state);
+        } else if target_pos > 0.5 {
+            state.jam_pending_seek = Some(target_pos);
         }
     } else {
         let currently_playing = state.audio.is_playing || state.audio.autoplay_on_load;
@@ -1120,6 +1135,7 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
                 ui.set_is_playing(state.audio.is_playing || state.audio.autoplay_on_load);
                 if state.audio.paused != paused {
                     if state.audio.paused {
+                        cancel_sleep_fade_if_active(state, ui);
                         save_current_session(state);
                     }
                     sync_external_media_state(state);
@@ -1145,12 +1161,15 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
             {
                 state.audio.set_paused(true);
                 ui.set_is_playing(false);
+                cancel_sleep_fade_if_active(state, ui);
                 save_current_session(state);
                 sync_external_media_state(state);
                 publish_jam_state(state);
             }
         }
         remote::MediaCommand::Stop => {
+            state.radio_gen = state.radio_gen.wrapping_add(1);
+            cancel_sleep_fade_if_active(state, ui);
             state.audio.stop();
             state.current_track = None;
             state.playing_index = None;
@@ -1945,6 +1964,7 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
     state.prewarm_triggered_url.clear();
     state.pending_resume_seek = None;
     state.jam_pending_seek = None;
+    state.radio_gen = state.radio_gen.wrapping_add(1);
     if let Some(vid) = search::extract_youtube_video_id_from_track(&track) {
         state.radio_played_ids.insert(vid);
     }
@@ -2570,18 +2590,19 @@ fn main() {
                                 match state.shuffle.on_track_finished(mode, current, queue_len) {
                                     Some(next) => play_track_at(&mut state, &ui, next),
                                     None => {
-                                        let radio_vid = if mode == RepeatMode::Off
+                                        let radio_ctx = if mode == RepeatMode::Off
                                             && state.config.radio_autoplay
                                             && !state.radio_fetching
+                                            && state.jam.role() != jam::JamRole::Guest
                                         {
-                                            state
-                                                .current_track
-                                                .as_ref()
-                                                .and_then(search::extract_youtube_video_id_from_track)
+                                            state.current_track.as_ref().and_then(|t| {
+                                                search::extract_youtube_video_id_from_track(t)
+                                                    .map(|vid| (vid, t.url.clone(), state.radio_gen))
+                                            })
                                         } else {
                                             None
                                         };
-                                        if let Some(video_id) = radio_vid {
+                                        if let Some((video_id, origin_url, expected_radio_gen)) = radio_ctx {
                                             state.radio_fetching = true;
                                             state.radio_played_ids.insert(video_id.clone());
                                             let played_ids = state.radio_played_ids.clone();
@@ -2603,6 +2624,21 @@ fn main() {
                                                         with_global_state(|rc| {
                                                             let mut s = rc.borrow_mut();
                                                             s.radio_fetching = false;
+                                                            let still_eligible = s.radio_gen
+                                                                == expected_radio_gen
+                                                                && s.config.radio_autoplay
+                                                                && s.audio.repeat_mode == RepeatMode::Off
+                                                                && s.jam.role() != jam::JamRole::Guest
+                                                                && s.sleep_mode != SleepMode::EndOfTrack
+                                                                && !s.audio.paused
+                                                                && !s.audio.is_playing
+                                                                && s.up_next.is_empty()
+                                                                && s.current_track
+                                                                    .as_ref()
+                                                                    .is_some_and(|t| t.url == origin_url);
+                                                            if !still_eligible {
+                                                                return;
+                                                            }
                                                             match result {
                                                                 Ok(tracks) => {
                                                                     let fresh: Vec<Track> = tracks
@@ -2840,8 +2876,10 @@ fn main() {
         sleep_fade_active: false,
         sleep_pre_fade_vol: None,
         sleep_fade_step: 0,
+        sleep_gen: 0,
         radio_played_ids: HashSet::new(),
         radio_fetching: false,
+        radio_gen: 0,
         prewarm_triggered_url: String::new(),
         tiktok_ready_track: None,
         spotify_cancel: None,
@@ -4142,6 +4180,9 @@ fn main() {
             let vol_i = vol.round() as i32;
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                if s.sleep_fade_active {
+                    s.sleep_pre_fade_vol = Some(vol_i.clamp(0, 100));
+                }
                 s.audio.set_volume(vol_i);
                 s.volume_dirty = true;
             });
@@ -5860,6 +5901,7 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 s.jam.leave();
+                s.jam_pending_seek = None;
             });
             ui.set_jam_role(0);
             ui.set_jam_room_code(SharedString::default());
@@ -5944,6 +5986,8 @@ fn main() {
             let mode = SleepMode::from_index(mode_idx);
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                s.sleep_gen = s.sleep_gen.wrapping_add(1);
+                let expected_sleep_gen = s.sleep_gen;
                 restore_sleep_fade_volume(&mut s, &ui);
                 s.sleep_mode = mode;
                 if let Some(total_secs) = mode.duration_secs() {
@@ -5959,7 +6003,9 @@ fn main() {
                             let Some(ui) = weak_fade.upgrade() else { return };
                             with_global_state(|rc| {
                                 let mut s = rc.borrow_mut();
-                                if s.sleep_mode.duration_secs().is_none() {
+                                if s.sleep_gen != expected_sleep_gen
+                                    || s.sleep_mode.duration_secs().is_none()
+                                {
                                     return;
                                 }
                                 let pre_vol = s.audio.volume;
