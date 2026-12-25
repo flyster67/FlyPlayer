@@ -24,9 +24,18 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
+import com.flyster67.flyplayer.data.DEFAULT_JAM_RELAY_URL
+import com.flyster67.flyplayer.data.Jam
+import com.flyster67.flyplayer.data.JamClient
+import com.flyster67.flyplayer.data.JamEvent
+import com.flyster67.flyplayer.data.JamPayload
+import com.flyster67.flyplayer.data.JamRole
 import com.flyster67.flyplayer.data.LibraryStore
 import com.flyster67.flyplayer.data.HomeSummary
+import com.flyster67.flyplayer.data.SavedSession
+import com.flyster67.flyplayer.data.SessionStore
 import com.flyster67.flyplayer.data.UiSettings
 import com.flyster67.flyplayer.data.UiSettingsStore
 import com.flyster67.flyplayer.data.buildHomeSummary
@@ -67,6 +76,48 @@ import java.util.concurrent.atomic.AtomicLong
 internal const val SPECULATIVE_PREWARM_LIMIT = 5
 internal const val SEARCH_SUGGESTION_LIMIT = 6
 internal const val SEARCH_SUGGESTION_DEBOUNCE_MS = 180L
+internal const val SLEEP_FADE_MS = 3_000L
+internal const val SLEEP_FADE_STEPS = 15
+
+enum class SleepTimerOption(val label: String, val durationMs: Long?) {
+    Off("Off", null),
+    Min15("15m", 15 * 60_000L),
+    Min30("30m", 30 * 60_000L),
+    Min60("60m", 60 * 60_000L),
+    EndOfTrack("End of Track", -1L),
+}
+
+internal fun computeSleepFadeVolume(baseVolume: Float, step: Int, totalSteps: Int): Float {
+    val safeBase = if (baseVolume.isFinite()) baseVolume.coerceIn(0f, 1f) else 1f
+    if (totalSteps <= 0) return 0f
+    val clampedStep = step.coerceIn(0, totalSteps)
+    val factor = 1f - (clampedStep.toFloat() / totalSteps.toFloat())
+    return (safeBase * factor).coerceIn(0f, 1f)
+}
+
+internal fun formatSleepRemaining(seconds: Int): String {
+    val safe = seconds.coerceAtLeast(0)
+    val mins = safe / 60
+    val secs = safe % 60
+    return if (mins > 0) String.format(java.util.Locale.US, "%d:%02d", mins, secs) else "${secs}s"
+}
+
+internal fun formatSessionPosition(positionSec: Double): String {
+    val safe = if (positionSec.isFinite()) positionSec.coerceAtLeast(0.0).toLong() else 0L
+    val mins = safe / 60L
+    val secs = safe % 60L
+    return String.format(java.util.Locale.US, "%d:%02d", mins, secs)
+}
+
+internal fun extractYouTubeVideoIdForRadio(track: Track): String? {
+    if (!track.source.equals(Track.SOURCE_YOUTUBE, ignoreCase = true)) {
+        return Online.extractYoutubeVideoId(track.url)
+    }
+    if (track.id.length == 11 && track.id.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+        return track.id
+    }
+    return Online.extractYoutubeVideoId(track.url)
+}
 
 internal fun mergeSearchSuggestions(
     localMatches: List<String>,
@@ -192,13 +243,53 @@ class PortSummary(val summary: String, val note: String, val failed: List<String
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private val store = LibraryStore(app.filesDir)
+    private val sessionStore = SessionStore(File(app.filesDir, "session.json"))
     private val uiSettingsStore = UiSettingsStore(File(app.filesDir, "ui_settings.json"))
     var uiSettings by mutableStateOf(uiSettingsStore.load())
         private set
 
+    var savedSession by mutableStateOf(sessionStore.load())
+        private set
+
+    var sleepTimerOption by mutableStateOf(SleepTimerOption.Off)
+        private set
+    var sleepTimerRemainingSec by mutableIntStateOf(0)
+        private set
+    private var sleepTimerJob: Job? = null
+    private var preFadeVolume: Float? = null
+
+    private val playedYoutubeIds = mutableSetOf<String>()
+    private var radioJob: Job? = null
+
+    private val jamClient = JamClient()
+    var jamRole by mutableStateOf(JamRole.Idle)
+        private set
+    var jamRoomCode by mutableStateOf<String?>(null)
+        private set
+    var jamStatus by mutableStateOf("")
+        private set
+    var jamError by mutableStateOf<String?>(null)
+        private set
+    var jamOpenRequested by mutableStateOf(false)
+        private set
+    private var applyingRemoteJam = false
+    private var lastRemoteJamUrl: String? = null
+    private var pendingDeepLinkJamCode: String? = null
+
     fun updateUiSettings(settings: UiSettings) {
-        uiSettings = settings
-        uiSettingsStore.save(settings)
+        val cleaned = settings.copy(jamRelayUrl = settings.jamRelayUrl.trim())
+        uiSettings = cleaned
+        uiSettingsStore.save(cleaned)
+        prefs.edit().putBoolean(PlaybackService.PREF_LOUDNESS_NORM, cleaned.loudnessNorm).apply()
+        sendLoudnessCommand(controller, cleaned.loudnessNorm)
+    }
+
+    private fun sendLoudnessCommand(player: MediaController?, enabled: Boolean) {
+        if (player == null) return
+        val args = Bundle().apply { putBoolean(PlaybackService.EXTRA_LOUDNESS_ENABLED, enabled) }
+        runCatching {
+            player.sendCustomCommand(SessionCommand(PlaybackService.ACTION_SET_LOUDNESS_NORM, Bundle.EMPTY), args)
+        }
     }
 
     private val localMetadata = LocalMetadataStore(app.filesDir)
@@ -333,15 +424,33 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val player = controller ?: return
             activeTrack = findTrack(mediaItem?.mediaId)
+            activeTrack?.let { extractYouTubeVideoIdForRadio(it)?.let { vid -> playedYoutubeIds.add(vid) } }
             if (mediaItem?.mediaId != trackedId || reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                 playTracker.onFinished()
                 trackedId = null
+            }
+            if (sleepTimerOption == SleepTimerOption.EndOfTrack && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                triggerSleepFadeAndPause(player)
             }
             sync(player)
             val queuedIndex = upNextTokens.indexOf(queueToken(mediaItem))
             if (queuedIndex >= 0) {
                 upNextQueue.removeAt(queuedIndex)
                 syncUpNext()
+            }
+            persistSession(player)
+            if (jamRole == JamRole.Host && !applyingRemoteJam) {
+                publishJamState(player)
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val player = controller ?: return
+            if (!isPlaying && preFadeVolume == null && player.currentMediaItem != null) {
+                persistSession(player)
+            }
+            if (jamRole == JamRole.Host && !applyingRemoteJam && !startingPlayback) {
+                publishJamState(player)
             }
         }
 
@@ -358,7 +467,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 pendingPlayTrackId = null
                 playTracker.onFinished()
                 trackedId = null
-                setStatus("Queue finished.")
+                persistSession(player)
+                if (sleepTimerOption == SleepTimerOption.EndOfTrack) {
+                    triggerSleepFadeAndPause(player)
+                } else if (uiSettings.radioAutoplay && repeatMode == Player.REPEAT_MODE_OFF) {
+                    fetchAndPlayRadio(player)
+                } else {
+                    setStatus("Queue finished.")
+                }
             } else if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
                 isBuffering = false
                 pendingPlayTrackId = null
@@ -367,6 +483,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        Online.initCacheDir(app.cacheDir)
         showRecents()
         if (uiSettings.startOnHome) setStatus("Home")
         controllerFuture.addListener({
@@ -379,7 +496,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             connected.addListener(listener)
             connected.volume = volume
             controller = connected
+            sendLoudnessCommand(connected, uiSettings.loudnessNorm)
             sync(connected)
+            pendingDeepLinkJamCode?.let { code ->
+                pendingDeepLinkJamCode = null
+                joinJam(code)
+            }
         }, ContextCompat.getMainExecutor(app))
     }
 
@@ -734,7 +856,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Like desktop: the list being shown becomes the queue. */
-    fun play(queue: List<Track>, index: Int) {
+    fun play(queue: List<Track>, index: Int, startPositionMs: Long = 0L, autoPlay: Boolean = true) {
         val player = controller ?: return
         val track = queue.getOrNull(index) ?: return
         playTracker.onPosition(player.currentPosition / 1000.0, player.isPlaying)
@@ -742,18 +864,25 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         trackedId = null
         playbackTracks = applyLocalMetadata(queue)
         val resolvedTrack = playbackTracks.getOrNull(index) ?: track
+        extractYouTubeVideoIdForRadio(resolvedTrack)?.let { playedYoutubeIds.add(it) }
         currentId = resolvedTrack.id
         activeTrack = resolvedTrack
         metadata = resolvedTrack.toMediaItem().mediaMetadata
         durationMs = resolvedTrack.durationSec.coerceAtLeast(0) * 1000L
-        isBuffering = !resolvedTrack.isLocal
-        pendingPlayTrackId = if (!resolvedTrack.isLocal) resolvedTrack.id else null
-        setStatus(if (resolvedTrack.isLocal) "Playing: ${resolvedTrack.title}" else "Buffering: ${resolvedTrack.title}")
+        isBuffering = !resolvedTrack.isLocal && autoPlay
+        pendingPlayTrackId = if (!resolvedTrack.isLocal && autoPlay) resolvedTrack.id else null
+        setStatus(
+            when {
+                !autoPlay -> "Paused: ${resolvedTrack.title}"
+                resolvedTrack.isLocal -> "Playing: ${resolvedTrack.title}"
+                else -> "Buffering: ${resolvedTrack.title}"
+            }
+        )
         startingPlayback = true
         try {
-            setPlaybackQueue(player, playbackTracks, index, 0L)
+            setPlaybackQueue(player, playbackTracks, index, startPositionMs.coerceAtLeast(0L))
             player.prepare()
-            player.play()
+            if (autoPlay) player.play() else player.pause()
         } finally {
             startingPlayback = false
         }
@@ -762,6 +891,256 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (!resolvedTrack.isLocal) {
             recordRecent(resolvedTrack)
+        }
+        persistSession(player, resolvedTrack, startPositionMs.coerceAtLeast(0L) / 1000.0)
+        if (jamRole == JamRole.Host && !applyingRemoteJam) {
+            publishJamState(player, resolvedTrack, paused = !autoPlay, posSecs = startPositionMs.coerceAtLeast(0L) / 1000.0)
+        }
+    }
+
+    private fun persistSession(
+        player: Player? = controller,
+        explicitTrack: Track? = null,
+        explicitPosSec: Double? = null,
+    ) {
+        val track = explicitTrack ?: currentTrack() ?: return
+        if (track.id.isBlank() && track.url.isBlank()) return
+        val posSec = explicitPosSec ?: ((player?.currentPosition ?: 0L).coerceAtLeast(0L) / 1000.0)
+        val safePos = if (posSec.isFinite()) posSec.coerceAtLeast(0.0) else 0.0
+        savedSession = SavedSession(track, safePos)
+        runCatching { sessionStore.save(track, safePos) }
+    }
+
+    fun resumeSavedSession() {
+        val session = savedSession ?: return
+        val posMs = (session.positionSec * 1000.0).toLong().coerceAtLeast(0L)
+        play(listOf(session.track), 0, startPositionMs = posMs)
+    }
+
+    private fun fetchAndPlayRadio(player: Player) {
+        val current = currentTrack() ?: return
+        val videoId = extractYouTubeVideoIdForRadio(current) ?: run {
+            setStatus("Queue finished.")
+            return
+        }
+        if (radioJob?.isActive == true) return
+        setStatus("Loading radio...")
+        val playedSnapshot = playedYoutubeIds.toSet() + videoId
+        radioJob = viewModelScope.launch {
+            val radioTracks = withContext(Dispatchers.IO) {
+                runCatching { Online.fetchRadioTracks(videoId, playedSnapshot) }.getOrDefault(emptyList())
+            }
+            if (radioTracks.isEmpty()) {
+                setStatus("Queue finished.")
+                return@launch
+            }
+            if (controller !== player) return@launch
+            val startIndex = playbackTracks.size
+            playbackTracks = playbackTracks + radioTracks
+            play(playbackTracks, startIndex)
+            setStatus("Radio: ${radioTracks.first().title}")
+        }
+    }
+
+    fun setSleepTimer(option: SleepTimerOption) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        restorePreFadeVolume()
+        sleepTimerOption = option
+        val duration = option.durationMs
+        if (duration == null) {
+            sleepTimerRemainingSec = 0
+            setStatus("Sleep timer off")
+            return
+        }
+        if (duration < 0L) {
+            sleepTimerRemainingSec = 0
+            setStatus("Sleep timer: end of track")
+            return
+        }
+        sleepTimerRemainingSec = (duration / 1000L).toInt()
+        setStatus("Sleep timer: ${option.label}")
+        sleepTimerJob = viewModelScope.launch {
+            var remainingMs = duration
+            while (remainingMs > SLEEP_FADE_MS && isActive) {
+                sleepTimerRemainingSec = ((remainingMs + 999L) / 1000L).toInt()
+                delay(1_000L)
+                remainingMs -= 1_000L
+            }
+            if (isActive) {
+                controller?.let { runSleepFadeAndPause(it) } ?: run {
+                    sleepTimerOption = SleepTimerOption.Off
+                    sleepTimerRemainingSec = 0
+                }
+            }
+        }
+    }
+
+    private fun triggerSleepFadeAndPause(player: Player) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = viewModelScope.launch {
+            runSleepFadeAndPause(player)
+        }
+    }
+
+    private suspend fun runSleepFadeAndPause(player: Player) {
+        val baseVol = preFadeVolume ?: volume
+        preFadeVolume = baseVol
+        val stepDelayMs = SLEEP_FADE_MS / SLEEP_FADE_STEPS
+        for (step in 1..SLEEP_FADE_STEPS) {
+            val remaining = SLEEP_FADE_MS - step * stepDelayMs
+            sleepTimerRemainingSec = ((remaining + 999L) / 1000L).toInt().coerceAtLeast(0)
+            player.volume = computeSleepFadeVolume(baseVol, step, SLEEP_FADE_STEPS)
+            delay(stepDelayMs)
+        }
+        player.pause()
+        restorePreFadeVolume()
+        sleepTimerOption = SleepTimerOption.Off
+        sleepTimerRemainingSec = 0
+        persistSession(player)
+        setStatus("Sleep timer paused playback")
+    }
+
+    private fun restorePreFadeVolume() {
+        val saved = preFadeVolume ?: return
+        preFadeVolume = null
+        controller?.volume = saved
+    }
+
+    fun consumeJamOpenRequest() {
+        jamOpenRequested = false
+    }
+
+    fun handleJamDeepLink(code: String) {
+        jamOpenRequested = true
+        if (controller == null) {
+            pendingDeepLinkJamCode = code
+            jamRoomCode = code
+            jamStatus = "Connecting to $code..."
+            return
+        }
+        joinJam(code)
+    }
+
+    fun hostJam(): String {
+        jamError = null
+        val relay = uiSettings.jamRelayUrl.ifBlank { DEFAULT_JAM_RELAY_URL }
+        val code = jamClient.host(relay, ::handleJamEvent)
+        publishJamState()
+        return code
+    }
+
+    fun joinJam(input: String): Boolean {
+        jamError = null
+        val relay = uiSettings.jamRelayUrl.ifBlank { DEFAULT_JAM_RELAY_URL }
+        val result = jamClient.join(input, relay, ::handleJamEvent)
+        return result.fold(
+            onSuccess = { true },
+            onFailure = { err ->
+                jamError = err.message ?: "Invalid Jam code or link"
+                false
+            },
+        )
+    }
+
+    fun leaveJam() {
+        jamClient.leave()
+        lastRemoteJamUrl = null
+        jamRole = JamRole.Idle
+        jamRoomCode = null
+        jamStatus = ""
+        jamError = null
+    }
+
+    private fun publishJamState(
+        player: Player? = controller,
+        explicitTrack: Track? = null,
+        paused: Boolean? = null,
+        posSecs: Double? = null,
+    ) {
+        if (jamRole != JamRole.Host) return
+        val track = explicitTrack ?: currentTrack() ?: return
+        if (track.url.isBlank() || track.isLocal) return
+        val isPaused = paused ?: !(player?.playWhenReady == true && player.isPlaying)
+        val pos = posSecs ?: ((player?.currentPosition ?: 0L).coerceAtLeast(0L) / 1000.0)
+        val payload = JamPayload(
+            trackUrl = track.url,
+            title = track.title,
+            artist = track.artist,
+            source = track.source,
+            paused = isPaused,
+            posSecs = pos,
+            updatedAtMs = Jam.nowUnixMs(),
+            hostName = uiSettings.displayName.ifBlank { "Host" },
+        )
+        jamClient.publish(payload)
+    }
+
+    private fun handleJamEvent(event: JamEvent) {
+        viewModelScope.launch(Dispatchers.Main) {
+            when (event) {
+                is JamEvent.Connected -> {
+                    jamRole = event.role
+                    jamRoomCode = event.code
+                    jamError = null
+                }
+                is JamEvent.Status -> {
+                    jamStatus = event.message
+                }
+                is JamEvent.Error -> {
+                    jamError = event.message
+                }
+                is JamEvent.Left -> {
+                    jamRole = JamRole.Idle
+                    jamRoomCode = null
+                    jamStatus = ""
+                    lastRemoteJamUrl = null
+                }
+                is JamEvent.State -> {
+                    if (jamRole == JamRole.Guest) {
+                        applyRemoteJamState(event.payload)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyRemoteJamState(payload: JamPayload) {
+        val player = controller ?: return
+        val targetPosSecs = Jam.computeTargetPosition(payload, Jam.nowUnixMs())
+        val targetPosMs = (targetPosSecs * 1000.0).toLong().coerceAtLeast(0L)
+        val current = currentTrack()
+        applyingRemoteJam = true
+        try {
+            val sameTrack = current?.url == payload.trackUrl || lastRemoteJamUrl == payload.trackUrl
+            if (!sameTrack) {
+                lastRemoteJamUrl = payload.trackUrl
+                val source = payload.source.ifBlank { Track.SOURCE_YOUTUBE }
+                val id = Online.extractYoutubeVideoId(payload.trackUrl) ?: payload.trackUrl
+                val remoteTrack = Track(
+                    id = id,
+                    title = payload.title.ifBlank { "Jam Track" },
+                    artist = payload.artist.ifBlank { payload.hostName },
+                    url = payload.trackUrl,
+                    artUrl = "",
+                    durationSec = 0,
+                    source = source,
+                )
+                play(listOf(remoteTrack), 0, startPositionMs = targetPosMs, autoPlay = !payload.paused)
+                jamStatus = "Synced: ${remoteTrack.title}"
+            } else {
+                val currentPosSecs = player.currentPosition.coerceAtLeast(0L) / 1000.0
+                if (Jam.shouldNudgeSeek(currentPosSecs, targetPosSecs)) {
+                    player.seekTo(targetPosMs)
+                }
+                if (payload.paused && player.playWhenReady) {
+                    player.pause()
+                } else if (!payload.paused && !player.playWhenReady) {
+                    player.play()
+                }
+            }
+        } finally {
+            applyingRemoteJam = false
         }
     }
 
@@ -937,8 +1316,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val player = controller ?: return
         if (player.isPlaying) {
             player.pause()
+            persistSession(player)
+            if (jamRole == JamRole.Host && !applyingRemoteJam) {
+                publishJamState(player, paused = true)
+            }
         } else {
             player.play()
+            if (jamRole == JamRole.Host && !applyingRemoteJam) {
+                publishJamState(player, paused = false)
+            }
         }
     }
 
@@ -951,7 +1337,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun seekTo(positionMs: Long) {
-        controller?.seekTo(positionMs)
+        val player = controller ?: return
+        player.seekTo(positionMs)
+        persistSession(player, explicitPosSec = positionMs.coerceAtLeast(0L) / 1000.0)
+        if (jamRole == JamRole.Host && !applyingRemoteJam) {
+            publishJamState(player, posSecs = positionMs.coerceAtLeast(0L) / 1000.0)
+        }
     }
 
     fun changeVolume(value: Float) {
@@ -1257,6 +1648,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        persistSession()
+        jamClient.leave()
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        restorePreFadeVolume()
+        radioJob?.cancel()
+        radioJob = null
         cancelSpeculativePrewarm()
         clearSearchSuggestions()
         closeArtist()
