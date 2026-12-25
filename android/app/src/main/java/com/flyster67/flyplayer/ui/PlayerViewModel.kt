@@ -64,7 +64,51 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-internal const val SPECULATIVE_PREWARM_LIMIT = 3
+internal const val SPECULATIVE_PREWARM_LIMIT = 5
+internal const val SEARCH_SUGGESTION_LIMIT = 6
+internal const val SEARCH_SUGGESTION_DEBOUNCE_MS = 180L
+
+internal fun mergeSearchSuggestions(
+    localMatches: List<String>,
+    remote: List<String>,
+    max: Int = SEARCH_SUGGESTION_LIMIT,
+): List<String> {
+    if (max <= 0) return emptyList()
+    val seen = LinkedHashSet<String>()
+    val out = mutableListOf<String>()
+    for (candidate in localMatches + remote) {
+        val trimmed = candidate.trim()
+        if (trimmed.isEmpty()) continue
+        if (seen.add(trimmed.lowercase())) {
+            out.add(trimmed)
+            if (out.size >= max) break
+        }
+    }
+    return out
+}
+
+internal fun collectLocalSuggestions(
+    query: String,
+    tracks: List<Track>,
+    max: Int = SEARCH_SUGGESTION_LIMIT,
+): List<String> {
+    val needle = query.trim().lowercase()
+    if (needle.isEmpty() || max <= 0) return emptyList()
+    val prefixMatches = mutableListOf<String>()
+    val substringMatches = mutableListOf<String>()
+    for (track in tracks) {
+        for (value in listOf(track.title, track.artist)) {
+            val trimmed = value.trim()
+            if (trimmed.isEmpty()) continue
+            val lower = trimmed.lowercase()
+            when {
+                lower.startsWith(needle) -> prefixMatches.add(trimmed)
+                lower.contains(needle) -> substringMatches.add(trimmed)
+            }
+        }
+    }
+    return mergeSearchSuggestions(prefixMatches, substringMatches, max)
+}
 
 internal data class BufferingState(
     val isBuffering: Boolean,
@@ -223,6 +267,28 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var speculativeJob: Job? = null
     private val speculativeGeneration = AtomicLong(0L)
 
+    var searchSuggestions by mutableStateOf<List<String>>(emptyList())
+        private set
+    private var suggestJob: Job? = null
+    private var suggestGeneration = 0L
+
+    var artistSheetOpen by mutableStateOf(false)
+        private set
+    var artistName by mutableStateOf("")
+        private set
+    var artistSource by mutableStateOf("")
+        private set
+    var artistBrowserUrl by mutableStateOf<String?>(null)
+        private set
+    var artistTracks by mutableStateOf<List<Track>>(emptyList())
+        private set
+    var artistLoading by mutableStateOf(false)
+        private set
+    var artistError by mutableStateOf<String?>(null)
+        private set
+    private var artistJob: Job? = null
+    private var artistGeneration = 0L
+
     var portProgress by mutableStateOf<String?>(null)
         private set
     var portSummary by mutableStateOf<PortSummary?>(null)
@@ -375,6 +441,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Status shown when switching tabs, mirroring the desktop counts. */
     fun onSourceSelected(source: Source, query: String) {
+        clearSearchSuggestions()
         when (source) {
             Source.Home -> {
                 loadStats()
@@ -433,6 +500,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Desktop search box: empty shows the recent mix, a pasted link plays directly, anything else searches. */
     fun search(query: String) {
+        clearSearchSuggestions()
         val trimmed = query.trim()
         lastQuery = trimmed
         searchJob?.cancel()
@@ -1079,8 +1147,119 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         portCancel?.set(true)
     }
 
+    fun updateSearchSuggestions(query: String, onlineSource: OnlineSource?) {
+        suggestJob?.cancel()
+        val gen = ++suggestGeneration
+        val trimmed = query.trim()
+        if (onlineSource == null || trimmed.isEmpty() ||
+            trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            searchSuggestions = emptyList()
+            return
+        }
+        val localMatches = collectLocalSuggestions(trimmed, recents + library, SEARCH_SUGGESTION_LIMIT)
+        searchSuggestions = localMatches
+        suggestJob = viewModelScope.launch {
+            delay(SEARCH_SUGGESTION_DEBOUNCE_MS)
+            val remote = withContext(Dispatchers.IO) {
+                runCatching { Online.fetchSearchSuggestions(trimmed, SEARCH_SUGGESTION_LIMIT) }
+                    .getOrDefault(emptyList())
+            }
+            if (suggestGeneration == gen) {
+                searchSuggestions = mergeSearchSuggestions(localMatches, remote, SEARCH_SUGGESTION_LIMIT)
+            }
+        }
+    }
+
+    fun clearSearchSuggestions() {
+        suggestGeneration++
+        suggestJob?.cancel()
+        suggestJob = null
+        searchSuggestions = emptyList()
+    }
+
+    fun openArtist(track: Track) {
+        openArtistByName(
+            name = track.artist,
+            channelId = track.channelId,
+            channelUrl = track.channelUrl,
+            source = track.source,
+        )
+    }
+
+    fun openArtistByName(
+        name: String,
+        channelId: String? = null,
+        channelUrl: String? = null,
+        source: String = "",
+    ) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        artistJob?.cancel()
+        val gen = ++artistGeneration
+        val resolvedSource = source.ifBlank { online.label }
+        artistSheetOpen = true
+        artistName = trimmed
+        artistSource = resolvedSource
+        artistBrowserUrl = Online.artistBrowserUrl(trimmed, channelId, channelUrl, resolvedSource)
+        artistTracks = emptyList()
+        artistError = null
+        if (resolvedSource.equals(Track.SOURCE_LOCAL, ignoreCase = true)) {
+            artistTracks = library.filter { it.artist.equals(trimmed, ignoreCase = true) }
+            artistLoading = false
+            return
+        }
+        artistLoading = true
+        artistJob = viewModelScope.launch {
+            try {
+                val tracks = withContext(Dispatchers.IO) {
+                    Online.fetchArtistTracks(trimmed, channelId, channelUrl, resolvedSource)
+                }
+                if (artistGeneration == gen) {
+                    artistTracks = tracks
+                    if (tracks.isEmpty()) {
+                        artistError = "No tracks found for this artist."
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (artistGeneration == gen) {
+                    artistError = e.message ?: "Unable to load artist tracks"
+                }
+            } finally {
+                if (artistGeneration == gen) {
+                    artistLoading = false
+                }
+            }
+        }
+    }
+
+    fun closeArtist() {
+        artistGeneration++
+        artistJob?.cancel()
+        artistJob = null
+        artistSheetOpen = false
+        artistTracks = emptyList()
+        artistLoading = false
+        artistError = null
+        artistBrowserUrl = null
+    }
+
+    fun playArtistAll(shuffle: Boolean = false) {
+        if (artistTracks.isEmpty()) return
+        if (shuffle) {
+            shuffleTracks(artistTracks)
+        } else {
+            play(artistTracks, 0)
+        }
+    }
+
     override fun onCleared() {
         cancelSpeculativePrewarm()
+        clearSearchSuggestions()
+        closeArtist()
         statsTicker?.cancel()
         closeLyrics()
         closeStats()

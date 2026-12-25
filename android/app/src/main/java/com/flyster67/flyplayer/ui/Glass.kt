@@ -74,6 +74,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -317,6 +318,7 @@ fun TrackRow(
     height: Dp = Dp.Unspecified,
     onQueue: (() -> Unit)? = null,
     onEdit: (() -> Unit)? = null,
+    onArtistClick: (() -> Unit)? = null,
 ) {
     val theme = LocalFlyTheme.current
     val compact = theme.uiDensity == UiDensity.Compact
@@ -354,11 +356,23 @@ fun TrackRow(
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     textAlign = textAlign, style = textStyle, modifier = Modifier.fillMaxWidth(),
                 )
-                Text(
-                    track.artist, color = theme.border.a(0.66f), fontSize = 11.5.sp.scaled(theme.fontScale),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    textAlign = textAlign, style = textStyle, modifier = Modifier.fillMaxWidth(),
-                )
+                if (onArtistClick != null && track.artist.isNotBlank()) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = if (rtl) Alignment.CenterEnd else Alignment.CenterStart) {
+                        Text(
+                            track.artist, color = theme.border.a(0.76f), fontSize = 11.5.sp.scaled(theme.fontScale),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            textAlign = textAlign,
+                            style = textStyle.copy(textDecoration = TextDecoration.Underline),
+                            modifier = Modifier.clickable(role = Role.Button, onClickLabel = "Open artist", onClick = onArtistClick),
+                        )
+                    }
+                } else {
+                    Text(
+                        track.artist, color = theme.border.a(0.66f), fontSize = 11.5.sp.scaled(theme.fontScale),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        textAlign = textAlign, style = textStyle, modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             Box(Modifier.width(44.dp).height(20.dp).clip(RoundedCornerShape(6.dp)).background(theme.border.a(0.06f)), contentAlignment = Alignment.Center) {
                 Text(

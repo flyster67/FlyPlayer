@@ -82,12 +82,22 @@ object Online {
     private const val TV_EMBEDDED_URL = "https://www.youtube.com/"
 
     private const val INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+    private const val INNERTUBE_BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
     private const val INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    private const val INNERTUBE_VIDEOS_TAB_PARAMS = "EgZ2aWRlb3PyBgQKAjoA"
     private const val INNERTUBE_CONNECT_TIMEOUT_MS = 4_000
     private const val INNERTUBE_READ_TIMEOUT_MS = 5_000
     private const val INNERTUBE_MAX_BYTES = 2 * 1024 * 1024
     private const val SOUNDCLOUD_HOME_URL = "https://soundcloud.com/"
     private const val SOUNDCLOUD_RESOLVE_URL = "https://api-v2.soundcloud.com/resolve"
+    private const val SOUNDCLOUD_SEARCH_URL = "https://api-v2.soundcloud.com/search/tracks"
+    private const val SOUNDCLOUD_USERS_URL = "https://api-v2.soundcloud.com/users"
+    private const val SOUNDCLOUD_PAGE_SIZE = 20
+    private const val ARTIST_MAX_TRACKS = 25
+    private const val SUGGEST_URL = "https://suggestqueries.google.com/complete/search"
+    private const val SUGGEST_CONNECT_TIMEOUT_MS = 3_000
+    private const val SUGGEST_READ_TIMEOUT_MS = 3_000
+    private const val SUGGEST_MAX_BYTES = 64 * 1024
     private const val SOUNDCLOUD_CONNECT_TIMEOUT_MS = 4_000
     private const val SOUNDCLOUD_READ_TIMEOUT_MS = 5_000
     private const val SOUNDCLOUD_MAX_BYTES = 512 * 1024
@@ -123,8 +133,11 @@ object Online {
         val next: Page? = null,
         val extractor: SearchExtractor? = null,
         val continuationToken: String? = null,
+        val soundCloudQuery: String? = null,
+        val soundCloudOffset: Int = 0,
+        val soundCloudHasMore: Boolean = false,
     ) {
-        val hasMore: Boolean get() = next != null || !continuationToken.isNullOrBlank()
+        val hasMore: Boolean get() = next != null || !continuationToken.isNullOrBlank() || soundCloudHasMore
     }
 
     private data class CacheEntry(val stream: ResolvedStream, val expiresAtMs: Long)
@@ -164,6 +177,11 @@ object Online {
             if (fast != null && fast.tracks.isNotEmpty()) {
                 return fast
             }
+        } else if (source == OnlineSource.SoundCloud) {
+            val fast = runCatching { searchSoundCloudDirect(query, offset = 0) }.getOrNull()
+            if (fast != null && fast.tracks.isNotEmpty()) {
+                return fast
+            }
         }
         val filter = when (source) {
             OnlineSource.YouTube -> YoutubeSearchQueryHandlerFactory.VIDEOS
@@ -181,10 +199,130 @@ object Online {
             return runCatching { searchInnertubeContinuation(previous.continuationToken) }
                 .getOrDefault(Results(emptyList()))
         }
+        if (source == OnlineSource.SoundCloud && previous.soundCloudQuery != null) {
+            if (!previous.soundCloudHasMore) return Results(emptyList())
+            return runCatching { searchSoundCloudDirect(previous.soundCloudQuery, previous.soundCloudOffset) }
+                .getOrNull() ?: Results(emptyList())
+        }
         val extractor = previous.extractor ?: return Results(emptyList())
         val next = previous.next ?: return Results(emptyList())
         val page = extractor.getPage(next)
         return Results(page.items.toTracks(source), page.nextPage, extractor)
+    }
+
+    fun artistBrowserUrl(
+        artistName: String,
+        channelId: String?,
+        channelUrl: String?,
+        source: String,
+    ): String? {
+        if (source.equals(Track.SOURCE_LOCAL, ignoreCase = true)) return null
+        val url = channelUrl?.trim().orEmpty()
+        if (isHttpUrl(url)) return url
+        val name = artistName.trim()
+        val cid = channelId?.trim().orEmpty()
+        return when {
+            source.equals(Track.SOURCE_YOUTUBE, ignoreCase = true) -> when {
+                cid.isNotEmpty() -> "https://www.youtube.com/channel/$cid"
+                name.isNotEmpty() -> "https://www.youtube.com/results?search_query=${urlEncode(name)}"
+                else -> null
+            }
+            source.equals(Track.SOURCE_SOUNDCLOUD, ignoreCase = true) -> {
+                if (name.isNotEmpty()) "https://soundcloud.com/search/sounds?q=${urlEncode(name)}" else null
+            }
+            else -> null
+        }
+    }
+
+    fun fetchArtistTracks(
+        artistName: String,
+        channelId: String?,
+        channelUrl: String?,
+        source: String,
+    ): List<Track> {
+        if (source.equals(Track.SOURCE_LOCAL, ignoreCase = true)) return emptyList()
+        val name = artistName.trim()
+        val cid = channelId?.trim().takeIf { !it.isNullOrEmpty() }
+        val curl = channelUrl?.trim().takeIf { !it.isNullOrEmpty() }
+        return when {
+            source.equals(Track.SOURCE_YOUTUBE, ignoreCase = true) -> {
+                if (cid != null) {
+                    val browseVideos = fetchInnertubeBrowse(cid, INNERTUBE_VIDEOS_TAB_PARAMS, name, cid, curl)
+                    if (browseVideos.isNotEmpty()) return browseVideos
+                    val browseDefault = fetchInnertubeBrowse(cid, null, name, cid, curl)
+                    if (browseDefault.isNotEmpty()) return browseDefault
+                }
+                if (name.isNotEmpty()) {
+                    runCatching { searchInnertube(name)?.tracks.orEmpty() }.getOrDefault(emptyList())
+                        .take(ARTIST_MAX_TRACKS)
+                } else {
+                    emptyList()
+                }
+            }
+            source.equals(Track.SOURCE_SOUNDCLOUD, ignoreCase = true) -> {
+                val userId = when {
+                    cid != null && cid.all { it.isDigit() } -> cid
+                    curl != null && isHttpUrl(curl) && curl.contains("soundcloud.com", ignoreCase = true) -> {
+                        resolveSoundCloudUserId(curl)
+                    }
+                    else -> null
+                }
+                if (userId != null) {
+                    val resp = getSoundCloudJsonWithRefresh { id ->
+                        "$SOUNDCLOUD_USERS_URL/$userId/tracks?client_id=$id&limit=$ARTIST_MAX_TRACKS"
+                    }
+                    val tracks = if (resp != null && resp.first in 200..299) {
+                        parseSoundCloudTracksJson(resp.second, maxTracks = ARTIST_MAX_TRACKS).first
+                    } else {
+                        emptyList()
+                    }
+                    if (tracks.isNotEmpty()) return tracks
+                }
+                if (name.isNotEmpty()) {
+                    val direct = runCatching { searchSoundCloudDirect(name, offset = 0)?.tracks.orEmpty() }
+                        .getOrDefault(emptyList())
+                    if (direct.isNotEmpty()) return direct.take(ARTIST_MAX_TRACKS)
+                    runCatching { search(OnlineSource.SoundCloud, name).tracks }.getOrDefault(emptyList())
+                        .take(ARTIST_MAX_TRACKS)
+                } else {
+                    emptyList()
+                }
+            }
+            else -> emptyList()
+        }
+    }
+
+    fun fetchSearchSuggestions(query: String, max: Int = 6): List<String> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty() || isHttpUrl(trimmed) || max <= 0) return emptyList()
+        val url = "$SUGGEST_URL?client=firefox&ds=yt&q=${urlEncode(trimmed)}"
+        val resp = getHttp(
+            url = url,
+            userAgent = WEB_USER_AGENT,
+            maxBytes = SUGGEST_MAX_BYTES,
+            connectTimeoutMs = SUGGEST_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = SUGGEST_READ_TIMEOUT_MS,
+        ) ?: return emptyList()
+        if (resp.first !in 200..299) return emptyList()
+        return parseSearchSuggestionsJson(resp.second, max)
+    }
+
+    fun parseSearchSuggestionsJson(json: String, max: Int = 6): List<String> {
+        if (max <= 0 || json.isBlank()) return emptyList()
+        val root = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        val items = root.optJSONArray(1) ?: return emptyList()
+        val seen = LinkedHashSet<String>()
+        val out = mutableListOf<String>()
+        for (i in 0 until items.length()) {
+            val suggestion = (items.opt(i) as? String)?.trim().orEmpty()
+            if (suggestion.isEmpty()) continue
+            val key = suggestion.lowercase()
+            if (seen.add(key)) {
+                out.add(suggestion)
+                if (out.size >= max) break
+            }
+        }
+        return out
     }
 
     /** A pasted song link, played directly like the desktop's URL paste. */
@@ -402,6 +540,120 @@ object Online {
         return root.optString("url").trim().takeIf { it.startsWith("https://") || it.startsWith("http://") }
     }
 
+    fun parseSoundCloudTracksJson(json: String, maxTracks: Int = SOUNDCLOUD_PAGE_SIZE): Pair<List<Track>, Boolean> {
+        if (maxTracks <= 0 || json.isBlank()) return emptyList<Track>() to false
+        val trimmed = json.trim()
+        val collection: JSONArray?
+        val hasNextHref: Boolean
+        if (trimmed.startsWith('[')) {
+            collection = runCatching { JSONArray(trimmed) }.getOrNull()
+            hasNextHref = false
+        } else {
+            val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return emptyList<Track>() to false
+            collection = root.optJSONArray("collection")
+            hasNextHref = root.optString("next_href").trim().let { it.isNotEmpty() && it != "null" }
+        }
+        if (collection == null) return emptyList<Track>() to false
+        val tracks = mutableListOf<Track>()
+        for (i in 0 until collection.length()) {
+            val item = collection.optJSONObject(i) ?: continue
+            val track = parseSoundCloudTrackObject(item) ?: continue
+            tracks.add(track)
+            if (tracks.size >= maxTracks) break
+        }
+        val hasMore = hasNextHref || collection.length() >= maxTracks
+        return tracks to hasMore
+    }
+
+    private fun parseSoundCloudTrackObject(item: JSONObject): Track? {
+        val kind = item.optString("kind")
+        if (kind.isNotEmpty() && !kind.equals("track", ignoreCase = true)) return null
+        val permalinkUrl = item.optString("permalink_url").trim()
+        if (!isHttpUrl(permalinkUrl)) return null
+        val title = item.optString("title").trim()
+        if (title.isEmpty()) return null
+        val user = item.optJSONObject("user")
+        val artist = user?.optString("username")?.trim().orEmpty()
+        val artUrl = item.optString("artwork_url").trim().takeIf { it.isNotEmpty() && it != "null" }
+            ?: user?.optString("avatar_url")?.trim().takeIf { !it.isNullOrEmpty() && it != "null" }
+            ?: ""
+        val durationMs = item.optLong("duration", 0L).takeIf { it > 0L }
+            ?: item.optLong("full_duration", 0L).coerceAtLeast(0L)
+        val durationSec = (durationMs / 1000L).toInt().coerceAtLeast(0)
+        val channelId = user?.let { u ->
+            val numeric = u.optLong("id", 0L)
+            if (numeric > 0L) numeric.toString() else u.optString("id").trim().takeIf { it.isNotEmpty() && it != "null" }
+        }
+        val channelUrl = user?.optString("permalink_url")?.trim()?.takeIf { isHttpUrl(it) }
+        return Track(
+            id = permalinkUrl,
+            title = title,
+            artist = artist,
+            url = permalinkUrl,
+            artUrl = artUrl,
+            durationSec = durationSec,
+            source = Track.SOURCE_SOUNDCLOUD,
+            channelId = channelId,
+            channelUrl = channelUrl,
+        )
+    }
+
+    fun parseInnertubeBrowseJson(
+        json: String,
+        fallbackArtist: String = "",
+        fallbackChannelId: String? = null,
+        fallbackChannelUrl: String? = null,
+        maxTracks: Int = ARTIST_MAX_TRACKS,
+    ): List<Track> {
+        if (maxTracks <= 0 || json.isBlank()) return emptyList()
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val tracks = mutableListOf<Track>()
+        val seenIds = HashSet<String>()
+        collectBrowseVideos(root, tracks, seenIds, maxTracks, fallbackArtist, fallbackChannelId, fallbackChannelUrl, depth = 0)
+        return tracks
+    }
+
+    private fun collectBrowseVideos(
+        node: Any?,
+        out: MutableList<Track>,
+        seenIds: MutableSet<String>,
+        maxTracks: Int,
+        fallbackArtist: String,
+        fallbackChannelId: String?,
+        fallbackChannelUrl: String?,
+        depth: Int,
+    ) {
+        if (node == null || depth > 24 || out.size >= maxTracks) return
+        when (node) {
+            is JSONObject -> {
+                val videoObj = node.optJSONObject("richItemRenderer")
+                    ?.optJSONObject("content")
+                    ?.optJSONObject("videoRenderer")
+                    ?: node.optJSONObject("gridVideoRenderer")
+                    ?: node.optJSONObject("videoRenderer")
+                    ?: node.optJSONObject("playlistVideoRenderer")
+                if (videoObj != null) {
+                    val track = parseVideoRenderer(videoObj, fallbackArtist, fallbackChannelId, fallbackChannelUrl)
+                    if (track != null && seenIds.add(track.id)) {
+                        out.add(track)
+                        if (out.size >= maxTracks) return
+                    }
+                    return
+                }
+                val keys = node.keys()
+                while (keys.hasNext() && out.size < maxTracks) {
+                    collectBrowseVideos(node.opt(keys.next()), out, seenIds, maxTracks, fallbackArtist, fallbackChannelId, fallbackChannelUrl, depth + 1)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    if (out.size >= maxTracks) return
+                    collectBrowseVideos(node.opt(i), out, seenIds, maxTracks, fallbackArtist, fallbackChannelId, fallbackChannelUrl, depth + 1)
+                }
+            }
+        }
+    }
+
     internal fun clearSoundCloudClientId() {
         synchronized(soundCloudClientIdLock) {
             cachedSoundCloudClientId = null
@@ -555,7 +807,12 @@ object Online {
         return continuation
     }
 
-    private fun parseVideoRenderer(video: JSONObject): Track? {
+    private fun parseVideoRenderer(
+        video: JSONObject,
+        fallbackArtist: String = "",
+        fallbackChannelId: String? = null,
+        fallbackChannelUrl: String? = null,
+    ): Track? {
         val videoId = video.optString("videoId")
         if (videoId.isBlank()) return null
         val title = readInnertubeText(video.optJSONObject("title")).orEmpty()
@@ -563,9 +820,17 @@ object Online {
         val artist = readInnertubeText(video.optJSONObject("ownerText"))
             ?: readInnertubeText(video.optJSONObject("longBylineText"))
             ?: readInnertubeText(video.optJSONObject("shortBylineText"))
-            ?: ""
+            ?: fallbackArtist
+        val (parsedChannelId, parsedChannelUrl) = extractInnertubeChannel(video)
+        val channelId = parsedChannelId ?: fallbackChannelId?.trim()?.ifEmpty { null }
+        val channelUrl = parsedChannelUrl
+            ?: fallbackChannelUrl?.trim()?.takeIf { isHttpUrl(it) }
+            ?: channelId?.let { "https://www.youtube.com/channel/$it" }
         val artUrl = pickInnertubeThumb(video.optJSONObject("thumbnail")?.optJSONArray("thumbnails"))
         val durationSec = parseDurationText(readInnertubeText(video.optJSONObject("lengthText")))
+            .takeIf { it > 0 }
+            ?: video.optString("lengthSeconds").toIntOrNull()?.coerceAtLeast(0)
+            ?: 0
         return Track(
             id = videoId,
             title = title,
@@ -574,7 +839,38 @@ object Online {
             artUrl = artUrl,
             durationSec = durationSec,
             source = Track.SOURCE_YOUTUBE,
+            channelId = channelId,
+            channelUrl = channelUrl,
         )
+    }
+
+    private fun extractInnertubeChannel(video: JSONObject): Pair<String?, String?> {
+        val fields = listOf("ownerText", "longBylineText", "shortBylineText")
+        var browseId: String? = null
+        var channelUrl: String? = null
+        for (field in fields) {
+            val runs = video.optJSONObject(field)?.optJSONArray("runs") ?: continue
+            for (i in 0 until runs.length()) {
+                val browse = runs.optJSONObject(i)
+                    ?.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("browseEndpoint") ?: continue
+                if (browseId == null) {
+                    browseId = browse.optString("browseId").trim().ifEmpty { null }
+                }
+                if (channelUrl == null) {
+                    val canonical = browse.optString("canonicalBaseUrl").trim()
+                    channelUrl = when {
+                        canonical.startsWith("/") -> "https://www.youtube.com$canonical"
+                        isHttpUrl(canonical) -> canonical
+                        else -> null
+                    }
+                }
+                if (browseId != null && channelUrl != null) break
+            }
+            if (browseId != null && channelUrl != null) break
+        }
+        val finalUrl = channelUrl ?: browseId?.let { "https://www.youtube.com/channel/$it" }
+        return browseId to finalUrl
     }
 
     private fun readInnertubeText(obj: JSONObject?): String? {
@@ -670,30 +966,87 @@ object Online {
         return null
     }
 
-    private fun resolveViaSoundCloud(pageUrl: String): ResolvedStream? {
-        val cleanUrl = pageUrl.trim().substringBefore('#')
-        var usedCachedId = synchronized(soundCloudClientIdLock) { cachedSoundCloudClientId != null }
-        var clientId = getOrDiscoverSoundCloudClientId() ?: return null
+    private fun fetchInnertubeBrowse(
+        browseId: String,
+        params: String?,
+        fallbackArtist: String,
+        fallbackChannelId: String?,
+        fallbackChannelUrl: String?,
+    ): List<Track> {
+        val body = JSONObject()
+            .put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject()
+                        .put("clientName", "WEB")
+                        .put("clientVersion", INNERTUBE_WEB_CLIENT_VERSION)
+                )
+            )
+            .put("browseId", browseId)
+            .apply { if (!params.isNullOrBlank()) put("params", params) }
+            .toString()
+        val json = postInnertube(INNERTUBE_BROWSE_URL, body, WEB_USER_AGENT) ?: return emptyList()
+        return parseInnertubeBrowseJson(json, fallbackArtist, fallbackChannelId, fallbackChannelUrl, ARTIST_MAX_TRACKS)
+    }
 
-        val encodedUrl = URLEncoder.encode(cleanUrl, Charsets.UTF_8.name())
-        var resolveResp = getHttp("$SOUNDCLOUD_RESOLVE_URL?url=$encodedUrl&client_id=$clientId", WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES)
-        if (resolveResp == null) return null
-        if (resolveResp.first == 401 || resolveResp.first == 403) {
+    private fun searchSoundCloudDirect(query: String, offset: Int): Results? {
+        val encodedQuery = urlEncode(query.trim())
+        val resp = getSoundCloudJsonWithRefresh { id ->
+            "$SOUNDCLOUD_SEARCH_URL?q=$encodedQuery&client_id=$id&limit=$SOUNDCLOUD_PAGE_SIZE&offset=$offset"
+        } ?: return null
+        if (resp.first !in 200..299) return null
+        val (tracks, hasMore) = parseSoundCloudTracksJson(resp.second, SOUNDCLOUD_PAGE_SIZE)
+        if (tracks.isEmpty()) return null
+        return Results(
+            tracks = tracks,
+            soundCloudQuery = query,
+            soundCloudOffset = offset + SOUNDCLOUD_PAGE_SIZE,
+            soundCloudHasMore = hasMore,
+        )
+    }
+
+    private fun resolveSoundCloudUserId(channelUrl: String): String? {
+        val encoded = urlEncode(channelUrl.trim().substringBefore('#'))
+        val resp = getSoundCloudJsonWithRefresh { id ->
+            "$SOUNDCLOUD_RESOLVE_URL?url=$encoded&client_id=$id"
+        } ?: return null
+        if (resp.first !in 200..299) return null
+        val root = runCatching { JSONObject(resp.second) }.getOrNull() ?: return null
+        val id = root.optLong("id", 0L)
+        if (id > 0L) return id.toString()
+        return root.optString("id").trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+    }
+
+    private fun getSoundCloudJsonWithRefresh(urlForClientId: (String) -> String): Pair<Int, String>? {
+        val usedCachedId = synchronized(soundCloudClientIdLock) { cachedSoundCloudClientId != null }
+        var clientId = getOrDiscoverSoundCloudClientId() ?: return null
+        var resp = getHttp(urlForClientId(clientId), WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: return null
+        if (resp.first == 401 || resp.first == 403) {
             clearSoundCloudClientId()
             if (!usedCachedId) return null
-            usedCachedId = false
             clientId = getOrDiscoverSoundCloudClientId() ?: return null
-            resolveResp = getHttp("$SOUNDCLOUD_RESOLVE_URL?url=$encodedUrl&client_id=$clientId", WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES)
-                ?: return null
-            if (resolveResp.first == 401 || resolveResp.first == 403) {
+            resp = getHttp(urlForClientId(clientId), WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: return null
+            if (resp.first == 401 || resp.first == 403) {
                 clearSoundCloudClientId()
                 return null
             }
         }
+        return resp
+    }
+
+    private fun resolveViaSoundCloud(pageUrl: String): ResolvedStream? {
+        val cleanUrl = pageUrl.trim().substringBefore('#')
+        val encodedUrl = urlEncode(cleanUrl)
+        val resolveResp = getSoundCloudJsonWithRefresh { id ->
+            "$SOUNDCLOUD_RESOLVE_URL?url=$encodedUrl&client_id=$id"
+        } ?: return null
         if (resolveResp.first !in 200..299) return null
 
         val transcoding = selectSoundCloudTranscoding(resolveResp.second) ?: return null
         val sep = if (transcoding.url.contains('?')) '&' else '?'
+        val clientId = synchronized(soundCloudClientIdLock) { cachedSoundCloudClientId }
+            ?: getOrDiscoverSoundCloudClientId() ?: return null
         val streamResp = getHttp("${transcoding.url}${sep}client_id=$clientId", WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES)
             ?: return null
         if (streamResp.first == 401 || streamResp.first == 403) {
@@ -712,6 +1065,13 @@ object Online {
             durationSec = transcoding.durationSec,
         )
     }
+
+    private fun isHttpUrl(value: String): Boolean {
+        val trimmed = value.trim()
+        return trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)
+    }
+
+    private fun urlEncode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
 
     private fun getOrDiscoverSoundCloudClientId(): String? {
         synchronized(soundCloudClientIdLock) {
@@ -734,12 +1094,18 @@ object Online {
         return null
     }
 
-    private fun getHttp(url: String, userAgent: String, maxBytes: Int): Pair<Int, String>? {
+    private fun getHttp(
+        url: String,
+        userAgent: String,
+        maxBytes: Int,
+        connectTimeoutMs: Int = SOUNDCLOUD_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = SOUNDCLOUD_READ_TIMEOUT_MS,
+    ): Pair<Int, String>? {
         val connection = runCatching { URL(url).openConnection() as HttpURLConnection }.getOrNull() ?: return null
         return try {
             connection.requestMethod = "GET"
-            connection.connectTimeout = SOUNDCLOUD_CONNECT_TIMEOUT_MS
-            connection.readTimeout = SOUNDCLOUD_READ_TIMEOUT_MS
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("User-Agent", userAgent)
             val code = connection.responseCode

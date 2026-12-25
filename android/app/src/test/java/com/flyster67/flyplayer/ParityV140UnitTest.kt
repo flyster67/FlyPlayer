@@ -173,17 +173,19 @@ class ParityV140UnitTest {
 
     @Test
     fun speculativePrewarmCapGenerationGuardAndFastOnlySkip() {
-        assertEquals(3, SPECULATIVE_PREWARM_LIMIT)
+        assertEquals(5, SPECULATIVE_PREWARM_LIMIT)
         val local = Track.local("content://local/1", "Local", "Artist", 120, 10L)
         val r1 = Track("1", "One", "A", "https://www.youtube.com/watch?v=11111111111", "", 120, Track.SOURCE_YOUTUBE)
         val r1Dup = r1.copy(id = "1b")
         val r2 = Track("2", "Two", "A", "https://soundcloud.com/u/two", "", 120, Track.SOURCE_SOUNDCLOUD)
         val r3 = Track("3", "Three", "A", "https://www.youtube.com/watch?v=33333333333", "", 120, Track.SOURCE_YOUTUBE)
         val r4 = Track("4", "Four", "A", "https://www.youtube.com/watch?v=44444444444", "", 120, Track.SOURCE_YOUTUBE)
-        val blank = Track("5", "Blank", "A", "", "", 120, Track.SOURCE_YOUTUBE)
+        val r5 = Track("5", "Five", "A", "https://www.youtube.com/watch?v=55555555555", "", 120, Track.SOURCE_YOUTUBE)
+        val r6 = Track("6", "Six", "A", "https://www.youtube.com/watch?v=66666666666", "", 120, Track.SOURCE_YOUTUBE)
+        val blank = Track("7", "Blank", "A", "", "", 120, Track.SOURCE_YOUTUBE)
 
-        val selected = selectSpeculativePrewarmUrls(listOf(local, blank, r1, r1Dup, r2, r3, r4))
-        assertEquals(listOf(r1.url, r2.url, r3.url), selected)
+        val selected = selectSpeculativePrewarmUrls(listOf(local, blank, r1, r1Dup, r2, r3, r4, r5, r6))
+        assertEquals(listOf(r1.url, r2.url, r3.url, r4.url, r5.url), selected)
 
         var gen = 1L
         val seen = mutableListOf<String>()
