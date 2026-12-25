@@ -70,12 +70,16 @@ class ParityV160UnitTest {
         assertNull(Jam.parseJamCode("FPJAM-" + "A".repeat(33)))
         assertNull(Jam.parseJamCode("FPJAM-ABCD!234"))
         assertNull(Jam.parseJamCode("flyplayer://other/ABCD1234"))
+        assertNull(Jam.parseJamCode("flyplayer://jam/ABCD1234/extra"))
         assertNull(Jam.parseJamCode("https://example.com/notjam#ABCD1234"))
         assertNull(Jam.parseJamCode("https://example.com/jam"))
 
         assertEquals(DEFAULT_JAM_RELAY_URL, Jam.normalizeRelayUrl(""))
         assertEquals(DEFAULT_JAM_RELAY_URL, Jam.normalizeRelayUrl("   "))
         assertEquals(DEFAULT_JAM_RELAY_URL, Jam.normalizeRelayUrl("ftp://bad.host"))
+        assertEquals(DEFAULT_JAM_RELAY_URL, Jam.normalizeRelayUrl("https://"))
+        assertEquals(DEFAULT_JAM_RELAY_URL, Jam.normalizeRelayUrl("https://:8080"))
+        assertEquals(DEFAULT_JAM_RELAY_URL, Jam.normalizeRelayUrl("https://[]"))
         assertEquals("https://relay.example.com", Jam.normalizeRelayUrl(" https://relay.example.com/// "))
     }
 
@@ -108,6 +112,29 @@ class ParityV160UnitTest {
             .put("message", jsonStr)
             .toString()
         assertEquals(payload, Jam.parseNtfyEventLine(ntfyMessage))
+
+        // Host pause/clear payload with empty track_url is accepted; unrelated JSON is rejected
+        val emptyTrackPause = JamPayload.fromJson("""{"track_url":"","paused":true,"pos_secs":0.0}""")
+        assertNotNull(emptyTrackPause)
+        assertEquals("", emptyTrackPause!!.trackUrl)
+        assertTrue(emptyTrackPause.paused)
+        assertNull(JamPayload.fromJson("""{"foo":"bar"}"""))
+
+        // Bounded NDJSON reader enforces line cap and handles CRLF/LF/EOF
+        val stream = "line1\r\nline2\nlast".byteInputStream(Charsets.UTF_8)
+        assertEquals("line1", Jam.readBoundedLine(stream, maxBytes = 64))
+        assertEquals("line2", Jam.readBoundedLine(stream, maxBytes = 64))
+        assertEquals("last", Jam.readBoundedLine(stream, maxBytes = 64))
+        assertNull(Jam.readBoundedLine(stream, maxBytes = 64))
+
+        val oversized = ("x".repeat(128)).byteInputStream(Charsets.UTF_8)
+        var threw = false
+        try {
+            Jam.readBoundedLine(oversized, maxBytes = 32)
+        } catch (_: java.io.IOException) {
+            threw = true
+        }
+        assertTrue("Expected IOException for oversized NDJSON line", threw)
     }
 
     @Test
