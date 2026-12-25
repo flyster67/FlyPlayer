@@ -1,8 +1,10 @@
 package com.flyster67.flyplayer.data
 
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.SecureRandom
@@ -43,8 +45,8 @@ data class JamPayload(
     companion object {
         fun fromJson(raw: String): JamPayload? = runCatching {
             val obj = JSONObject(raw)
+            if (!obj.has("track_url") && !obj.has("paused")) return@runCatching null
             val trackUrl = obj.optString("track_url").trim()
-            if (trackUrl.isEmpty()) return@runCatching null
             val rawPos = obj.optDouble("pos_secs", 0.0)
             val safePos = if (rawPos.isFinite()) rawPos.coerceAtLeast(0.0) else 0.0
             JamPayload(
@@ -95,6 +97,22 @@ object Jam {
         return "flyplayer-jam-${suffix.lowercase()}"
     }
 
+    private fun hasValidHttpAuthority(url: String): Boolean {
+        val sep = url.indexOf("://")
+        if (sep <= 0) return false
+        val scheme = url.substring(0, sep)
+        if (!scheme.equals("https", ignoreCase = true) && !scheme.equals("http", ignoreCase = true)) {
+            return false
+        }
+        val rest = url.substring(sep + 3)
+        val endIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }.let { if (it < 0) rest.length else it }
+        val authority = rest.substring(0, endIdx)
+        if (authority.isEmpty() || authority.any { it.isWhitespace() }) return false
+        val host = authority.substringAfterLast('@')
+        if (host.isEmpty() || host.startsWith(':') || host.startsWith("[]")) return false
+        return true
+    }
+
     fun parseJamCode(input: String): String? {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return null
@@ -106,18 +124,21 @@ object Jam {
                 if (slash < 0) return null
                 val host = rest.substring(0, slash)
                 if (!host.equals("jam", ignoreCase = true)) return null
-                rest.substring(slash + 1)
+                val path = rest.substring(slash + 1)
                     .substringBefore('?')
                     .substringBefore('#')
-                    .trim('/')
+                    .trimEnd('/')
+                if (path.contains('/')) return null
+                path
             }
             trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true) -> {
+                if (!hasValidHttpAuthority(trimmed)) return null
                 val hashIdx = trimmed.indexOf('#')
                 if (hashIdx < 0) return null
                 val beforeHash = trimmed.substring(0, hashIdx).substringBefore('?').trimEnd('/')
                 val lowerPath = beforeHash.lowercase()
                 if (!lowerPath.endsWith("/jam") && !lowerPath.endsWith("/jam.html")) return null
-                trimmed.substring(hashIdx + 1).trim()
+                trimmed.substring(hashIdx + 1).substringBefore('?').trim().trimEnd('/')
             }
             else -> trimmed
         }
@@ -137,9 +158,7 @@ object Jam {
     fun normalizeRelayUrl(configured: String): String {
         val trimmed = configured.trim().trimEnd('/')
         if (trimmed.isEmpty()) return DEFAULT_JAM_RELAY_URL
-        val validScheme = trimmed.startsWith("https://", ignoreCase = true) ||
-            trimmed.startsWith("http://", ignoreCase = true)
-        return if (validScheme) trimmed else DEFAULT_JAM_RELAY_URL
+        return if (hasValidHttpAuthority(trimmed)) trimmed else DEFAULT_JAM_RELAY_URL
     }
 
     fun nowUnixMs(): Long = System.currentTimeMillis()
@@ -155,6 +174,37 @@ object Jam {
     fun shouldNudgeSeek(currentPos: Double, targetPos: Double): Boolean {
         if (!currentPos.isFinite() || !targetPos.isFinite()) return false
         return abs(currentPos - targetPos) > JAM_DRIFT_THRESHOLD_SECS
+    }
+
+    internal const val MAX_NDJSON_LINE_BYTES = 64 * 1024
+
+    /**
+     * Reads a single UTF-8 line from [stream], throwing [IOException] if the line exceeds
+     * [maxBytes] (guards against unbounded memory growth on malformed relays). Returns null on EOF.
+     */
+    internal fun readBoundedLine(stream: InputStream, maxBytes: Int = MAX_NDJSON_LINE_BYTES): String? {
+        val out = ByteArrayOutputStream()
+        var sawByte = false
+        while (true) {
+            val b = stream.read()
+            if (b == -1) {
+                return if (!sawByte) null else out.toString(Charsets.UTF_8.name())
+            }
+            sawByte = true
+            if (b == '\n'.code) {
+                val bytes = out.toByteArray()
+                val end = if (bytes.isNotEmpty() && bytes[bytes.lastIndex] == '\r'.code.toByte()) {
+                    bytes.size - 1
+                } else {
+                    bytes.size
+                }
+                return String(bytes, 0, end, Charsets.UTF_8)
+            }
+            if (out.size() >= maxBytes) {
+                throw IOException("NDJSON line exceeds $maxBytes bytes")
+            }
+            out.write(b)
+        }
     }
 
     fun parseNtfyEventLine(line: String): JamPayload? {
@@ -272,9 +322,9 @@ class JamClient {
                         if (generation.get() == gen) {
                             onEvent(JamEvent.Status("Joined $code"))
                         }
-                        BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                        BufferedInputStream(conn.inputStream).use { stream ->
                             while (generation.get() == gen) {
-                                val line = reader.readLine() ?: break
+                                val line = Jam.readBoundedLine(stream) ?: break
                                 val payload = Jam.parseNtfyEventLine(line)
                                 if (payload != null && generation.get() == gen) {
                                     onEvent(JamEvent.State(payload))

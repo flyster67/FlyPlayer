@@ -260,6 +260,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private val playedYoutubeIds = mutableSetOf<String>()
     private var radioJob: Job? = null
+    private var radioGeneration = 0L
 
     private val jamClient = JamClient()
     var jamRole by mutableStateOf(JamRole.Idle)
@@ -430,7 +431,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 trackedId = null
             }
             if (sleepTimerOption == SleepTimerOption.EndOfTrack && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
-                triggerSleepFadeAndPause(player)
+                pauseImmediatelyForEndOfTrack(player)
             }
             sync(player)
             val queuedIndex = upNextTokens.indexOf(queueToken(mediaItem))
@@ -469,7 +470,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 trackedId = null
                 persistSession(player)
                 if (sleepTimerOption == SleepTimerOption.EndOfTrack) {
-                    triggerSleepFadeAndPause(player)
+                    pauseImmediatelyForEndOfTrack(player)
                 } else if (uiSettings.radioAutoplay && repeatMode == Player.REPEAT_MODE_OFF) {
                     fetchAndPlayRadio(player)
                 } else {
@@ -859,6 +860,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun play(queue: List<Track>, index: Int, startPositionMs: Long = 0L, autoPlay: Boolean = true) {
         val player = controller ?: return
         val track = queue.getOrNull(index) ?: return
+        cancelRadioFetch()
         playTracker.onPosition(player.currentPosition / 1000.0, player.isPlaying)
         playTracker.onFinished()
         trackedId = null
@@ -917,24 +919,43 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         play(listOf(session.track), 0, startPositionMs = posMs)
     }
 
+    private fun cancelRadioFetch() {
+        radioGeneration++
+        radioJob?.cancel()
+        radioJob = null
+    }
+
     private fun fetchAndPlayRadio(player: Player) {
         val current = currentTrack() ?: return
+        val expectedTrackId = current.id
         val videoId = extractYouTubeVideoIdForRadio(current) ?: run {
             setStatus("Queue finished.")
             return
         }
         if (radioJob?.isActive == true) return
+        val gen = ++radioGeneration
         setStatus("Loading radio...")
         val playedSnapshot = playedYoutubeIds.toSet() + videoId
         radioJob = viewModelScope.launch {
             val radioTracks = withContext(Dispatchers.IO) {
                 runCatching { Online.fetchRadioTracks(videoId, playedSnapshot) }.getOrDefault(emptyList())
             }
+            if (radioGeneration != gen) return@launch
+            if (controller !== player) return@launch
+            if (!uiSettings.radioAutoplay ||
+                repeatMode != Player.REPEAT_MODE_OFF ||
+                jamClient.role() == JamRole.Guest ||
+                sleepTimerOption == SleepTimerOption.EndOfTrack ||
+                player.isPlaying ||
+                player.playbackState != Player.STATE_ENDED ||
+                currentTrack()?.id != expectedTrackId
+            ) {
+                return@launch
+            }
             if (radioTracks.isEmpty()) {
                 setStatus("Queue finished.")
                 return@launch
             }
-            if (controller !== player) return@launch
             val startIndex = playbackTracks.size
             playbackTracks = playbackTracks + radioTracks
             play(playbackTracks, startIndex)
@@ -976,20 +997,33 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun triggerSleepFadeAndPause(player: Player) {
+    private fun pauseImmediatelyForEndOfTrack(player: Player) {
         sleepTimerJob?.cancel()
-        sleepTimerJob = viewModelScope.launch {
-            runSleepFadeAndPause(player)
-        }
+        sleepTimerJob = null
+        player.pause()
+        restorePreFadeVolume()
+        sleepTimerOption = SleepTimerOption.Off
+        sleepTimerRemainingSec = 0
+        persistSession(player)
+        setStatus("Sleep timer paused playback")
+    }
+
+    private fun cancelSleepFadeOnManualPause() {
+        if (preFadeVolume == null) return
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        restorePreFadeVolume()
+        sleepTimerOption = SleepTimerOption.Off
+        sleepTimerRemainingSec = 0
     }
 
     private suspend fun runSleepFadeAndPause(player: Player) {
-        val baseVol = preFadeVolume ?: volume
-        preFadeVolume = baseVol
+        preFadeVolume = preFadeVolume ?: volume
         val stepDelayMs = SLEEP_FADE_MS / SLEEP_FADE_STEPS
         for (step in 1..SLEEP_FADE_STEPS) {
             val remaining = SLEEP_FADE_MS - step * stepDelayMs
             sleepTimerRemainingSec = ((remaining + 999L) / 1000L).toInt().coerceAtLeast(0)
+            val baseVol = preFadeVolume ?: volume
             player.volume = computeSleepFadeVolume(baseVol, step, SLEEP_FADE_STEPS)
             delay(stepDelayMs)
         }
@@ -1026,11 +1060,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         jamError = null
         val relay = uiSettings.jamRelayUrl.ifBlank { DEFAULT_JAM_RELAY_URL }
         val code = jamClient.host(relay, ::handleJamEvent)
+        jamRole = JamRole.Host
+        jamRoomCode = code
         publishJamState()
         return code
     }
 
     fun joinJam(input: String): Boolean {
+        cancelRadioFetch()
         jamError = null
         val relay = uiSettings.jamRelayUrl.ifBlank { DEFAULT_JAM_RELAY_URL }
         val result = jamClient.join(input, relay, ::handleJamEvent)
@@ -1058,7 +1095,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         paused: Boolean? = null,
         posSecs: Double? = null,
     ) {
-        if (jamRole != JamRole.Host) return
+        if (jamClient.role() != JamRole.Host) return
         val track = explicitTrack ?: currentTrack() ?: return
         if (track.url.isBlank() || track.isLocal) return
         val isPaused = paused ?: !(player?.playWhenReady == true && player.isPlaying)
@@ -1112,6 +1149,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val current = currentTrack()
         applyingRemoteJam = true
         try {
+            if (payload.trackUrl.isBlank()) {
+                lastRemoteJamUrl = null
+                player.pause()
+                jamStatus = "Host paused"
+                return
+            }
             val sameTrack = current?.url == payload.trackUrl || lastRemoteJamUrl == payload.trackUrl
             if (!sameTrack) {
                 lastRemoteJamUrl = payload.trackUrl
@@ -1315,14 +1358,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun togglePlay() {
         val player = controller ?: return
         if (player.isPlaying) {
+            cancelSleepFadeOnManualPause()
             player.pause()
             persistSession(player)
-            if (jamRole == JamRole.Host && !applyingRemoteJam) {
+            if (jamClient.role() == JamRole.Host && !applyingRemoteJam) {
                 publishJamState(player, paused = true)
             }
         } else {
             player.play()
-            if (jamRole == JamRole.Host && !applyingRemoteJam) {
+            if (jamClient.role() == JamRole.Host && !applyingRemoteJam) {
                 publishJamState(player, paused = false)
             }
         }
@@ -1347,7 +1391,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changeVolume(value: Float) {
         volume = value.coerceIn(0f, 1f)
-        controller?.volume = volume
+        if (preFadeVolume != null) {
+            preFadeVolume = volume
+        } else {
+            controller?.volume = volume
+        }
         prefs.edit().putFloat("volume", volume).apply()
     }
 
