@@ -212,8 +212,9 @@ jobs:
           expected=$(keytool -exportcert -keystore "$FLYPLAYER_KEYSTORE" -storepass:env FLYPLAYER_KEYSTORE_PASSWORD \
             -alias "$FLYPLAYER_KEY_ALIAS" | sha256sum | cut -d' ' -f1)
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
-          actual=$("$signer" verify --print-certs android/app/build/outputs/apk/release/app-release.apk | \
-            awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+          actual=$("$signer" verify --print-certs-pem android/app/build/outputs/apk/release/app-release.apk | \
+            openssl x509 -outform DER | sha256sum | cut -d' ' -f1)
+          echo "Configured certificate SHA-256 $expected, APK certificate SHA-256 $actual"
           if [[ -z "$actual" || "$actual" != "$expected" ]]; then
             echo "::error::Tagged APK does not match the configured Android release certificate."
             exit 1

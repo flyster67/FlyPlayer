@@ -957,6 +957,8 @@ impl AudioEngine {
                 }
                 if let Ok(mut decoder) = audio_miniaudio::Decoder::open(&path) {
                     let duration = decoder.duration();
+                    // Release the Windows file handle before notifying the UI.
+                    drop(decoder);
                     if duration.is_finite() && duration > 0.0 {
                         events.send(EngineEvent::Update(AudioUpdate::Duration(duration)));
                     }
