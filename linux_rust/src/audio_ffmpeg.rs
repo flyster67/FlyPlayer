@@ -249,26 +249,30 @@ fn append_pcm_output(args: &mut Vec<String>, loudness_norm: bool) {
 }
 
 pub fn build_ytdlp_pipe_args(webpage_url: &str, generic: bool) -> Vec<String> {
-    [
+    let mut args = vec![
         "--no-config",
+        "--no-cache-dir",
         "--quiet",
         "--no-warnings",
         "--no-progress",
         "--no-playlist",
         "--hls-use-mpegts",
-        "-f",
-        if generic {
-            "bestaudio"
-        } else {
-            "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio"
-        },
-        "-o",
-        "-",
-        webpage_url,
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
+    ];
+    if generic {
+        args.extend([
+            "--extractor-args",
+            "youtube:player_client=tv_embedded,web_safari,web_embedded,mweb",
+            "-f",
+            "bestaudio",
+        ]);
+    } else {
+        args.extend([
+            "-f",
+            "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio",
+        ]);
+    }
+    args.extend(["-o", "-", webpage_url]);
+    args.into_iter().map(String::from).collect()
 }
 
 #[allow(dead_code)]
@@ -300,6 +304,18 @@ pub fn classify_ffmpeg_error(stderr: &str, pcm_bytes_read: u64, exit_code: Optio
     classify_stream_error(stderr, pcm_bytes_read, exit_code).message()
 }
 
+pub(crate) fn is_http_403(lower: &str) -> bool {
+    [
+        "http 403",
+        "403 forbidden",
+        "server returned 403",
+        "http error 403",
+        "status code 403",
+    ]
+    .iter()
+    .any(|message| lower.contains(message))
+}
+
 pub fn classify_stream_error(
     stderr: &str,
     pcm_bytes_read: u64,
@@ -307,11 +323,7 @@ pub fn classify_stream_error(
 ) -> StreamError {
     let detail = stderr.trim();
     let lower = detail.to_ascii_lowercase();
-    if [
-        "403 forbidden",
-        "server returned 403",
-        "http error 403",
-        "status code 403",
+    if is_http_403(&lower) || [
         "410 gone",
         "server returned 410",
         "http error 410",
@@ -622,20 +634,6 @@ fn drain_ytdlp_stderr(mut reader: impl Read) -> io::Result<String> {
     Ok(detail.chars().take(400).collect())
 }
 
-pub fn is_selector_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    [
-        "requested format is not available",
-        "invalid format selector",
-        "invalid format specification",
-        "invalid filter specification",
-        "invalid filter expression",
-        "invalid format filter",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-}
-
 fn read_pcm<R, FPush, FReady>(
     mut reader: R,
     cancel: &AtomicBool,
@@ -909,7 +907,7 @@ impl FfmpegPcmStream {
                 let status = child.wait();
                 drop(child);
                 let producer_code =
-                    if matches!(pcm, Ok(0)) && status.as_ref().is_ok_and(|s| !s.success()) {
+                    if matches!(pcm, Ok(0)) {
                         aux_child
                             .as_mut()
                             .and_then(|aux| aux.producer_exit_code(&cancel_ref))
@@ -925,6 +923,12 @@ impl FfmpegPcmStream {
                     .map_err(|_| "FFmpeg stderr reader panicked".to_string())
                     .and_then(|result| result);
                 if cancel_ref.load(Ordering::Acquire) {
+                    return;
+                }
+                if is_http_403(&producer_error.to_ascii_lowercase()) {
+                    on_error(StreamError::Ytdlp(format!(
+                        "yt-dlp failed: {producer_error}"
+                    )));
                     return;
                 }
                 if let Some(code) = producer_code.filter(|code| *code != 0) {
@@ -1390,6 +1394,7 @@ mod tests {
             build_ytdlp_pipe_args(url, false),
             [
                 "--no-config",
+                "--no-cache-dir",
                 "--quiet",
                 "--no-warnings",
                 "--no-progress",
@@ -1403,21 +1408,38 @@ mod tests {
             ]
         );
         let mut expected = build_ytdlp_pipe_args(url, false);
-        expected[7] = "bestaudio".into();
+        expected[8] = "bestaudio".into();
+        expected.splice(
+            7..7,
+            [
+                "--extractor-args".into(),
+                "youtube:player_client=tv_embedded,web_safari,web_embedded,mweb".into(),
+            ],
+        );
         assert_eq!(build_ytdlp_pipe_args(url, true), expected);
     }
 
     #[cfg(unix)]
     #[test]
-    fn piped_failure_prefers_failed_producer_only_before_pcm() {
-        for (exit, pcm, producer_wins) in [(1, false, true), (0, false, false), (1, true, false)] {
+    fn piped_failure_prefers_http_403_or_nonzero_producer_before_pcm() {
+        let format_error = "ERROR: Requested format is not available";
+        let forbidden = "ERROR: unable to download video data: HTTP Error 403: Forbidden";
+        for (exit, pcm, detail, producer_wins) in [
+            (1, false, format_error, true),
+            (0, false, format_error, false),
+            (1, true, format_error, false),
+            (1, false, forbidden, true),
+            (1, true, forbidden, true),
+            (1, true, "ERROR: missing video id abc403xyz", false),
+        ] {
             let child = Command::new("sh")
                 .args([
                     "-c",
                     "head -c 262144 /dev/zero >&2; echo >&2; \
-                     echo 'ERROR: Requested format is not available' >&2; echo hint >&2; exit $1",
+                     echo \"$2\" >&2; echo hint >&2; exit $1",
                     "producer",
                     &exit.to_string(),
+                    detail,
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1454,7 +1476,7 @@ mod tests {
             assert!(stream.active_pid.lock().unwrap().is_none());
             assert!(stream.aux_pid.lock().unwrap().is_none());
             let expected = if producer_wins {
-                StreamError::Ytdlp("yt-dlp failed: ERROR: Requested format is not available".into())
+                StreamError::Ytdlp(format!("yt-dlp failed: {detail}"))
             } else {
                 StreamError::Other("FFmpeg failed: invalid".into())
             };

@@ -184,6 +184,8 @@ pub struct CachedTrack {
     pub stream_duration_secs: Option<u64>,
     #[serde(default)]
     pub container_fmt: Option<String>,
+    #[serde(default)]
+    pub client_idx: Option<u8>,
 }
 
 impl CachedTrack {
@@ -300,6 +302,7 @@ impl TrackCache {
             stream_referer: None,
             stream_duration_secs: None,
             container_fmt: None,
+            client_idx: None,
         });
         self.entries.last_mut().expect("just pushed")
     }
@@ -336,6 +339,7 @@ impl TrackCache {
                 entry.stream_referer = stream.referer;
                 entry.stream_duration_secs = stream.duration_secs;
                 entry.container_fmt = stream.container_fmt;
+                entry.client_idx = stream.client_idx;
                 entry.stream_expires_ts = expires_ts;
             }
         }
@@ -375,6 +379,7 @@ impl TrackCache {
         entry.stream_referer = stream.referer;
         entry.stream_duration_secs = stream.duration_secs;
         entry.container_fmt = stream.container_fmt;
+        entry.client_idx = stream.client_idx;
         entry.stream_expires_ts = stream_expiry(&entry.stream_url, now.saturating_add(ttl_secs));
     }
 
@@ -392,6 +397,7 @@ impl TrackCache {
             entry.stream_referer = stream.referer;
             entry.stream_duration_secs = stream.duration_secs;
             entry.container_fmt = stream.container_fmt;
+            entry.client_idx = stream.client_idx;
             entry.stream_expires_ts = expires_ts;
             self.speculative.retain(|(t, _, _)| !t.identity_eq(track));
             return;
@@ -425,6 +431,7 @@ impl TrackCache {
                     referer: entry.stream_referer.clone(),
                     duration_secs: entry.stream_duration_secs,
                     container_fmt: entry.container_fmt.clone(),
+                    client_idx: entry.client_idx,
                 });
             }
         }
@@ -447,6 +454,7 @@ impl TrackCache {
                 entry.stream_referer = None;
                 entry.stream_duration_secs = None;
                 entry.container_fmt = None;
+                entry.client_idx = None;
             }
         }
         self.speculative
@@ -741,6 +749,7 @@ mod tests {
             stream_referer: None,
             stream_duration_secs: None,
             container_fmt: None,
+            client_idx: None,
         }
     }
 
@@ -844,6 +853,7 @@ mod tests {
             referer: Some("https://youtube.com/".into()),
             duration_secs: Some(213),
             container_fmt: Some("matroska".into()),
+            client_idx: Some(3),
         };
         let mut cache = TrackCache::new_in_dir(dir.clone());
         cache.set_resolved_stream(&song, stream.clone(), 3600);
@@ -921,6 +931,7 @@ mod tests {
                     referer: Some("https://youtube.com/".into()),
                     duration_secs: Some(60),
                     container_fmt: None,
+                    client_idx: None,
                 },
                 3600,
             );

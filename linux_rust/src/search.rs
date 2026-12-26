@@ -48,6 +48,7 @@ pub struct ResolvedStream {
     pub referer: Option<String>,
     pub duration_secs: Option<u64>,
     pub container_fmt: Option<String>,
+    pub client_idx: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -2161,7 +2162,9 @@ fn player_http_agent() -> &'static ureq::Agent {
     })
 }
 
-fn youtube_innertube_clients() -> [(Value, &'static str); 3] {
+const YT_CLIENTS: usize = 4;
+
+fn youtube_innertube_clients() -> [(Value, &'static str); YT_CLIENTS] {
     [
         (
             serde_json::json!({
@@ -2192,6 +2195,16 @@ fn youtube_innertube_clients() -> [(Value, &'static str); 3] {
                 "thirdParty": {
                     "embedUrl": "https://www.youtube.com/"
                 }
+            }),
+            YOUTUBE_USER_AGENT,
+        ),
+        (
+            serde_json::json!({
+                "client": {
+                    "clientName": "WEB_EMBEDDED_PLAYER", "clientVersion": "1.20240723.01.00",
+                    "clientScreen": "EMBED", "hl": "en", "gl": "US"
+                },
+                "thirdParty": { "embedUrl": "https://www.youtube.com/" }
             }),
             YOUTUBE_USER_AGENT,
         ),
@@ -3196,6 +3209,7 @@ pub fn try_resolve_soundcloud_direct(
                 referer: Some("https://soundcloud.com/".to_string()),
                 duration_secs,
                 container_fmt,
+                client_idx: None,
             });
         }
         None
@@ -3277,22 +3291,39 @@ pub fn parse_innertube_player_stream(bytes: &[u8], user_agent: &str) -> Option<R
         referer: Some("https://www.youtube.com/".to_string()),
         duration_secs,
         container_fmt: infer_container_fmt(mime, url),
+        client_idx: None,
     })
 }
 
-pub fn yt_player_client_order(preferred: u8) -> [usize; 3] {
-    match preferred {
-        1 => [1, 0, 2],
-        2 => [2, 0, 1],
-        _ => [0, 1, 2],
+fn yt_player_client_order(preferred: u8) -> [usize; YT_CLIENTS] {
+    let first = usize::from(preferred);
+    let first = if first < YT_CLIENTS { first } else { 0 };
+    std::array::from_fn(|i| (first + i) % YT_CLIENTS)
+}
+
+pub(crate) fn confirm_yt_client(idx: u8) {
+    if usize::from(idx) < YT_CLIENTS {
+        LAST_WORKING_YT_CLIENT.store(idx, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn reject_yt_client(idx: u8, rejected: &mut u8) {
+    if usize::from(idx) < YT_CLIENTS {
+        *rejected |= 1 << idx;
+        let next = (idx + 1) % YT_CLIENTS as u8;
+        LAST_WORKING_YT_CLIENT.store(next, Ordering::Relaxed);
     }
 }
 
 fn try_yt_player_clients(
+    rejected: u8,
     is_stale: impl Fn() -> bool,
     mut resolve: impl FnMut(usize) -> Option<ResolvedStream>,
 ) -> Option<ResolvedStream> {
     for idx in yt_player_client_order(LAST_WORKING_YT_CLIENT.load(Ordering::Relaxed)) {
+        if rejected & (1 << idx) != 0 {
+            continue;
+        }
         if is_stale() {
             return None;
         }
@@ -3301,15 +3332,16 @@ fn try_yt_player_clients(
         if is_stale() {
             return None;
         }
-        if parsed.is_some() {
-            LAST_WORKING_YT_CLIENT.store(idx as u8, Ordering::Relaxed);
-            return parsed;
+        if let Some(mut stream) = parsed {
+            stream.client_idx = Some(idx as u8);
+            return Some(stream);
         }
     }
     None
 }
 
 pub fn try_resolve_youtube_innertube(
+    rejected: u8,
     video_id: &str,
     generation: Option<(&AtomicU64, u64)>,
 ) -> Option<ResolvedStream> {
@@ -3320,6 +3352,7 @@ pub fn try_resolve_youtube_innertube(
     let agent = player_http_agent();
     let clients = youtube_innertube_clients();
     try_yt_player_clients(
+        rejected,
         is_stale,
         |idx| {
             let (context, user_agent) = &clients[idx];
@@ -3390,12 +3423,14 @@ pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
             .filter(|d| d.is_finite() && *d >= 0.0)
             .map(|d| d.round() as u64),
         container_fmt: infer_container_fmt(ext, url),
+        client_idx: None,
     })
 }
 
 fn build_ytdlp_resolve_args(url: &str) -> Vec<&str> {
     let mut args = vec![
         "--no-config",
+        "--no-cache-dir",
         "--no-warnings",
         "--no-playlist",
         "--socket-timeout",
@@ -3465,7 +3500,7 @@ pub fn try_resolve_fast_only(
         return None;
     }
     if let Some(video_id) = extract_youtube_video_id(trimmed) {
-        return try_resolve_youtube_innertube(&video_id, generation);
+        return try_resolve_youtube_innertube(0, &video_id, generation);
     }
     if is_soundcloud_track_url(trimmed) {
         return try_resolve_soundcloud_direct(trimmed, generation);
@@ -3474,6 +3509,7 @@ pub fn try_resolve_fast_only(
 }
 
 pub(crate) fn resolve_stream_with_generation(
+    rejected: u8,
     url: &str,
     active_pid: &Arc<Mutex<Option<u32>>>,
     generation: Option<(&AtomicU64, u64)>,
@@ -3484,7 +3520,7 @@ pub(crate) fn resolve_stream_with_generation(
     }
 
     if let Some(video_id) = extract_youtube_video_id(trimmed) {
-        if let Some(stream) = try_resolve_youtube_innertube(&video_id, generation) {
+        if let Some(stream) = try_resolve_youtube_innertube(rejected, &video_id, generation) {
             return Ok(stream);
         }
     } else if is_soundcloud_track_url(trimmed) {
@@ -3499,7 +3535,7 @@ pub fn resolve_stream_cancellable(
     url: &str,
     active_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<ResolvedStream, String> {
-    resolve_stream_with_generation(url, active_pid, None)
+    resolve_stream_with_generation(0, url, active_pid, None)
 }
 
 pub fn resolve_stream(url: &str) -> Result<ResolvedStream, String> {
@@ -3710,40 +3746,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn player_prefers_last_successful_original_index() {
-        assert_eq!(yt_player_client_order(0), [0, 1, 2]);
-        assert_eq!(yt_player_client_order(1), [1, 0, 2]);
-        assert_eq!(yt_player_client_order(2), [2, 0, 1]);
-        assert_eq!(yt_player_client_order(99), [0, 1, 2]);
+    fn player_rotates_past_forbidden_streams_and_stops_after_four() {
+        assert_eq!(yt_player_client_order(2), [2, 3, 0, 1]);
+        assert_eq!(yt_player_client_order(99), [0, 1, 2, 3]);
+        let mut rejected = 0;
+        for _ in 0..4 {
+            let stream =
+                try_yt_player_clients(rejected, || false, |_| Some(ResolvedStream::default()))
+                    .unwrap();
+            let idx = stream.client_idx.unwrap();
+            assert_eq!(rejected & (1 << idx), 0);
+            reject_yt_client(idx, &mut rejected);
+        }
+        assert!(try_yt_player_clients(rejected, || false, |_| panic!()).is_none());
+        assert!(try_yt_player_clients(0, || true, |_| panic!()).is_none());
+    }
 
-        let previous = LAST_WORKING_YT_CLIENT.swap(2, Ordering::Relaxed);
-        let mut attempts = Vec::new();
-        let stream = try_yt_player_clients(
-            || false,
-            |idx| {
-                attempts.push(idx);
-                (idx == 0).then(ResolvedStream::default)
-            },
+    #[test]
+    fn web_embedded_player_payload_and_audio() {
+        let clients = youtube_innertube_clients();
+        let (context, ua) = &clients[3];
+        assert_eq!(context["client"]["clientName"], "WEB_EMBEDDED_PLAYER");
+        assert_eq!(context["client"]["clientScreen"], "EMBED");
+        assert_eq!(
+            context["thirdParty"]["embedUrl"],
+            "https://www.youtube.com/"
         );
-        assert!(stream.is_some());
-        assert_eq!(attempts, [2, 0]);
-        assert_eq!(LAST_WORKING_YT_CLIENT.load(Ordering::Relaxed), 0);
-        assert!(
-            try_yt_player_clients(|| false, |idx| (idx == 1).then(ResolvedStream::default))
-                .is_some()
-        );
-        assert!(try_resolve_youtube_innertube("invalid", None).is_none());
-        attempts.clear();
-        assert!(try_yt_player_clients(
-            || false,
-            |idx| {
-                attempts.push(idx);
-                None
-            }
-        )
-        .is_none());
-        assert_eq!(attempts, [1, 0, 2]);
-        assert_eq!(LAST_WORKING_YT_CLIENT.swap(previous, Ordering::Relaxed), 1);
+        let json = br#"{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"mimeType":"audio/webm","bitrate":128000,"url":"https://stream.test/audio"}]}}"#;
+        let stream =
+            try_yt_player_clients(7, || false, |_| parse_innertube_player_stream(json, ua))
+                .unwrap();
+        assert_eq!(stream.client_idx, Some(3));
+        assert_eq!(stream.user_agent.as_deref(), Some(*ua));
+        assert_eq!(stream.container_fmt.as_deref(), Some("matroska"));
     }
 
     #[test]
@@ -3937,6 +3972,7 @@ mod tests {
                 referer: Some("https://youtube.com/".into()),
                 duration_secs: Some(214),
                 container_fmt: None,
+                client_idx: None,
             }
         );
     }
@@ -3949,6 +3985,7 @@ mod tests {
             referer: None,
             duration_secs: Some(12),
             container_fmt: None,
+            client_idx: None,
         };
         assert_eq!(
             parse_ytdlp_print_line("12.4\tTest UA\thttp://stream.test/audio"),
@@ -4033,6 +4070,7 @@ mod tests {
                 referer: Some("https://www.youtube.com/".into()),
                 duration_secs: Some(214),
                 container_fmt: Some("matroska".into()),
+                client_idx: None,
             })
         );
     }
@@ -4092,9 +4130,10 @@ mod tests {
     fn resolution_rejects_empty_urls_and_stale_generations() {
         let pid = Arc::new(Mutex::new(None));
         let generation = AtomicU64::new(2);
-        assert!(try_resolve_youtube_innertube("dQw4w9WgXcQ", Some((&generation, 1))).is_none());
-        assert!(try_resolve_youtube_innertube("invalid", None).is_none());
+        assert!(try_resolve_youtube_innertube(0, "dQw4w9WgXcQ", Some((&generation, 1))).is_none());
+        assert!(try_resolve_youtube_innertube(0, "invalid", None).is_none());
         assert!(resolve_stream_with_generation(
+            0,
             "https://youtu.be/dQw4w9WgXcQ",
             &pid,
             Some((&generation, 1))
@@ -4148,9 +4187,9 @@ mod tests {
     }
 
     #[test]
-    fn youtube_innertube_clients_has_three_clients_in_order() {
+    fn youtube_innertube_clients_has_four_clients_in_order() {
         let clients = youtube_innertube_clients();
-        assert_eq!(clients.len(), 3);
+        assert_eq!(clients.len(), 4);
         assert_eq!(clients[0].0.pointer("/client/clientName").and_then(Value::as_str), Some("ANDROID_VR"));
         assert_eq!(clients[1].0.pointer("/client/clientName").and_then(Value::as_str), Some("IOS"));
         assert_eq!(clients[2].0.pointer("/client/clientName").and_then(Value::as_str), Some("TVHTML5_SIMPLY_EMBEDDED_PLAYER"));
@@ -4162,6 +4201,7 @@ mod tests {
     #[test]
     fn ytdlp_resolve_args_adds_extractor_args_for_youtube_only() {
         let yt = build_ytdlp_resolve_args("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert!(yt.contains(&"--no-cache-dir"));
         let idx = yt.iter().position(|a| *a == "--extractor-args").expect("missing --extractor-args");
         assert_eq!(yt.get(idx + 1), Some(&"youtube:player_client=android_vr,ios,tv"));
         assert!(yt.contains(&"%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s"));

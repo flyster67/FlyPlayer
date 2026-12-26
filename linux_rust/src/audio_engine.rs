@@ -64,7 +64,7 @@ enum EngineEvent {
     Update(AudioUpdate),
     HttpForbidden { tier: u8, message: String },
     ContainerFmtRetry { message: String },
-    PipeSelectorRetry(String),
+    PipeRetry(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,12 +282,9 @@ fn dispatch_stream_error(
         events.send(EngineEvent::ContainerFmtRetry {
             message: error.message(),
         });
-    } else if let StreamError::Ytdlp(message) = error {
-        if audio_ffmpeg::is_selector_error(&message) {
-            events.send(EngineEvent::PipeSelectorRetry(message));
-        } else {
-            events.send(EngineEvent::Update(AudioUpdate::Error(message)));
-        }
+    } else if tier_num == 2 && (error.is_http_forbidden() || matches!(error, StreamError::Ytdlp(_)))
+    {
+        events.send(EngineEvent::PipeRetry(error.message()));
     } else if let StreamError::Other(message) = error {
         events.send(EngineEvent::StreamError(message));
     } else {
@@ -388,7 +385,8 @@ pub struct AudioEngine {
     resolved_stream: Arc<Mutex<Option<crate::search::ResolvedStream>>>,
     use_pipe_fallback: Arc<AtomicBool>,
     container_fmt_retried: bool,
-    generic_pipe_selector: bool,
+    pipe_retried: bool,
+    rejected_clients: u8,
     network_retries: u8,
     pcm_bytes_seen: Arc<AtomicU64>,
     producer_eof: Arc<AtomicBool>,
@@ -428,7 +426,8 @@ impl AudioEngine {
             resolved_stream: Arc::new(Mutex::new(None)),
             use_pipe_fallback: Arc::new(AtomicBool::new(false)),
             container_fmt_retried: false,
-            generic_pipe_selector: false,
+            pipe_retried: false,
+            rejected_clients: 0,
             network_retries: 0,
             pcm_bytes_seen: Arc::new(AtomicU64::new(0)),
             producer_eof: Arc::new(AtomicBool::new(false)),
@@ -686,6 +685,24 @@ impl AudioEngine {
         if source_url.trim().is_empty() {
             return;
         }
+        // A failed prebuffer has no PCM to hand off, but its URL must not be reopened.
+        let forbidden = self.gapless.as_ref().and_then(|slot| {
+            if slot.source_url == source_url
+                && audio_ffmpeg::needs_ytdlp_resolve(source_url)
+                && slot
+                    .sink
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .error
+                    .as_ref()
+                    .is_some_and(StreamError::is_http_forbidden)
+            {
+                slot.resolved.lock().unwrap().clone()
+            } else {
+                None
+            }
+        });
         let gapless_handoff = self.take_ready_gapless(source_url);
         self.stop();
         self.duration = known_duration
@@ -704,6 +721,15 @@ impl AudioEngine {
             }
             self.load_events()
                 .send(EngineEvent::Update(AudioUpdate::Error(error)));
+            return;
+        }
+
+        if let Some(stream) = forbidden {
+            *self.resolved_stream.lock().unwrap() = Some(stream);
+            self.load_events().send(EngineEvent::HttpForbidden {
+                tier: 0,
+                message: "Gapless stream forbidden".into(),
+            });
             return;
         }
 
@@ -808,7 +834,8 @@ impl AudioEngine {
         let events = self.load_events();
         let has_duration = self.duration > 0.0;
         let loudness_norm = self.loudness_norm;
-        let generic_pipe_selector = self.generic_pipe_selector;
+        let pipe_retried = self.pipe_retried;
+        let rejected = self.rejected_clients;
         let loader = thread::Builder::new()
             .name("fp-loader".into())
             .stack_size(512 * 1024)
@@ -816,45 +843,49 @@ impl AudioEngine {
                 if !events.is_current() {
                     return;
                 }
+                let from_cache = cached.is_some();
+                let youtube = crate::search::extract_youtube_video_id(&input).is_some();
                 let resolved = match tier {
-                    LoadTier::Fast => match cached {
-                        Some(stream) => Some(stream),
-                        None if audio_ffmpeg::needs_ytdlp_resolve(&input) => {
-                            let result = crate::search::resolve_stream_with_generation(
-                                &input,
-                                &active_pid,
-                                Some((&events.generation, events.expected)),
-                            );
-                            trim_allocator();
-                            match result {
-                                Ok(stream) => Some(stream),
-                                Err(error) => {
-                                    events.send(EngineEvent::Update(AudioUpdate::Error(error)));
-                                    return;
-                                }
-                            }
-                        }
-                        None => Some(crate::search::ResolvedStream {
+                    LoadTier::YtdlpPipe => None,
+                    LoadTier::Fast if from_cache => cached,
+                    LoadTier::Fast if !audio_ffmpeg::needs_ytdlp_resolve(&input) => {
+                        Some(crate::search::ResolvedStream {
                             url: input.clone(),
                             ..Default::default()
-                        }),
-                    },
-                    LoadTier::FreshYtdlp => {
-                        let result = crate::search::resolve_stream_via_ytdlp_with_generation(
-                            &input,
-                            &active_pid,
-                            Some((&events.generation, events.expected)),
-                        );
+                        })
+                    }
+                    LoadTier::Fast | LoadTier::FreshYtdlp => {
+                        let generation = Some((&*events.generation, events.expected));
+                        let result = if tier == LoadTier::Fast {
+                            crate::search::resolve_stream_with_generation(
+                                rejected,
+                                &input,
+                                &active_pid,
+                                generation,
+                            )
+                        } else {
+                            crate::search::resolve_stream_via_ytdlp_with_generation(
+                                &input,
+                                &active_pid,
+                                generation,
+                            )
+                        };
                         trim_allocator();
                         match result {
                             Ok(stream) => Some(stream),
+                            Err(message)
+                                if youtube
+                                    && audio_ffmpeg::is_http_403(&message.to_ascii_lowercase()) =>
+                            {
+                                events.send(EngineEvent::HttpForbidden { tier: 1, message });
+                                return;
+                            }
                             Err(error) => {
                                 events.send(EngineEvent::Update(AudioUpdate::Error(error)));
                                 return;
                             }
                         }
                     }
-                    LoadTier::YtdlpPipe => None,
                 };
                 if let Some(stream) = resolved.as_ref() {
                     if let Some(duration) = stream
@@ -914,6 +945,13 @@ impl AudioEngine {
                 let eof_events = events.clone();
                 let error_events = events.clone();
                 let tier_num = match tier {
+                    LoadTier::Fast
+                        if !from_cache
+                            && youtube
+                            && resolved.as_ref().is_some_and(|s| s.client_idx.is_none()) =>
+                    {
+                        1
+                    }
                     LoadTier::Fast => 0,
                     LoadTier::FreshYtdlp => 1,
                     LoadTier::YtdlpPipe => 2,
@@ -959,7 +997,7 @@ impl AudioEngine {
                         input,
                         start_sec,
                         loudness_norm,
-                        generic_pipe_selector,
+                        pipe_retried,
                         push_pcm,
                         on_ready,
                         on_eof,
@@ -1098,7 +1136,8 @@ impl AudioEngine {
         self.resolved_stream.lock().unwrap().take();
         self.use_pipe_fallback.store(false, Ordering::Release);
         self.container_fmt_retried = false;
-        self.generic_pipe_selector = false;
+        self.pipe_retried = false;
+        self.rejected_clients = 0;
         self.file_loaded = false;
         self.pcm_seek_offset = 0.0;
         self.current_url.clear();
@@ -1278,6 +1317,15 @@ impl AudioEngine {
             }
             match event {
                 EngineEvent::FileLoaded => {
+                    if let Some(idx) = self
+                        .resolved_stream
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|s| s.client_idx)
+                    {
+                        crate::search::confirm_yt_client(idx);
+                    }
                     let playing = self.resolve_file_loaded_autoplay();
                     updates.push(AudioUpdate::PlayState(playing));
                 }
@@ -1293,12 +1341,17 @@ impl AudioEngine {
                     };
                     updates.extend(self.recover_network_stream(resume_at, &error));
                 }
-                EngineEvent::PipeSelectorRetry(_) if !self.generic_pipe_selector => {
+                EngineEvent::PipeRetry(_) if !self.pipe_retried => {
+                    let resume_at = if self.file_loaded {
+                        self.position
+                    } else {
+                        self.pcm_seek_offset
+                    };
                     self.cancel_pending();
-                    self.generic_pipe_selector = true;
-                    self.reload_pcm(self.pcm_seek_offset, LoadTier::YtdlpPipe);
+                    self.pipe_retried = true;
+                    self.reload_pcm(resume_at, LoadTier::YtdlpPipe);
                 }
-                EngineEvent::PipeSelectorRetry(error)
+                EngineEvent::PipeRetry(error)
                 | EngineEvent::StreamError(error)
                 | EngineEvent::Update(AudioUpdate::Error(error)) => {
                     self.stop();
@@ -1354,16 +1407,22 @@ impl AudioEngine {
                         self.pcm_seek_offset
                     };
                     self.cancel_pending();
-                    self.resolved_stream.lock().unwrap().take();
+                    let failed = self.resolved_stream.lock().unwrap().take();
                     updates.push(AudioUpdate::CacheInvalidated(self.current_url.clone()));
-                    self.reload_pcm(
-                        resume_at,
-                        if tier == 0 {
-                            LoadTier::FreshYtdlp
-                        } else {
-                            LoadTier::YtdlpPipe
-                        },
-                    );
+                    let next = if let Some(idx) = failed.and_then(|s| s.client_idx) {
+                        crate::search::reject_yt_client(idx, &mut self.rejected_clients);
+                        LoadTier::Fast
+                    } else if tier == 0
+                        && crate::search::extract_youtube_video_id(&self.current_url).is_some()
+                    {
+                        // Older caches did not record the client. Start a fresh rotation.
+                        LoadTier::Fast
+                    } else if tier == 0 {
+                        LoadTier::FreshYtdlp
+                    } else {
+                        LoadTier::YtdlpPipe
+                    };
+                    self.reload_pcm(resume_at, next);
                 }
             }
         }
@@ -1533,11 +1592,11 @@ mod tests {
     }
 
     #[test]
-    fn pipe_selector_retries_once_at_seek_offset_and_other_ytdlp_errors_are_terminal() {
-        for (message, retry) in [
-            ("ERROR: Requested format is not available", true),
-            ("ERROR: Invalid filter specification", true),
-            ("ERROR: Private video", false),
+    fn pipe_failure_retries_once_at_seek_offset() {
+        for message in [
+            "ERROR: Requested format is not available",
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+            "yt-dlp exited with code 1",
         ] {
             let mut engine = loading_engine();
             engine.pcm_seek_offset = 23.5;
@@ -1552,15 +1611,13 @@ mod tests {
                 );
                 engine.drain_events()
             };
-            if retry {
-                assert!(fail(&mut engine).is_empty());
-                assert!(engine.generic_pipe_selector);
-                assert!(engine.use_pipe_fallback.load(Ordering::Acquire));
-                assert_eq!(engine.pcm_seek_offset, 23.5);
-                assert_eq!(engine.network_retries, 0);
-            }
+            assert!(fail(&mut engine).is_empty());
+            assert!(engine.pipe_retried);
+            assert!(engine.use_pipe_fallback.load(Ordering::Acquire));
+            assert_eq!(engine.pcm_seek_offset, 23.5);
+            assert_eq!(engine.network_retries, 0);
             assert!(fail(&mut engine).contains(&AudioUpdate::Error(message.into())));
-            assert!(!engine.generic_pipe_selector);
+            assert!(!engine.pipe_retried);
         }
     }
 
@@ -2038,6 +2095,33 @@ mod tests {
         assert!(!engine.is_playing);
         assert!(!engine.autoplay_on_load);
         assert!(engine.current_url.is_empty());
+    }
+
+    #[test]
+    fn forbidden_innertube_stream_invalidates_and_excludes_client_until_stop() {
+        let mut engine = loading_engine();
+        for idx in [0, 1] {
+            *engine.resolved_stream.lock().unwrap() = Some(crate::search::ResolvedStream {
+                client_idx: Some(idx),
+                ..Default::default()
+            });
+            dispatch_stream_error(
+                &engine.load_events(),
+                audio_ffmpeg::classify_stream_error("HTTP 403", 0, Some(1)),
+                0,
+                &engine.current_url,
+                false,
+                true,
+            );
+            assert_eq!(
+                engine.drain_events(),
+                [AudioUpdate::CacheInvalidated(engine.current_url.clone())]
+            );
+            assert!(engine.resolved_stream.lock().unwrap().is_none());
+            assert_eq!(engine.rejected_clients, (2 << idx) - 1);
+        }
+        engine.stop();
+        assert_eq!(engine.rejected_clients, 0);
     }
 
     #[test]

@@ -107,6 +107,8 @@ try {
         Set-Content -LiteralPath (Join-Path $testState.target 'version.txt') -Value '' -NoNewline
 
         foreach ($preserve in @($true, $false)) {
+            $helper = Join-Path $testState.target 'yt-dlp.exe'
+            Set-Content -LiteralPath $helper -Value 'stale helper'
             if (-not $preserve) { Remove-Item -LiteralPath $config }
             $testState.stopped = @()
             $testState.waited = $false
@@ -121,6 +123,7 @@ try {
             }
             $expectedConfig = if ($preserve) { 'personal settings' } else { 'release config.config' }
             Assert ((Get-Content -LiteralPath $config -Raw).Trim() -eq $expectedConfig) "$scriptName changed config incorrectly."
+            Assert ((Get-Content -LiteralPath $helper -Raw).Trim() -eq 'release yt-dlp.exe') "$scriptName left stale yt-dlp.exe."
             Assert ((Get-Content -LiteralPath (Join-Path $testState.target 'version.txt') -Raw).Trim() -eq 'v2.0.0') 'Version fallback failed.'
             Assert (($testState.stopped -join ',') -eq '101,102,103') 'Stopped wrong processes.'
             Assert $testState.launched 'Player did not relaunch.'

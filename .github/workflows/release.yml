@@ -8,6 +8,9 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_BUILD_JOBS: "4"
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -194,7 +197,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Test and build Android release
-        run: cd android && chmod +x gradlew && ./gradlew testDebugUnitTest assembleRelease lintDebug -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2/ --no-daemon
+        run: cd android && chmod +x gradlew && ./gradlew --max-workers=4 testDebugUnitTest assembleRelease lintDebug -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2/ --no-daemon
 
       - name: Package Android release
         run: cp android/app/build/outputs/apk/release/app-release.apk FlyPlayer-android.apk
