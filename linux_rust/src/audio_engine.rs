@@ -264,6 +264,14 @@ impl GaplessSink {
     }
 }
 
+fn resolver_error(youtube: bool, message: String) -> EngineEvent {
+    if youtube && audio_ffmpeg::retryable_ytdlp_error(&message) {
+        EngineEvent::PipeRetry(message)
+    } else {
+        EngineEvent::Update(AudioUpdate::Error(message))
+    }
+}
+
 fn dispatch_stream_error(
     events: &LoadEvents,
     error: StreamError,
@@ -1022,15 +1030,8 @@ impl AudioEngine {
                     trim_allocator();
                     match result {
                         Ok(stream) => Some(stream),
-                        Err(message)
-                            if youtube
-                                && audio_ffmpeg::is_http_403(&message.to_ascii_lowercase()) =>
-                        {
-                            events.send(EngineEvent::HttpForbidden { tier: 1, message });
-                            return None;
-                        }
                         Err(error) => {
-                            events.send(EngineEvent::Update(AudioUpdate::Error(error)));
+                            events.send(resolver_error(youtube, error));
                             return None;
                         }
                     }
@@ -1547,6 +1548,11 @@ impl AudioEngine {
                         self.pcm_seek_offset
                     };
                     self.cancel_pending();
+                    if !self.use_pipe_fallback.load(Ordering::Acquire) {
+                        // A failed resolver goes straight to the alternate-client pipe.
+                        self.resolved_stream.lock().unwrap().take();
+                        updates.push(AudioUpdate::CacheInvalidated(self.current_url.clone()));
+                    }
                     self.pipe_retried = true;
                     self.reload_pcm(resume_at, LoadTier::YtdlpPipe);
                 }
@@ -1792,6 +1798,29 @@ mod tests {
     }
 
     #[test]
+    fn youtube_resolver_retries_unavailable_format_like_forbidden() {
+        for error in [
+            "ERROR: [youtube] my1Sr0vNAPE: Requested format is not available. Use --list-formats",
+            "HTTP Error 403: Forbidden",
+        ] {
+            let mut engine = loading_engine();
+            engine.pcm_seek_offset = 23.5;
+            engine.load_events().send(resolver_error(true, error.into()));
+            assert_eq!(
+                engine.drain_events(),
+                [AudioUpdate::CacheInvalidated(engine.current_url.clone())]
+            );
+            assert!(engine.use_pipe_fallback.load(Ordering::Acquire));
+            assert!(engine.pipe_retried);
+            assert_eq!(engine.pcm_seek_offset, 23.5);
+            assert!(matches!(
+                resolver_error(false, error.into()),
+                EngineEvent::Update(AudioUpdate::Error(_))
+            ));
+        }
+    }
+
+    #[test]
     fn pipe_failure_retries_once_at_seek_offset() {
         for message in [
             "ERROR: Requested format is not available",
@@ -1799,6 +1828,7 @@ mod tests {
             "yt-dlp exited with code 1",
         ] {
             let mut engine = loading_engine();
+            engine.use_pipe_fallback.store(true, Ordering::Release);
             engine.pcm_seek_offset = 23.5;
             let fail = |engine: &mut AudioEngine| {
                 dispatch_stream_error(

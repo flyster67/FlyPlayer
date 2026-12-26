@@ -4216,6 +4216,10 @@ mod tests {
 
         let sc = build_ytdlp_resolve_args("https://soundcloud.com/artist/track");
         assert!(!sc.contains(&"--extractor-args"));
+        for args in [yt, sc] {
+            let format = args.iter().position(|arg| *arg == "-f").unwrap();
+            assert!(args[format + 1].ends_with("/best"));
+        }
     }
 
     #[test]

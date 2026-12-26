@@ -263,12 +263,12 @@ fn build_ytdlp_pipe_args(webpage_url: &str, generic: bool, temp_dir: &std::path:
             "--extractor-args",
             "youtube:player_client=tv_embedded,web_safari,web_embedded,mweb",
             "-f",
-            "bestaudio",
+            "bestaudio/best",
         ]);
     } else {
         args.extend([
             "-f",
-            "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio",
+            "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio/best",
         ]);
     }
     let temp = format!("temp:{}", temp_dir.display());
@@ -305,7 +305,12 @@ pub fn classify_ffmpeg_error(stderr: &str, pcm_bytes_read: u64, exit_code: Optio
     classify_stream_error(stderr, pcm_bytes_read, exit_code).message()
 }
 
-pub(crate) fn is_http_403(lower: &str) -> bool {
+pub(crate) fn retryable_ytdlp_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    is_http_403(&lower) || lower.contains("requested format is not available")
+}
+
+fn is_http_403(lower: &str) -> bool {
     [
         "http 403",
         "403 forbidden",
@@ -968,7 +973,7 @@ impl FfmpegPcmStream {
                 if cancel_ref.load(Ordering::Acquire) {
                     return;
                 }
-                if is_http_403(&producer_error.to_ascii_lowercase()) {
+                if retryable_ytdlp_error(&producer_error) {
                     on_error(StreamError::Ytdlp(format!(
                         "yt-dlp failed: {producer_error}"
                     )));
@@ -1457,7 +1462,7 @@ mod tests {
                 "--no-playlist",
                 "--hls-use-mpegts",
                 "-f",
-                "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio",
+                "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio/best",
                 "--no-part",
                 "-P",
                 &format!("temp:{}", dir.0.display()),
@@ -1467,7 +1472,7 @@ mod tests {
             ]
         );
         let mut expected = build_ytdlp_pipe_args(url, false, &dir.0);
-        expected[8] = "bestaudio".into();
+        expected[8] = "bestaudio/best".into();
         expected.splice(
             7..7,
             [
@@ -1480,13 +1485,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn piped_failure_prefers_http_403_or_nonzero_producer_before_pcm() {
+    fn piped_failure_prefers_retryable_errors_or_nonzero_producer_before_pcm() {
         let format_error = "ERROR: Requested format is not available";
         let forbidden = "ERROR: unable to download video data: HTTP Error 403: Forbidden";
         for (exit, pcm, detail, producer_wins) in [
             (1, false, format_error, true),
-            (0, false, format_error, false),
-            (1, true, format_error, false),
+            (0, false, format_error, true),
+            (1, true, format_error, true),
             (1, false, forbidden, true),
             (1, true, forbidden, true),
             (1, true, "ERROR: missing video id abc403xyz", false),
