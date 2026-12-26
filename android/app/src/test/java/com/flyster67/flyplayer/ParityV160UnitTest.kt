@@ -224,7 +224,7 @@ class ParityV160UnitTest {
 
         Online.setLastWorkingYtClientIndex(2)
         val ordered = Online.innertubePlayerClientsOrdered()
-        assertEquals("TVHTML5_SIMPLY_EMBEDDED_PLAYER", ordered[0].clientName)
+        assertEquals("VISIONOS", ordered[0].clientName)
         Online.setLastWorkingYtClientIndex(0)
 
         val cacheDir = tempFolder.newFolder("sc-cache")

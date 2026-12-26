@@ -38,7 +38,7 @@ const YOUTUBE_SEARCH_PARAMS: &str = "EgIQAQ==";
 const YOUTUBE_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
 
 static PLAYER_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-static LAST_WORKING_YT_CLIENT: AtomicU8 = AtomicU8::new(0);
+static LAST_WORKING_YT_CLIENT: AtomicU8 = AtomicU8::new(2);
 static SOUNDCLOUD_CLIENT_ID: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -2171,6 +2171,22 @@ fn player_http_agent() -> &'static ureq::Agent {
 }
 
 const YT_CLIENTS: usize = 4;
+const VISION_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+// Keep anonymous watch-page context local to this one player request.
+fn watch_visitor(html: &str) -> Option<String> {
+    let (_, value) = html.split_once(r#""VISITOR_DATA":"#)?;
+    let visitor = serde_json::Deserializer::from_str(value).into_iter::<String>().next()?.ok()?;
+    (!visitor.is_empty() && visitor.len() <= 1024 && visitor.bytes().all(|b| b.is_ascii_graphic()))
+        .then_some(visitor)
+}
+
+fn player_body(context: &Value, video_id: &str) -> String {
+    serde_json::json!({
+        "context": context, "videoId": video_id,
+        "contentCheckOk": true, "racyCheckOk": true
+    }).to_string()
+}
 
 fn youtube_innertube_clients() -> [(Value, &'static str); YT_CLIENTS] {
     [
@@ -2197,14 +2213,13 @@ fn youtube_innertube_clients() -> [(Value, &'static str); YT_CLIENTS] {
         (
             serde_json::json!({
                 "client": {
-                    "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "clientVersion": "2.0",
-                    "hl": "en", "gl": "US"
-                },
-                "thirdParty": {
-                    "embedUrl": "https://www.youtube.com/"
+                    "clientName": "VISIONOS", "clientVersion": "1.02",
+                    "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS", "osVersion": "26.5.23O471",
+                    "userAgent": VISION_USER_AGENT, "hl": "en", "gl": "US"
                 }
             }),
-            YOUTUBE_USER_AGENT,
+            VISION_USER_AGENT,
         ),
         (
             serde_json::json!({
@@ -3364,13 +3379,20 @@ pub fn try_resolve_youtube_innertube(
         is_stale,
         |idx| {
             let (context, user_agent) = &clients[idx];
-            let body = serde_json::json!({
-                "context": context, "videoId": video_id,
-                "contentCheckOk": true, "racyCheckOk": true
-            })
-            .to_string();
-            let response = agent
-                .post(INNERTUBE_PLAYER_URL)
+            let body = player_body(context, video_id);
+            let mut request = agent.post(INNERTUBE_PLAYER_URL);
+            if context["client"]["clientName"] == "VISIONOS" {
+                let page = agent.get(&format!("https://www.youtube.com/watch?v={video_id}"))
+                    .set("User-Agent", user_agent).call().ok()?;
+                let mut prefix = Vec::new();
+                page.into_reader().take(256 * 1024).read_to_end(&mut prefix).ok()?;
+                let visitor = watch_visitor(&String::from_utf8_lossy(&prefix))?;
+                if is_stale() {
+                    return None;
+                }
+                request = request.set("X-Goog-Visitor-Id", &visitor);
+            }
+            let response = request
                 .set("Content-Type", "application/json")
                 .set("User-Agent", user_agent)
                 .set("Origin", "https://www.youtube.com")
@@ -3435,6 +3457,39 @@ pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
     })
 }
 
+pub(crate) fn alternate_upload(
+    track: &Track,
+    generation: &Arc<AtomicU64>,
+    expected: u64,
+) -> Option<String> {
+    let query = format!("{} {}", track.title.trim(), track.artist.trim());
+    let HttpSearchOutcome::Success { tracks, .. } = fetch_innertube_page(
+        player_http_agent(), &innertube_query_body(query.trim()), expected, generation,
+    ) else {
+        return None;
+    };
+    select_alternate(track, tracks)
+}
+
+fn select_alternate(original: &Track, tracks: Vec<Track>) -> Option<String> {
+    use crate::spotify_port::{score_candidate, Candidate, SpotifyTrack, MIN_CONFIDENCE_SCORE};
+    let failed = extract_youtube_video_id(&original.url)?;
+    let target = SpotifyTrack {
+        title: original.title.clone(),
+        artist: original.artist.clone(),
+        duration_ms: original.duration.max(0) as u64 * 1000,
+    };
+    tracks.into_iter().filter_map(|track| {
+        let id = extract_youtube_video_id(&track.url)?;
+        if id == failed || !track.title.to_lowercase().contains(&target.title.to_lowercase()) {
+            return None;
+        }
+        let candidate = Candidate { uploader: track.artist.clone(), track };
+        let score = score_candidate(&target, &candidate);
+        (score >= MIN_CONFIDENCE_SCORE).then_some((score, candidate.track.url))
+    }).max_by_key(|(score, _)| *score).map(|(_, url)| url)
+}
+
 fn build_ytdlp_resolve_args(url: &str) -> Vec<&str> {
     let mut args = vec![
         "--no-config",
@@ -3446,7 +3501,7 @@ fn build_ytdlp_resolve_args(url: &str) -> Vec<&str> {
     ];
     if extract_youtube_video_id(url).is_some() {
         args.push("--extractor-args");
-        args.push("youtube:player_client=android_vr,ios,tv");
+        args.push("youtube:player_client=visionos,default");
     }
     args.extend([
         "-f",
@@ -4200,10 +4255,36 @@ mod tests {
         assert_eq!(clients.len(), 4);
         assert_eq!(clients[0].0.pointer("/client/clientName").and_then(Value::as_str), Some("ANDROID_VR"));
         assert_eq!(clients[1].0.pointer("/client/clientName").and_then(Value::as_str), Some("IOS"));
-        assert_eq!(clients[2].0.pointer("/client/clientName").and_then(Value::as_str), Some("TVHTML5_SIMPLY_EMBEDDED_PLAYER"));
-        assert_eq!(clients[2].0.pointer("/client/clientVersion").and_then(Value::as_str), Some("2.0"));
-        assert_eq!(clients[2].0.pointer("/thirdParty/embedUrl").and_then(Value::as_str), Some("https://www.youtube.com/"));
+        assert_eq!(clients[2].0["client"]["clientName"], "VISIONOS");
+        assert_eq!(clients[2].0["client"]["clientVersion"], "1.02");
+        assert_eq!(clients[2].0["client"]["userAgent"], clients[2].1);
+        assert!(clients[2].0.get("thirdParty").is_none());
         assert!(!clients[2].1.is_empty());
+    }
+
+    #[test]
+    fn alternate_excludes_failed_id_even_with_another_url() {
+        let original = Track {
+            title: "Song".into(), artist: "Artist".into(), duration: 188,
+            url: "https://youtu.be/nOpZj9AdAoQ".into(), ..Default::default()
+        };
+        let mut other = original.clone();
+        other.url = "https://www.youtube.com/watch?v=nOpZj9AdAoQ".into();
+        assert!(select_alternate(&original, vec![other.clone()]).is_none());
+        other.url = "https://youtu.be/abcdefghijk".into();
+        assert_eq!(select_alternate(&original, vec![other.clone()]), Some(other.url));
+        assert_eq!(original.url, "https://youtu.be/nOpZj9AdAoQ");
+    }
+
+    #[test]
+    fn vision_player_uses_watch_context_and_content_checks() {
+        let body: Value = serde_json::from_str(&player_body(&youtube_innertube_clients()[2].0, "nOpZj9AdAoQ")).unwrap();
+        assert_eq!(body["videoId"], "nOpZj9AdAoQ");
+        assert_eq!(body["contentCheckOk"], true);
+        assert_eq!(body["racyCheckOk"], true);
+        assert_eq!(watch_visitor(r#"cfg({"VISITOR_DATA":"abc%3D","x":1})"#).as_deref(), Some("abc%3D"));
+        assert!(watch_visitor(r#"{"VISITOR_DATA":"a\nb"}"#).is_none());
+        assert!(watch_visitor("").is_none());
     }
 
     #[test]
@@ -4211,7 +4292,7 @@ mod tests {
         let yt = build_ytdlp_resolve_args("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
         assert!(yt.contains(&"--no-cache-dir"));
         let idx = yt.iter().position(|a| *a == "--extractor-args").expect("missing --extractor-args");
-        assert_eq!(yt.get(idx + 1), Some(&"youtube:player_client=android_vr,ios,tv"));
+        assert_eq!(yt.get(idx + 1), Some(&"youtube:player_client=visionos,default"));
         assert!(yt.contains(&"%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s"));
 
         let sc = build_ytdlp_resolve_args("https://soundcloud.com/artist/track");
@@ -5301,6 +5382,20 @@ mod tests {
             extract_soundcloud_client_id(&text).as_deref(),
             Some("AbCdEfGhIjKlMnOpQrStUvWxYz012345")
         );
+    }
+
+    #[test]
+    fn live_vision_player_metadata() {
+        if std::env::var("FLYPLAYER_LIVE_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        for id in ["nOpZj9AdAoQ", "frHairMT7JE"] {
+            let stream = try_resolve_youtube_innertube(0b1011, id, None)
+                .unwrap_or_else(|| panic!("VISIONOS returned no direct audio for {id}"));
+            assert_eq!(stream.client_idx, Some(2));
+            assert!(stream.url.starts_with("https://"));
+            eprintln!("{id} VISIONOS {:?} {:?}s", stream.container_fmt, stream.duration_secs);
+        }
     }
 
     #[test]

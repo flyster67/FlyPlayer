@@ -28,7 +28,7 @@ class ParityV140UnitTest {
     fun innertubePlayerClientsOrderAndBodies() {
         val clients = Online.innertubePlayerClients()
         assertEquals(
-            listOf("ANDROID_VR", "IOS", "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "WEB_EMBEDDED_PLAYER"),
+            listOf("ANDROID_VR", "IOS", "VISIONOS", "WEB_EMBEDDED_PLAYER"),
             clients.map { it.clientName },
         )
 
@@ -44,16 +44,19 @@ class ParityV140UnitTest {
         val web = JSONObject(Online.buildInnertubePlayerBody(clients[3], "video")).getJSONObject("context")
         assertEquals("EMBED", web.getJSONObject("client").getString("clientScreen"))
         assertEquals("https://www.youtube.com/", web.getJSONObject("thirdParty").getString("embedUrl"))
-        val tv = clients[2]
-        assertEquals("2.0", tv.clientVersion)
-        assertEquals("https://www.youtube.com/", tv.thirdPartyEmbedUrl)
-        assertTrue(tv.userAgent.isNotBlank())
-        val tvBody = JSONObject(Online.buildInnertubePlayerBody(tv, "dQw4w9WgXcQ"))
-        val tvContext = tvBody.getJSONObject("context")
-        assertEquals("TVHTML5_SIMPLY_EMBEDDED_PLAYER", tvContext.getJSONObject("client").getString("clientName"))
-        assertEquals("2.0", tvContext.getJSONObject("client").getString("clientVersion"))
-        assertEquals("https://www.youtube.com/", tvContext.getJSONObject("thirdParty").getString("embedUrl"))
-        assertEquals("dQw4w9WgXcQ", tvBody.getString("videoId"))
+    }
+
+    @Test fun visionUsesAnonymousPageContext() {
+        val client = Online.innertubePlayerClients()[2]
+        val body = JSONObject(Online.buildInnertubePlayerBody(client, "nOpZj9AdAoQ"))
+        assertTrue(body.getBoolean("contentCheckOk"))
+        assertTrue(body.getBoolean("racyCheckOk"))
+        val context = body.getJSONObject("context")
+        assertFalse(context.has("thirdParty"))
+        assertEquals("1.02", context.getJSONObject("client").getString("clientVersion"))
+        assertEquals(client.userAgent, context.getJSONObject("client").getString("userAgent"))
+        assertEquals("abc%3D", Online.watchVisitor("""cfg({"VISITOR_DATA":"abc%3D"})"""))
+        assertEquals(null, Online.watchVisitor("""{"VISITOR_DATA":"a\nb"}"""))
     }
 
     @Test

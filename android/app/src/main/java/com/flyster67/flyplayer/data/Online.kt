@@ -80,9 +80,9 @@ object Online {
     private const val IOS_CLIENT_VERSION = "20.10.4"
     private const val IOS_USER_AGENT =
         "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-    private const val TV_EMBEDDED_CLIENT_VERSION = "2.0"
-    private const val TV_EMBEDDED_USER_AGENT = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
-    private const val TV_EMBEDDED_URL = "https://www.youtube.com/"
+    private const val VISION_USER_AGENT =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    private const val EMBED_URL = "https://www.youtube.com/"
 
     private const val INNERTUBE_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
     private const val INNERTUBE_BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
@@ -175,7 +175,7 @@ object Online {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
             size > CACHE_MAX_ENTRIES
     }
-    private val lastWorkingYtClient = AtomicInteger(0)
+    private val lastWorkingYtClient = AtomicInteger(2)
     private val soundCloudClientIdLock = Any()
     @Volatile
     private var cachedSoundCloudClientId: String? = null
@@ -450,6 +450,20 @@ object Online {
         return resolveViaNewPipe(pageUrl)
     }
 
+    internal fun alternateUpload(pageUrl: String, title: String, artist: String): String? {
+        val failed = extractYoutubeVideoId(pageUrl) ?: return null
+        if (title.isBlank()) return null
+        val target = SpotifyPort.SpotifyTrack(title, artist, 0)
+        return searchInnertube("$title $artist".trim())?.tracks
+            ?.filter { track ->
+                track.title.contains(title, ignoreCase = true) &&
+                    extractYoutubeVideoId(track.url)?.let { it != failed } == true
+            }
+            ?.map { it to SpotifyPort.score(target, it) }
+            ?.filter { it.second >= 35 }
+            ?.maxByOrNull { it.second }?.first?.url
+    }
+
     fun invalidateStream(pageUrl: String) {
         synchronized(cacheLock) { pageCache.remove(pageUrl) }
     }
@@ -471,13 +485,8 @@ object Online {
     fun innertubePlayerClients(): List<InnertubeClient> = listOf(
         InnertubeClient("ANDROID_VR", ANDROID_VR_CLIENT_VERSION, ANDROID_VR_USER_AGENT),
         InnertubeClient("IOS", IOS_CLIENT_VERSION, IOS_USER_AGENT),
-        InnertubeClient(
-            "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-            TV_EMBEDDED_CLIENT_VERSION,
-            TV_EMBEDDED_USER_AGENT,
-            thirdPartyEmbedUrl = TV_EMBEDDED_URL,
-        ),
-        InnertubeClient("WEB_EMBEDDED_PLAYER", "1.20240723.01.00", WEB_USER_AGENT, TV_EMBEDDED_URL),
+        InnertubeClient("VISIONOS", "1.02", VISION_USER_AGENT),
+        InnertubeClient("WEB_EMBEDDED_PLAYER", "1.20240723.01.00", WEB_USER_AGENT, EMBED_URL),
     )
 
     fun buildInnertubePlayerBody(client: InnertubeClient, videoId: String): String {
@@ -487,6 +496,12 @@ object Online {
                 .put("clientName", client.clientName)
                 .put("clientVersion", client.clientVersion)
         )
+        if (client.clientName == "VISIONOS") {
+            context.getJSONObject("client")
+                .put("deviceMake", "Apple").put("deviceModel", "RealityDevice17,1")
+                .put("osName", "visionOS").put("osVersion", "26.5.23O471")
+                .put("userAgent", client.userAgent).put("hl", "en").put("gl", "US")
+        }
         if (client.clientName == "WEB_EMBEDDED_PLAYER") {
             context.getJSONObject("client").put("clientScreen", "EMBED").put("hl", "en").put("gl", "US")
         }
@@ -496,6 +511,7 @@ object Online {
         return JSONObject()
             .put("context", context)
             .put("videoId", videoId)
+            .put("contentCheckOk", true).put("racyCheckOk", true)
             .toString()
     }
 
@@ -1202,7 +1218,13 @@ object Online {
             if (idx in rejected) continue
             val client = clients[idx]
             val body = buildInnertubePlayerBody(client, videoId)
-            val json = postInnertube(INNERTUBE_PLAYER_URL, body, client.userAgent) ?: continue
+            val visitor = if (client.clientName == "VISIONOS") {
+                val page = getHttp("https://www.youtube.com/watch?v=$videoId", client.userAgent,
+                    256 * 1024, INNERTUBE_CONNECT_TIMEOUT_MS, INNERTUBE_READ_TIMEOUT_MS)
+                    ?.takeIf { it.first in 200..299 } ?: continue
+                watchVisitor(page.second) ?: continue
+            } else null
+            val json = postInnertube(INNERTUBE_PLAYER_URL, body, client.userAgent, visitor) ?: continue
             val parsed = parseInnertubePlayerJson(json, client.userAgent)
             if (parsed != null) {
                 return parsed.copy(clientIndex = idx)
@@ -1389,7 +1411,14 @@ object Online {
         )
     }
 
-    private fun postInnertube(endpoint: String, jsonBody: String, userAgent: String): String? {
+    internal fun watchVisitor(html: String): String? {
+        val value = html.substringAfter("\"VISITOR_DATA\":", "").trimStart()
+        if (!value.startsWith('"')) return null
+        return runCatching { org.json.JSONTokener(value).nextValue() as? String }.getOrNull()
+            ?.takeIf { it.length in 1..1024 && it.all { c -> c.code in 33..126 } }
+    }
+
+    private fun postInnertube(endpoint: String, jsonBody: String, userAgent: String, visitor: String? = null): String? {
         val connection = runCatching { URL(endpoint).openConnection() as HttpURLConnection }.getOrNull() ?: return null
         return try {
             ResolutionJob.attach(connection)
@@ -1399,6 +1428,11 @@ object Online {
             connection.doOutput = true
             connection.setRequestProperty("User-Agent", userAgent)
             connection.setRequestProperty("Content-Type", "application/json")
+            if (visitor != null) {
+                connection.setRequestProperty("X-Goog-Visitor-Id", visitor)
+                connection.setRequestProperty("Origin", "https://www.youtube.com")
+                connection.setRequestProperty("Referer", "https://www.youtube.com/")
+            }
             connection.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
             if (connection.responseCode !in 200..299) return null
             readCapped(connection.inputStream, INNERTUBE_MAX_BYTES)

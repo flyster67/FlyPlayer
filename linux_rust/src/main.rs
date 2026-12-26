@@ -2264,6 +2264,7 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         cached_stream,
         (track.duration > 0).then_some(track.duration as f64),
     );
+    state.audio.allow_alternate(&track);
 
     sync_external_media_state(state);
     publish_jam_state(state);

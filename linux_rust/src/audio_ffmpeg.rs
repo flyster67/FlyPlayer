@@ -261,7 +261,7 @@ fn build_ytdlp_pipe_args(webpage_url: &str, generic: bool, temp_dir: &std::path:
     if generic {
         args.extend([
             "--extractor-args",
-            "youtube:player_client=tv_embedded,web_safari,web_embedded,mweb",
+            "youtube:player_client=default,visionos,android_vr",
             "-f",
             "bestaudio/best",
         ]);
@@ -1477,7 +1477,7 @@ mod tests {
             7..7,
             [
                 "--extractor-args".into(),
-                "youtube:player_client=tv_embedded,web_safari,web_embedded,mweb".into(),
+                "youtube:player_client=default,visionos,android_vr".into(),
             ],
         );
         assert_eq!(build_ytdlp_pipe_args(url, true, &dir.0), expected);

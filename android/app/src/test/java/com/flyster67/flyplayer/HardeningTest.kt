@@ -30,6 +30,15 @@ import org.robolectric.annotation.Config
 class HardeningTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun alternateLookupIsLimitedToOnePerAttempt() {
+        val attempt = PlaybackAttempt()
+        assertTrue(attempt.claimAlternate())
+        attempt.released()
+        assertFalse(attempt.claimAlternate())
+        attempt.resetRetries()
+        assertTrue(attempt.claimAlternate())
+    }
+
     @Test fun onlyProgressPromotesAndRetriesSurviveReleaseAndPlayback() {
         val attempt = PlaybackAttempt()
         Online.setLastWorkingYtClientIndex(0)

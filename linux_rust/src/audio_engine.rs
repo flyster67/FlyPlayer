@@ -65,6 +65,7 @@ enum EngineEvent {
     HttpForbidden { tier: u8, message: String },
     ContainerFmtRetry { message: String },
     PipeRetry(String),
+    Alternate(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +441,8 @@ pub struct AudioEngine {
     use_pipe_fallback: Arc<AtomicBool>,
     container_fmt_retried: bool,
     pipe_retried: bool,
+    alternate_target: Option<crate::types::Track>,
+    alternate_url: Option<String>,
     rejected_clients: u8,
     network_retries: u8,
     pcm_bytes_seen: Arc<AtomicU64>,
@@ -481,6 +484,8 @@ impl AudioEngine {
             use_pipe_fallback: Arc::new(AtomicBool::new(false)),
             container_fmt_retried: false,
             pipe_retried: false,
+            alternate_target: None,
+            alternate_url: None,
             rejected_clients: 0,
             network_retries: 0,
             pcm_bytes_seen: Arc::new(AtomicU64::new(0)),
@@ -792,6 +797,26 @@ impl AudioEngine {
         self.play_with_cached(url, None, None);
     }
 
+    pub fn allow_alternate(&mut self, track: &crate::types::Track) {
+        if track.url == self.current_url && !track.title.trim().is_empty()
+            && crate::search::extract_youtube_video_id(&track.url).is_some()
+        {
+            self.alternate_target = Some(track.clone());
+        }
+    }
+
+    fn take_alternate(&mut self, error: &str) -> Option<crate::types::Track> {
+        let lower = error.to_ascii_lowercase();
+        if audio_ffmpeg::retryable_ytdlp_error(error)
+            || ["video unavailable", "video is unavailable", "not available in your country",
+                "drm protected", "private video", "no playable formats"]
+                .iter().any(|reason| lower.contains(reason))
+        {
+            return self.alternate_target.take();
+        }
+        None
+    }
+
     pub fn play_with_cached(
         &mut self,
         source_url: &str,
@@ -981,7 +1006,7 @@ impl AudioEngine {
         let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
             return;
         };
-        let input = self.current_url.clone();
+        let input = self.alternate_url.as_ref().unwrap_or(&self.current_url).clone();
         let source_url = input.clone();
         let cached = self
             .resolved_stream
@@ -1326,6 +1351,8 @@ impl AudioEngine {
         self.use_pipe_fallback.store(false, Ordering::Release);
         self.container_fmt_retried = false;
         self.pipe_retried = false;
+        self.alternate_target = None;
+        self.alternate_url = None;
         self.rejected_clients = 0;
         self.file_loaded = false;
         self.pcm_seek_offset = 0.0;
@@ -1556,9 +1583,34 @@ impl AudioEngine {
                     self.pipe_retried = true;
                     self.reload_pcm(resume_at, LoadTier::YtdlpPipe);
                 }
+                EngineEvent::Alternate(url) => {
+                    self.cancel_pending();
+                    self.alternate_url = Some(url);
+                    self.rejected_clients = 0;
+                    self.pipe_retried = false;
+                    self.container_fmt_retried = false;
+                    self.reload_pcm(self.pcm_seek_offset, LoadTier::Fast);
+                }
                 EngineEvent::PipeRetry(error)
                 | EngineEvent::StreamError(error)
                 | EngineEvent::Update(AudioUpdate::Error(error)) => {
+                    if let Some(track) = self.take_alternate(&error) {
+                        self.cancel_pending();
+                        self.resolved_stream.lock().unwrap().take();
+                        updates.push(AudioUpdate::CacheInvalidated(self.current_url.clone()));
+                        let events = self.load_events();
+                        self.start_loader(move |_| {
+                            let url = crate::search::alternate_upload(
+                                &track, &events.generation, events.expected,
+                            );
+                            events.send(match url {
+                                Some(url) => EngineEvent::Alternate(url),
+                                None => EngineEvent::Update(AudioUpdate::Error(error)),
+                            });
+                            None
+                        });
+                        continue;
+                    }
                     self.stop();
                     updates.push(AudioUpdate::PlayState(false));
                     updates.push(AudioUpdate::Error(error));
@@ -1818,6 +1870,23 @@ mod tests {
                 EngineEvent::Update(AudioUpdate::Error(_))
             ));
         }
+    }
+
+    #[test]
+    fn alternate_budget_survives_retries_and_resets_for_new_play() {
+        let mut engine = loading_engine();
+        let track = crate::types::Track {
+            url: engine.current_url.clone(), title: "Song".into(), ..Default::default()
+        };
+        engine.allow_alternate(&track);
+        assert!(engine.take_alternate("Failed to run yt-dlp").is_none());
+        assert!(engine.take_alternate("Requested format is not available").is_some());
+        engine.cancel_pending();
+        assert!(engine.take_alternate("Video unavailable").is_none());
+        engine.stop();
+        engine.current_url = track.url.clone();
+        engine.allow_alternate(&track);
+        assert!(engine.take_alternate("DRM protected").is_some());
     }
 
     #[test]
