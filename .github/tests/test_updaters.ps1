@@ -80,8 +80,18 @@ function New-Object {
     }
     return $shell
 }
-# The Programs special folder is unavailable on Linux; only that platform boundary is substituted.
+# Keep the installer fixture out of the user's registry on every platform.
+function New-Item {
+    param([string[]]$Path, $ItemType, [switch]$Force)
+    if ($Path.Count -eq 1 -and $Path[0] -like 'HKCU:\Software\Classes\flyplayer*') { return }
+    Microsoft.PowerShell.Management\New-Item @PSBoundParameters
+}
+function Set-ItemProperty($Path, $Name, $Value) {
+    Assert ($Path -like 'HKCU:\Software\Classes\flyplayer*') 'Unexpected registry path.'
+}
+# The Programs special folder is unavailable on Linux.
 function Join-Path($Path, $ChildPath) {
+    if ($Path -eq 'HKCU:\Software\Classes\flyplayer') { return "$Path\$ChildPath" }
     if ($Path -eq '') { $Path = $testRoot }
     Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath
 }
@@ -138,6 +148,38 @@ try {
         }
 
         if ($scriptName -eq 'update.ps1') {
+            # Reject an incomplete archive before the running player is disturbed.
+            $validArchive = $testState.archive
+            $testState.archive = Join-Path $testRoot 'incomplete.zip'
+            Get-ChildItem -LiteralPath $package | Where-Object { $_.Name -ne 'ffmpeg.exe' } |
+                Compress-Archive -DestinationPath $testState.archive
+            $testState.stopped = @()
+            $failed = $false
+            try { & (Join-Path $repoRoot 'scripts/update.ps1') @arguments }
+            catch { $failed = $_.Exception.Message -like '*missing or empty ffmpeg.exe*' }
+            Assert ($failed -and $testState.stopped.Count -eq 0) 'Invalid staging disturbed the player.'
+            $testState.archive = $validArchive
+
+            # Force failure after earlier files have already been installed.
+            $player = Join-Path $testState.target 'flyplayer.exe'
+            $extra = Join-Path $testState.target 'extra.txt'
+            Set-Content -LiteralPath $player -Value 'original player'
+            Set-Content -LiteralPath $config -Value 'private settings'
+            Remove-Item -LiteralPath $extra, $helper
+            New-Item -ItemType Directory -Path $helper | Out-Null
+            $testState.launched = $false
+            $failed = $false
+            try { & (Join-Path $repoRoot 'scripts/update.ps1') @arguments }
+            catch { $failed = $_.Exception.Message -like '*blocks replacement of yt-dlp.exe*' }
+            Assert $failed 'The simulated late update failure was not reached.'
+            Assert (-not $testState.launched) 'Relaunched after failed installation.'
+            Assert ((Get-Content -LiteralPath $player -Raw).Trim() -eq 'original player') 'Rollback lost the installed player.'
+            Assert ((Get-Content -LiteralPath $config -Raw).Trim() -eq 'private settings') 'Rollback changed personal settings.'
+            Assert (-not (Test-Path -LiteralPath $extra)) 'Rollback left a newly installed file.'
+            Assert ((Get-Content -LiteralPath (Join-Path $testState.target 'version.txt') -Raw).Trim() -eq 'v1.0.0') 'Failure advanced version.txt.'
+            Assert (@(Get-ChildItem -LiteralPath $testState.target -Filter '.flyplayer-backup-*' -Force).Count -eq 0) 'Rollback left unnecessary backups.'
+            Remove-Item -LiteralPath $helper
+
             Set-Content -LiteralPath (Join-Path $testState.target 'version.txt') -Value '  v2.0.0  '
             $testState.launched = $false
             $testState.stopped = @()

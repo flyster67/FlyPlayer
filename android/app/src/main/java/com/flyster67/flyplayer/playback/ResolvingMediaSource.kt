@@ -9,8 +9,58 @@ import androidx.media3.exoplayer.source.CompositeMediaSource
 import androidx.media3.exoplayer.source.MediaPeriod
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.upstream.Allocator
+import com.flyster67.flyplayer.data.Online
+import com.flyster67.flyplayer.data.ResolutionJob
+import com.flyster67.flyplayer.data.ResolvedStream
 import java.io.IOException
-import kotlin.concurrent.thread
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+internal class StreamTag(val attempt: PlaybackAttempt)
+
+// Attached to one playlist entry, including across ExoPlayer release/prepare after errors.
+internal class PlaybackAttempt {
+    private var retries = 0
+    private var client: Int? = null
+    private var live: StreamTag? = null
+    private var rejected = emptySet<Int>()
+
+    @Synchronized fun options() = rejected to (retries > 0 && rejected.isEmpty())
+
+    @Synchronized fun resolved(index: Int?): StreamTag {
+        client = index
+        return StreamTag(this).also { live = it }
+    }
+
+    @Synchronized fun released() { live = null }
+
+    @Synchronized fun audioAdvanced(tag: StreamTag) {
+        if (live === tag) client?.let(Online::setLastWorkingYtClientIndex)
+    }
+
+    @Synchronized fun reject(): Boolean {
+        live = null
+        // One fallback attempt after the four direct clients, or a single retry for non-InnerTube.
+        if (retries >= 4 || (client == null && retries > 0)) return false
+        client?.let { rejected = rejected + it }
+        client = null
+        retries++
+        return true
+    }
+
+    @Synchronized fun resetRetries() {
+        retries = 0
+        rejected = emptySet()
+    }
+}
+
+private val resolvers = ThreadPoolExecutor(
+    3, 3, 30, TimeUnit.SECONDS, ArrayBlockingQueue(12),
+    { runnable -> Thread(runnable, "stream-resolver").apply { isDaemon = true } },
+).apply { allowCoreThreadTimeOut(true) }
 
 /**
  * Resolves a page URL (e.g. soundcloud.com/...) to a stream only when ExoPlayer starts
@@ -18,16 +68,16 @@ import kotlin.concurrent.thread
  * lookup per song actually played, and the stream URL is fresh when playback starts.
  */
 @UnstableApi
-class ResolvingMediaSource(
-    private val mediaItem: MediaItem,
-    private val factory: MediaSource.Factory,
-    private val resolve: (MediaItem) -> MediaItem,
+internal class ResolvingMediaSource(
+    item: MediaItem,
+    private val factory: (ResolvedStream) -> MediaSource.Factory,
 ) : CompositeMediaSource<Unit>() {
-
-    @Volatile
-    private var released = false
-    @Volatile
-    private var generation = 0
+    private val attempt = PlaybackAttempt()
+    private val mediaItem = item.buildUpon().setTag(StreamTag(attempt)).build()
+    private val pageUrl = checkNotNull(item.localConfiguration).uri.toString()
+    private var generation = 0L
+    private var job: ResolutionJob? = null
+    private var future: Future<*>? = null
     private var error: IOException? = null
     private var child: MediaSource? = null
 
@@ -35,25 +85,29 @@ class ResolvingMediaSource(
 
     override fun prepareSourceInternal(mediaTransferListener: TransferListener?) {
         super.prepareSourceInternal(mediaTransferListener)
-        released = false
         val gen = ++generation
         val handler = Util.createHandlerForCurrentLooper()
-        // Network lookup must not run on the playback thread.
-        thread(name = "stream-resolver", isDaemon = true) {
-            val result = runCatching { resolve(mediaItem) }
-            handler.post {
-                if (released || gen != generation) {
-                    return@post
-                }
-                result.onSuccess { resolved ->
-                    val source = factory.createMediaSource(resolved)
-                    child = source
-                    prepareChildSource(Unit, source)
-                }.onFailure { cause ->
-                    // Surfaced via maybeThrowSourceInfoRefreshError so the service's skip logic sees it.
-                    error = cause as? IOException ?: IOException(cause.message ?: "Couldn't load stream", cause)
+        val request = ResolutionJob().also { job = it }
+        val (rejected, fallbackOnly) = attempt.options()
+        try {
+            future = resolvers.submit {
+                val result = runCatching { request.run { Online.resolveStream(pageUrl, rejected, fallbackOnly) } }
+                handler.post {
+                    if (gen != generation) return@post
+                    result.onSuccess { stream ->
+                        val tag = attempt.resolved(stream.clientIndex)
+                        val resolved = Online.buildResolvedMediaItem(mediaItem, stream).buildUpon().setTag(tag).build()
+                        val source = factory(stream).createMediaSource(resolved)
+                        Online.cacheStream(pageUrl, stream)
+                        child = source
+                        prepareChildSource(Unit, source)
+                    }.onFailure { cause ->
+                        error = cause as? IOException ?: IOException(cause.message ?: "Couldn't load stream", cause)
+                    }
                 }
             }
+        } catch (e: RejectedExecutionException) {
+            error = IOException("Stream resolver busy", e)
         }
     }
 
@@ -74,8 +128,13 @@ class ResolvingMediaSource(
     }
 
     override fun releaseSourceInternal() {
-        released = true
         generation++
+        attempt.released()
+        future?.cancel(true)
+        future?.let { if (it is Runnable) resolvers.remove(it) }
+        future = null
+        job?.cancel()
+        job = null
         child = null
         error = null
         super.releaseSourceInternal()

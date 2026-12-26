@@ -63,7 +63,8 @@ export component FluidSlider inherits Rectangle {
     }
 
     touch := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.maximum > 0;
+        mouse-cursor: self.enabled ? pointer : default;
         moved => {
             // Move events carry button=other; pressed records the left-button grab.
             if (self.pressed && root.dragging) {

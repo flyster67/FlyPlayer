@@ -817,6 +817,21 @@ fn tier_two(
     })
 }
 
+fn transcode_command(source: &Path, target: &Path) -> Command {
+    let mut command = Command::new("ffmpeg");
+    hide_window(&mut command);
+    command
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(source)
+        .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])
+        .args(["-f", "mp3"])
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
 fn transcode(
     source: &Path,
     target: &Path,
@@ -828,16 +843,7 @@ fn transcode(
         return Err("canceled".into());
     }
 
-    let mut command = Command::new("ffmpeg");
-    hide_window(&mut command);
-    command
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(source)
-        .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    let mut command = transcode_command(source, target);
     let output = output_cancellable_capped(
         &mut command,
         active_pid,
@@ -1229,6 +1235,13 @@ mod tests {
         let json = read_last_json_object(io::Cursor::new(data)).unwrap();
         assert_eq!(json.get("id").and_then(Value::as_str), Some("999999"));
         assert_eq!(json.get("title").and_then(Value::as_str), Some("Final"));
+    }
+
+    #[test]
+    fn transcode_selects_mp3_muxer_before_partial_path() {
+        let command = transcode_command(Path::new("source.bin"), Path::new("song.mp3.part"));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(&args[args.len() - 3..], ["-f", "mp3", "song.mp3.part"]);
     }
 
     #[cfg(unix)]

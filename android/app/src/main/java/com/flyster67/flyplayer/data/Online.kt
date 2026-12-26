@@ -50,6 +50,7 @@ data class ResolvedStream(
     val fromInnertube: Boolean,
     val mimeType: String? = null,
     val durationSec: Int? = null,
+    val clientIndex: Int? = null,
 )
 
 data class InnertubeClient(
@@ -174,11 +175,6 @@ object Online {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
             size > CACHE_MAX_ENTRIES
     }
-    private val streamCache = object : LinkedHashMap<String, CacheEntry>(CACHE_MAX_ENTRIES, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
-            size > CACHE_MAX_ENTRIES
-    }
-    private val preferFallbackPages = LinkedHashSet<String>()
     private val lastWorkingYtClient = AtomicInteger(0)
     private val soundCloudClientIdLock = Any()
     @Volatile
@@ -193,12 +189,12 @@ object Online {
     internal fun lastWorkingYtClientIndex(): Int = lastWorkingYtClient.get()
 
     internal fun setLastWorkingYtClientIndex(idx: Int) {
-        lastWorkingYtClient.set(if (idx in 0..2) idx else 0)
+        lastWorkingYtClient.set(if (idx in 0..3) idx else 0)
     }
 
     fun ytPlayerClientOrder(preferred: Int): List<Int> {
-        val start = if (preferred in 0..2) preferred else 0
-        return listOf(start, (start + 1) % 3, (start + 2) % 3)
+        val start = if (preferred in 0..3) preferred else 0
+        return List(4) { (start + it) % 4 }
     }
 
     fun innertubePlayerClientsOrdered(): List<InnertubeClient> {
@@ -445,75 +441,29 @@ object Online {
         return info.name.ifBlank { "Imported Playlist" } to tracks.distinctBy { it.id }
     }
 
-    /**
-     * Swaps a YouTube / SoundCloud page URL for a playable audio stream.
-     * Uses cached stream -> InnerTube (ANDROID_VR -> IOS -> TVHTML5_SIMPLY_EMBEDDED_PLAYER) /
-     * direct SoundCloud -> NewPipeExtractor fallback.
-     */
-    fun resolve(item: MediaItem, forceFallback: Boolean = false): MediaItem {
-        val pageUrl = item.localConfiguration?.uri?.toString() ?: throw IOException("No song link")
-        val useFallback = forceFallback || consumePreferFallback(pageUrl)
-        if (!useFallback) {
-            getCachedPage(pageUrl)?.let { cached ->
-                return buildResolvedMediaItem(item, cached)
-            }
+    // Only the owning generation may publish the result to the playback cache.
+    internal fun resolveStream(pageUrl: String, rejected: Set<Int> = emptySet(), fallbackOnly: Boolean = false): ResolvedStream {
+        if (!fallbackOnly) {
+            if (rejected.isEmpty()) getCachedPage(pageUrl)?.let { return it }
+            resolveFastOnly(pageUrl, rejected)?.let { return it }
         }
-
-        val resolved = (if (!useFallback) resolveFastOnly(pageUrl) else null)
-            ?: resolveViaNewPipe(pageUrl)
-
-        cacheStream(pageUrl, resolved)
-        return buildResolvedMediaItem(item, resolved)
+        return resolveViaNewPipe(pageUrl)
     }
 
     fun invalidateStream(pageUrl: String) {
-        synchronized(cacheLock) {
-            val removed = pageCache.remove(pageUrl)
-            if (removed != null) {
-                streamCache.remove(removed.stream.url)
-            }
-            preferFallbackPages.remove(pageUrl)
-        }
+        synchronized(cacheLock) { pageCache.remove(pageUrl) }
     }
 
-    fun markPreferFallback(pageUrl: String) {
-        synchronized(cacheLock) {
-            preferFallbackPages.remove(pageUrl)
-            while (preferFallbackPages.size >= CACHE_MAX_ENTRIES) {
-                val iterator = preferFallbackPages.iterator()
-                if (!iterator.hasNext()) break
-                iterator.next()
-                iterator.remove()
-            }
-            preferFallbackPages.add(pageUrl)
-        }
-    }
-
-    fun streamHeadersFor(streamUrl: String): ResolvedStream? {
-        val now = System.currentTimeMillis()
-        synchronized(cacheLock) {
-            val entry = streamCache[streamUrl] ?: return null
-            if (entry.expiresAtMs <= now) {
-                streamCache.remove(streamUrl)
-                return null
-            }
-            return entry.stream
-        }
-    }
-
-    fun prewarm(pageUrl: String) {
+    fun prewarm(pageUrl: String, active: () -> Boolean) {
         if (getCachedPage(pageUrl) != null) return
-        runCatching { resolve(MediaItem.fromUri(pageUrl)) }
+        val stream = runCatching { resolveStream(pageUrl) }.getOrNull() ?: return
+        if (active()) cacheStream(pageUrl, stream)
     }
 
-    /**
-     * Speculative fast-only pre-resolve: tries InnerTube or direct SoundCloud ONLY.
-     * Never invokes NewPipeExtractor and only updates Online's in-memory caches.
-     */
-    fun prewarmFastOnly(pageUrl: String): Boolean {
+    fun prewarmFastOnly(pageUrl: String, active: () -> Boolean = { true }): Boolean {
         if (getCachedPage(pageUrl) != null) return true
-        if (isPreferFallback(pageUrl)) return false
         val resolved = runCatching { resolveFastOnly(pageUrl) }.getOrNull() ?: return false
+        if (!active()) return false
         cacheStream(pageUrl, resolved)
         return true
     }
@@ -527,6 +477,7 @@ object Online {
             TV_EMBEDDED_USER_AGENT,
             thirdPartyEmbedUrl = TV_EMBEDDED_URL,
         ),
+        InnertubeClient("WEB_EMBEDDED_PLAYER", "1.20240723.01.00", WEB_USER_AGENT, TV_EMBEDDED_URL),
     )
 
     fun buildInnertubePlayerBody(client: InnertubeClient, videoId: String): String {
@@ -536,6 +487,9 @@ object Online {
                 .put("clientName", client.clientName)
                 .put("clientVersion", client.clientVersion)
         )
+        if (client.clientName == "WEB_EMBEDDED_PLAYER") {
+            context.getJSONObject("client").put("clientScreen", "EMBED").put("hl", "en").put("gl", "US")
+        }
         client.thirdPartyEmbedUrl?.let { embedUrl ->
             context.put("thirdParty", JSONObject().put("embedUrl", embedUrl))
         }
@@ -1235,23 +1189,23 @@ object Online {
         return Results(tracks = tracks, continuationToken = nextToken)
     }
 
-    private fun resolveFastOnly(pageUrl: String): ResolvedStream? {
+    private fun resolveFastOnly(pageUrl: String, rejected: Set<Int> = emptySet()): ResolvedStream? {
         val videoId = extractYoutubeVideoId(pageUrl)
-        if (videoId != null) return resolveViaInnertube(videoId)
+        if (videoId != null) return resolveViaInnertube(videoId, rejected)
         if (isSoundCloudTrackUrl(pageUrl)) return resolveViaSoundCloud(pageUrl)
         return null
     }
 
-    private fun resolveViaInnertube(videoId: String): ResolvedStream? {
+    private fun resolveViaInnertube(videoId: String, rejected: Set<Int>): ResolvedStream? {
         val clients = innertubePlayerClients()
         for (idx in ytPlayerClientOrder(lastWorkingYtClient.get())) {
+            if (idx in rejected) continue
             val client = clients[idx]
             val body = buildInnertubePlayerBody(client, videoId)
             val json = postInnertube(INNERTUBE_PLAYER_URL, body, client.userAgent) ?: continue
             val parsed = parseInnertubePlayerJson(json, client.userAgent)
             if (parsed != null) {
-                lastWorkingYtClient.set(idx)
-                return parsed
+                return parsed.copy(clientIndex = idx)
             }
         }
         return null
@@ -1401,6 +1355,7 @@ object Online {
     ): Pair<Int, String>? {
         val connection = runCatching { URL(url).openConnection() as HttpURLConnection }.getOrNull() ?: return null
         return try {
+            ResolutionJob.attach(connection)
             connection.requestMethod = "GET"
             connection.connectTimeout = connectTimeoutMs
             connection.readTimeout = readTimeoutMs
@@ -1413,7 +1368,7 @@ object Online {
         } catch (_: IOException) {
             null
         } finally {
-            connection.disconnect()
+            ResolutionJob.detach(connection)
         }
     }
 
@@ -1437,6 +1392,7 @@ object Online {
     private fun postInnertube(endpoint: String, jsonBody: String, userAgent: String): String? {
         val connection = runCatching { URL(endpoint).openConnection() as HttpURLConnection }.getOrNull() ?: return null
         return try {
+            ResolutionJob.attach(connection)
             connection.requestMethod = "POST"
             connection.connectTimeout = INNERTUBE_CONNECT_TIMEOUT_MS
             connection.readTimeout = INNERTUBE_READ_TIMEOUT_MS
@@ -1449,7 +1405,7 @@ object Online {
         } catch (_: IOException) {
             null
         } finally {
-            connection.disconnect()
+            ResolutionJob.detach(connection)
         }
     }
 
@@ -1492,30 +1448,33 @@ object Online {
             val entry = pageCache[pageUrl] ?: return null
             if (entry.expiresAtMs <= now) {
                 pageCache.remove(pageUrl)
-                streamCache.remove(entry.stream.url)
                 return null
             }
             return entry.stream
         }
     }
 
-    private fun isPreferFallback(pageUrl: String): Boolean = synchronized(cacheLock) {
-        pageUrl in preferFallbackPages
+    internal fun effectiveExpiryMs(url: String, ttlDeadlineMs: Long): Long {
+        fun digits(value: String) = value.takeIf { it.all { digit -> digit in '0'..'9' } }?.toLongOrNull()
+        val base = url.substringBefore('#')
+        val expiry = base.substringAfter('?', "").split('&').firstNotNullOfOrNull {
+            if (it.startsWith("expire=")) digits(it.substringAfter('=')) else null
+        } ?: base.substringBefore('?').split('/').zipWithNext().firstNotNullOfOrNull { (key, value) ->
+            if (key == "expire") digits(value) else null
+        } ?: return ttlDeadlineMs
+        return minOf(ttlDeadlineMs, (expiry - 120).coerceIn(0, Long.MAX_VALUE / 1000) * 1000)
     }
 
-    private fun consumePreferFallback(pageUrl: String): Boolean = synchronized(cacheLock) {
-        preferFallbackPages.remove(pageUrl)
-    }
-
-    private fun cacheStream(pageUrl: String, stream: ResolvedStream) {
-        val entry = CacheEntry(stream, System.currentTimeMillis() + CACHE_TTL_MS)
+    internal fun cacheStream(pageUrl: String, stream: ResolvedStream) {
+        val now = System.currentTimeMillis()
+        val expiry = effectiveExpiryMs(stream.url, now + CACHE_TTL_MS)
+        if (expiry <= now) return
         synchronized(cacheLock) {
-            pageCache[pageUrl] = entry
-            streamCache[stream.url] = entry
+            if (pageCache[pageUrl]?.stream !== stream) pageCache[pageUrl] = CacheEntry(stream, expiry)
         }
     }
 
-    private fun buildResolvedMediaItem(item: MediaItem, resolved: ResolvedStream): MediaItem =
+    internal fun buildResolvedMediaItem(item: MediaItem, resolved: ResolvedStream): MediaItem =
         item.buildUpon()
             .setUri(resolved.url)
             .setMimeType(if (resolved.mimeType == MimeTypes.APPLICATION_M3U8) MimeTypes.APPLICATION_M3U8 else null)
@@ -1549,6 +1508,7 @@ object Online {
         override fun execute(request: Request): Response {
             val connection = URL(request.url()).openConnection() as HttpURLConnection
             try {
+                ResolutionJob.attach(connection)
                 connection.requestMethod = request.httpMethod()
                 connection.connectTimeout = 10_000
                 connection.readTimeout = 15_000
@@ -1573,7 +1533,7 @@ object Online {
                 val headers = connection.headerFields.filterKeys { it != null }.mapKeys { it.key!! }
                 return Response(code, connection.responseMessage, headers, body, connection.url.toString())
             } finally {
-                connection.disconnect()
+                ResolutionJob.detach(connection)
             }
         }
     }
@@ -1586,7 +1546,7 @@ object Online {
  * matching User-Agent, and Origin/Referer for WEB-client URLs.
  */
 @UnstableApi
-object YouTubeRequests : ResolvingDataSource.Resolver {
+class YouTubeRequests(private val stream: ResolvedStream) : ResolvingDataSource.Resolver {
     private val postBody = byteArrayOf(0x78, 0)
     private val requestNumber = AtomicLong()
 
@@ -1597,10 +1557,9 @@ object YouTubeRequests : ResolvingDataSource.Resolver {
         }
         val url = uri.toString()
         val headers = dataSpec.httpRequestHeaders.toMutableMap()
-        val cached = Online.streamHeadersFor(url)
-        if (cached != null && cached.fromInnertube) {
-            headers["User-Agent"] = cached.userAgent
-            cached.referer?.let { headers["Referer"] = it }
+        if (stream.fromInnertube) {
+            headers["User-Agent"] = stream.userAgent
+            stream.referer?.let { headers["Referer"] = it }
             return dataSpec.buildUpon()
                 .setHttpRequestHeaders(headers)
                 .build()

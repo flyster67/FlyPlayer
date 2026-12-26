@@ -1,4 +1,4 @@
-//! Listening statistics persisted on demand, with only the active play kept in memory.
+//! Listening statistics persisted on demand. Keep failed deltas until a successful flush.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -12,16 +12,19 @@ use serde::{Deserialize, Serialize};
 use crate::search::is_rtl_text;
 use crate::types::Track;
 
-// ponytail: serialize all stats paths; use per-path locks if writes contend.
-static STATS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+// Serialize read/modify/write and retain failed deltas across track changes.
+// Aggregate by track and artist so repeats during an outage use bounded space.
+type Pending = BTreeMap<(String, String), TrackStats>;
+static PENDING: Mutex<BTreeMap<PathBuf, Pending>> = Mutex::new(BTreeMap::new());
 
 #[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
 struct StatsStore {
     total_plays: u64,
     // Preserve fractional seconds across flushes; summaries expose whole seconds.
     total_seconds: f64,
+    #[serde(default)]
     tracks: BTreeMap<String, TrackStats>,
+    #[serde(default)]
     artists: BTreeMap<String, ArtistStats>,
 }
 
@@ -68,7 +71,7 @@ pub struct ActivePlayTracker {
     duration_secs: f64,
     last_pos: Option<f64>,
     accumulated_secs: f64,
-    flushed_secs: f64,
+    queued_secs: f64,
     counted: bool,
 }
 
@@ -117,7 +120,6 @@ impl ActivePlayTracker {
         if !self.counted && self.accumulated_secs >= 30.0 {
             self.counted = true;
             self.persist(stats_path, true);
-            self.flushed_secs = self.accumulated_secs;
         }
     }
 
@@ -131,7 +133,6 @@ impl ActivePlayTracker {
         {
             self.counted = true;
             self.persist(stats_path, true);
-            self.flushed_secs = self.accumulated_secs;
         } else {
             self.flush_remaining(stats_path);
         }
@@ -139,39 +140,55 @@ impl ActivePlayTracker {
     }
 
     pub fn flush_remaining(&mut self, stats_path: &Path) {
-        if self.counted && self.accumulated_secs > self.flushed_secs {
-            self.persist(stats_path, false);
-            self.flushed_secs = self.accumulated_secs;
-        }
+        self.persist(stats_path, false);
     }
 
-    fn persist(&self, path: &Path, count_play: bool) {
-        let _guard = STATS_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut store = load_store(path);
-        let plays = u64::from(count_play);
-        let seconds = self.accumulated_secs - self.flushed_secs;
+    fn persist(&mut self, path: &Path, count_play: bool) {
+        let mut pending = PENDING.lock().unwrap_or_else(|error| error.into_inner());
+        if self.counted && self.accumulated_secs > self.queued_secs {
+            let deltas = pending.entry(path.to_owned()).or_default();
+            let delta = deltas
+                .entry((self.track_key.clone(), self.artist.clone()))
+                .or_default();
+            delta.title.clone_from(&self.title);
+            delta.source.clone_from(&self.source);
+            delta.plays = delta.plays.saturating_add(u64::from(count_play));
+            delta.total_seconds += self.accumulated_secs - self.queued_secs;
+            self.queued_secs = self.accumulated_secs;
+        }
+        let Some(deltas) = pending.get(path) else {
+            return;
+        };
+        match apply_deltas(path, deltas) {
+            Ok(()) => {
+                pending.remove(path);
+            }
+            Err(error) => eprintln!("Failed to save listening statistics: {error}"),
+        }
+    }
+}
+
+fn apply_deltas(path: &Path, deltas: &Pending) -> io::Result<()> {
+    let mut store = load_store(path)?;
+    for ((key, artist_name), delta) in deltas {
+        let plays = delta.plays;
+        let seconds = delta.total_seconds;
         store.total_plays = store.total_plays.saturating_add(plays);
         store.total_seconds += seconds;
-
-        let track = store.tracks.entry(self.track_key.clone()).or_default();
-        track.title.clone_from(&self.title);
-        track.artist.clone_from(&self.artist);
-        track.source.clone_from(&self.source);
+        let track = store.tracks.entry(key.clone()).or_default();
+        track.title.clone_from(&delta.title);
+        track.artist.clone_from(artist_name);
+        track.source.clone_from(&delta.source);
         track.plays = track.plays.saturating_add(plays);
         track.total_seconds += seconds;
-
-        let name = self.artist.trim();
+        let name = artist_name.trim();
         if is_known_artist(name) {
             let artist = store.artists.entry(name.to_string()).or_default();
             artist.plays = artist.plays.saturating_add(plays);
             artist.total_seconds += seconds;
         }
-        if let Err(error) = write_store(path, &store) {
-            eprintln!("Failed to save listening statistics: {error}");
-        }
     }
+    write_store(path, &store)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -211,7 +228,10 @@ pub fn format_listening_time(total_seconds: u64) -> String {
 }
 
 pub fn load_wrapped_summary(path: &Path) -> WrappedSummary {
-    let store = load_store(path);
+    let store = load_store(path).unwrap_or_else(|err| {
+        eprintln!("Cannot load listening statistics: {err}");
+        StatsStore::default()
+    });
     let mut top_tracks: Vec<_> = store
         .tracks
         .into_values()
@@ -262,10 +282,10 @@ pub fn load_wrapped_summary(path: &Path) -> WrappedSummary {
 }
 
 pub fn reset_stats(path: &Path) -> io::Result<()> {
-    let _guard = STATS_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    write_store(path, &StatsStore::default())
+    let mut pending = PENDING.lock().unwrap_or_else(|error| error.into_inner());
+    write_store(path, &StatsStore::default())?;
+    pending.remove(path);
+    Ok(())
 }
 
 fn is_known_artist(name: &str) -> bool {
@@ -273,11 +293,17 @@ fn is_known_artist(name: &str) -> bool {
     !name.is_empty() && !name.eq_ignore_ascii_case("Unknown Artist")
 }
 
-fn load_store(path: &Path) -> StatsStore {
-    fs::read(path)
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default()
+fn load_store(path: &Path) -> io::Result<StatsStore> {
+    match fs::read(path) {
+        // Serde also accepts positional arrays for structs with defaults.
+        Ok(data) if data.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') => Err(
+            io::Error::new(io::ErrorKind::InvalidData, "expected a stats object"),
+        ),
+        Ok(data) => serde_json::from_slice(&data)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(StatsStore::default()),
+        Err(err) => Err(err),
+    }
 }
 
 fn write_store(path: &Path, store: &StatsStore) -> io::Result<()> {
@@ -372,7 +398,7 @@ mod tests {
         assert_eq!(tracker.duration_secs, 0.0);
         assert_eq!(tracker.last_pos, None);
         assert_eq!(tracker.accumulated_secs, 0.0);
-        assert_eq!(tracker.flushed_secs, 0.0);
+        assert_eq!(tracker.queued_secs, 0.0);
         assert!(!tracker.counted);
     }
 
@@ -461,15 +487,15 @@ mod tests {
         assert!(!path.exists());
         tracker.on_position(30.0, true, &path);
         assert!(tracker.counted);
-        assert_eq!(tracker.flushed_secs, 30.0);
-        let store = load_store(&path);
+        assert_eq!(tracker.queued_secs, 30.0);
+        let store = load_store(&path).unwrap();
         assert_eq!(store.total_plays, 1);
         assert_eq!(store.total_seconds, 30.0);
         assert_eq!(store.tracks["Song"].plays, 1);
         assert_eq!(store.artists["Artist"].total_seconds, 30.0);
 
         listen(&mut tracker, 30, 35, &path);
-        assert_eq!(load_store(&path).total_seconds, 30.0);
+        assert_eq!(load_store(&path).unwrap().total_seconds, 30.0);
         tracker.on_finished(&path);
         tracker.on_finished(&path);
         tracker.flush_remaining(&path);
@@ -493,7 +519,7 @@ mod tests {
             listen(&mut tracker, 0, seconds, &path);
             assert!(!path.exists());
             tracker.on_finished(&path);
-            let store = load_store(&path);
+            let store = load_store(&path).unwrap();
             assert_eq!(store.total_plays, 1);
             assert_eq!(store.total_seconds, f64::from(seconds));
             assert_eq!(store.tracks["Short"].plays, 1);
@@ -545,7 +571,7 @@ mod tests {
         tracker.on_position(0.0, true, &path);
         tracker.on_position(0.5, true, &path);
         tracker.on_finished(&path);
-        let store = load_store(&path);
+        let store = load_store(&path).unwrap();
         assert_eq!(store.total_plays, 1);
         assert_eq!(store.total_seconds, 0.5);
         assert_eq!(store.tracks["Resolved"].total_seconds, 0.5);
@@ -565,12 +591,12 @@ mod tests {
         assert_eq!(tracker.last_pos, Some(100.0));
         listen(&mut tracker, 100, 120, &path);
         assert_eq!(tracker.accumulated_secs, 30.0);
-        assert_eq!(load_store(&path).total_seconds, 30.0);
+        assert_eq!(load_store(&path).unwrap().total_seconds, 30.0);
         tracker.on_position(120.0, false, &path);
         tracker.on_position(120.0, true, &path);
         tracker.on_position(121.0, true, &path);
         tracker.on_finished(&path);
-        let store = load_store(&path);
+        let store = load_store(&path).unwrap();
         assert_eq!(store.total_plays, 1);
         assert_eq!(store.total_seconds, 31.0);
     }
@@ -585,12 +611,12 @@ mod tests {
         tracker.on_position(100.0, true, &path);
         listen(&mut tracker, 101, 115, &path);
         assert_eq!(tracker.accumulated_secs, 30.0);
-        assert_eq!(load_store(&path).total_seconds, 30.0);
+        assert_eq!(load_store(&path).unwrap().total_seconds, 30.0);
         tracker.on_position(50.0, true, &path);
         listen(&mut tracker, 51, 56, &path);
         tracker.on_finished(&path);
-        assert_eq!(load_store(&path).total_seconds, 36.0);
-        assert_eq!(load_store(&path).total_plays, 1);
+        assert_eq!(load_store(&path).unwrap().total_seconds, 36.0);
+        assert_eq!(load_store(&path).unwrap().total_plays, 1);
     }
 
     #[test]
@@ -627,8 +653,8 @@ mod tests {
             tracker.on_position(pos, true, &path);
             tracker.flush_remaining(&path);
             tracker.flush_remaining(&path);
-            assert_eq!(tracker.flushed_secs, pos);
-            let store = load_store(&path);
+            assert_eq!(tracker.queued_secs, pos);
+            let store = load_store(&path).unwrap();
             assert_eq!(store.total_plays, 1);
             assert_eq!(store.total_seconds, pos);
             assert_eq!(store.tracks["Fractional"].total_seconds, pos);
@@ -657,7 +683,7 @@ mod tests {
             ..Track::default()
         };
         tracker.start_track(&second, &path);
-        let store = load_store(&path);
+        let store = load_store(&path).unwrap();
         assert_eq!(store.total_plays, 1);
         assert_eq!(store.total_seconds, 35.0);
         assert_eq!(store.tracks["First"].total_seconds, 35.0);
@@ -669,11 +695,11 @@ mod tests {
         assert_eq!(tracker.duration_secs, 0.0);
         assert_eq!(tracker.last_pos, None);
         assert_eq!(tracker.accumulated_secs, 0.0);
-        assert_eq!(tracker.flushed_secs, 0.0);
+        assert_eq!(tracker.queued_secs, 0.0);
         assert!(!tracker.counted);
         listen(&mut tracker, 0, 30, &path);
         tracker.on_finished(&path);
-        let store = load_store(&path);
+        let store = load_store(&path).unwrap();
         assert_eq!(store.total_plays, 2);
         assert_eq!(store.total_seconds, 65.0);
         assert_eq!(store.tracks[&second.url].source, "Local");
@@ -718,10 +744,10 @@ mod tests {
         assert_eq!(summary.top_artists[0].name, "Artist");
         assert_eq!(summary.top_artists[0].plays, 3);
         assert_eq!(summary.top_artists[0].total_seconds, 105);
-        assert_eq!(load_store(&path).artists.len(), 1);
+        assert_eq!(load_store(&path).unwrap().artists.len(), 1);
 
         // Filtering also applies to existing JSON, before selecting the top ten.
-        let mut store = load_store(&path);
+        let mut store = load_store(&path).unwrap();
         for name in ["", " \t", " UNKNOWN ARTIST "] {
             store.artists.insert(
                 name.into(),
@@ -831,18 +857,53 @@ mod tests {
     }
 
     #[test]
-    fn counting_replaces_corrupt_history_with_a_valid_store() {
+    fn corrupt_history_is_preserved_and_deltas_are_retried_once() {
         let dir = TestDir::new();
         let path = dir.path();
+        for invalid in ["[]", "{}", r#"{"other":42}"#] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                load_store(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
         fs::write(&path, "{broken JSON").unwrap();
         let mut tracker = ActivePlayTracker::new();
         play(&mut tracker, &track("Recovered", "Artist", 200), 35, &path);
-        let bytes = fs::read(&path).unwrap();
-        let store: StatsStore = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(store.total_plays, 1);
-        assert_eq!(store.total_seconds, 35.0);
+        assert_eq!(fs::read(&path).unwrap(), b"{broken JSON");
+        fs::write(&path, r#"{"total_plays":5,"total_seconds":100}"#).unwrap();
+        tracker.flush_remaining(&path);
+        tracker.flush_remaining(&path);
+        let store = load_store(&path).unwrap();
+        assert_eq!(store.total_plays, 6);
+        assert_eq!(store.total_seconds, 135.0);
         assert_eq!(store.tracks.len(), 1);
         assert_eq!(store.artists.len(), 1);
+    }
+
+    #[test]
+    fn read_and_write_failures_retain_pending_counts_across_tracks() {
+        let dir = TestDir::new();
+        let path = dir.path();
+        let mut tracker = ActivePlayTracker::new();
+        fs::create_dir(&path).unwrap();
+        play(&mut tracker, &track("First", "Artist", 40), 21, &path);
+        fs::remove_dir(&path).unwrap();
+        let temp = dir
+            .0
+            .join(format!(".stats.json.tmp.{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        play(&mut tracker, &track("Next", "Artist", 200), 35, &path);
+        assert!(!path.exists());
+        fs::remove_dir(&temp).unwrap();
+        tracker.flush_remaining(&path);
+        tracker.flush_remaining(&path);
+        let store = load_store(&path).unwrap();
+        assert_eq!(store.total_plays, 2);
+        assert_eq!(store.total_seconds, 56.0);
+        assert_eq!(store.tracks["First"].total_seconds, 21.0);
+        assert_eq!(store.tracks["Next"].total_seconds, 35.0);
+        assert_eq!(store.artists["Artist"].plays, 2);
     }
 
     #[test]
@@ -931,7 +992,7 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        let store = load_store(&path);
+        let store = load_store(&path).unwrap();
         assert_eq!(store.total_plays, 8);
         assert_eq!(store.total_seconds, 280.0);
         assert_eq!(store.tracks["Shared"].plays, 8);

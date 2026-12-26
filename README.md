@@ -3,10 +3,16 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (25.77 MiB single-buffer norm clean-XDG RSS, 3.10 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
+  A minimalist, ultra-low-RAM (26.39 MiB normalized clean-XDG RSS, 3.19 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
 </p>
 
 ## Key Features
+
+- **Playback and library fixes in v1.6.4**
+  - Prepared audio starts on the next frame when a track ends. Seeking from the end of a local file respects pause, and duration scans run in the background.
+  - Elapsed time stays visible while the duration is unknown. Escape closes one overlay at a time, and favorite changes appear across open views.
+  - Joining a paused Jam takes you to the host's position. Seeking before the first lyric clears the highlight.
+  - Android retries rejected YouTube streams across four clients and honors end-of-track sleep during Repeat One. Windows updates restore the previous installation if file replacement fails.
 
 - **Desktop buffering and playback recovery (v1.6.2):**
   - **Stream retries:** If audio stalls for over 8 seconds or ends more than 3 seconds early, FlyPlayer retries up to twice from your playback position. FFmpeg reconnects HTTP(S) streams with a 2-second maximum delay and a 10-second I/O timeout. Cached links expire 120 seconds early to avoid starting playback with a nearly expired URL.
@@ -110,6 +116,8 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | `Private_Dirty` or `Anonymous` as marked | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
+| **FlyPlayer v1.6.4 (clean XDG)** | **28.96 MiB (26.39 MiB norm)** | **3.19 MiB (Anonymous)** | **0.00%** | **469 passed** | **2026-12-26** |
+| FlyPlayer v1.6.3 (clean XDG) | 28.95 MiB (26.38 MiB norm) | 3.21 MiB (Anonymous) | 0.00% | 449 passed | 2026-12-26 |
 | **FlyPlayer v1.6.2 (clean XDG, double-buf / norm)** | **28.34 MiB (25.77 MiB norm)** | **3.10 MiB (`Anonymous`)** | **0.00%** | **447 passed** | **2026-12-25** |
 | FlyPlayer v1.6.1 (clean XDG, double-buf / norm) | 28.57 MiB (26.00 MiB norm) | 3.20 MiB (`Anonymous`) | 0.00% | 427 passed | 2026-12-25 |
 | FlyPlayer v1.6.0 (clean XDG, double-buf / norm) | 28.84 MiB (26.27 MiB norm) | 3.21 MiB (`Anonymous`) | 0.00% | 417 passed | 2026-12-25 |
@@ -121,9 +129,9 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | FlyPlayer v1.0.6 (Rust + Slint, clean XDG, Dec 9) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
 | FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% | — | — |
 
-**v1.6.2 desktop:** `cargo test` reported 447 passed, 0 failed, 0 warnings in 0.88s. The Linux release binary is 18,695,336 bytes.
+The v1.6.4 desktop suite passed all 469 tests without warnings. The Linux release binary is 18,748,584 bytes.
 
-On clean-XDG headless Sway (1020×660 at 1×), median RSS was 29,008 kB at 3 seconds (S3) and 29,016 kB at 10 seconds (S10). Median VmHWM was also 29,016 kB (28.34 MiB). Subtracting one 2,632 kB shared-memory buffer gives 26,384 kB (25.77 MiB) normalized RSS. `Pss` was 18,571 kB and `Anonymous` was 3,176 kB (3.10 MiB). Only one font was mapped (`Cantarell-VF.otf`). Idle CPU was 0.00%, with zero ticks in each of two 5-second windows.
+Clean-XDG headless Sway at 1020×660 and 1× scale gave median S3 29,656 kB, S10 29,656 kB (28.96 MiB) and VmHWM 29,656 kB across three launches. Subtracting one 2,632 kB buffer gives 27,024 kB (26.39 MiB) normalized RSS. Pss was 18,469 kB and Anonymous was 3,268 kB. Only Cantarell-VF.otf was mapped. Idle CPU was 0.00% in both 5-second windows.
 
 FlyPlayer v1.1.0 clean-XDG RSS (26,336 kB / 25.72 MiB — down 54.4% from v1.0.8 after dropping `libmpv`, `Private_Dirty` 3,508 kB, `Pss` 10,360 kB, 0.00% idle CPU) and 264 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-12; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback, system libraries, and cache state.
 

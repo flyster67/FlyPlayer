@@ -202,7 +202,7 @@ class ParityUnitTest {
 
     @Test
     fun activePlayTrackerAndStatsStore() {
-        val statsFile = tempFolder.newFile("stats.json")
+        val statsFile = tempFolder.root.resolve("stats.json")
         val tracker = ActivePlayTracker(statsFile)
 
         // 30s threshold with seek ignoring

@@ -1,10 +1,11 @@
 //! Singleton miniaudio owner. EOF delivery only sets an atomic flag on the audio
-//! thread; call `take_eof()` from the application's control thread to consume it.
+//! thread; call `take_eof` from the application's control thread to consume it.
 //! Stop or advance playback from that thread after EOF to stop the silent device.
 //! Control methods require exclusive access, while PCM writes can use `&self`.
 
+#[cfg(not(windows))]
 use std::ffi::CString;
-use std::os::raw::{c_char, c_void};
+use std::os::raw::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -23,7 +24,7 @@ pub const FP_MA_MODE_PCM: i32 = 2;
 
 #[allow(dead_code)]
 mod ffi {
-    use super::{c_char, c_void};
+    use super::c_void;
 
     extern "C" {
         pub fn fp_ma_init() -> i32;
@@ -35,10 +36,20 @@ mod ffi {
             callback: Option<extern "C" fn(*mut c_void)>,
             userdata: *mut c_void,
         );
-        pub fn fp_ma_load_file(path: *const c_char) -> i32;
+        #[cfg(not(windows))]
+        pub fn fp_ma_open_decoder(path: *const std::os::raw::c_char) -> *mut c_void;
+        #[cfg(windows)]
+        pub fn fp_ma_open_decoder(path: *const u16) -> *mut c_void;
+        pub fn fp_ma_close_decoder(decoder: *mut c_void);
+        pub fn fp_ma_load_file(decoder: *mut c_void) -> i32;
+        pub fn fp_ma_probe_duration(decoder: *mut c_void) -> f64;
+        pub fn fp_ma_decode_prefix(decoder: *mut c_void, samples: *mut f32, frames: u32) -> u32;
+        pub fn fp_ma_prepare_prefix(samples: *const f32, frames: u32) -> i32;
+        pub fn fp_ma_cancel_prefix();
+        pub fn fp_ma_transitioned() -> i32;
+        pub fn fp_ma_adopt_prefix(decoder: *mut c_void) -> i32;
         pub fn fp_ma_unload_file();
         pub fn fp_ma_seek_seconds(seconds: f64) -> i32;
-        pub fn fp_ma_get_duration() -> f64;
         pub fn fp_ma_get_position() -> f64;
         pub fn fp_ma_pcm_reset();
         pub fn fp_ma_pcm_push(samples: *const f32, sample_count: u32) -> u32;
@@ -69,6 +80,14 @@ fn clamp_volume(volume: f32) -> f32 {
     }
 }
 
+#[cfg(any(windows, test))]
+fn wide_file_path(path: &str) -> Result<Vec<u16>, String> {
+    if path.contains('\0') {
+        return Err("Audio file path contains a NUL byte".into());
+    }
+    Ok(path.encode_utf16().chain(Some(0)).collect())
+}
+
 fn pcm_write_sample_count(sample_count: usize) -> Result<u32, String> {
     if sample_count % CHANNELS as usize != 0 {
         return Err("PCM samples must contain complete stereo frames".into());
@@ -90,6 +109,44 @@ fn check_status(status: i32, operation: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("miniaudio {operation} failed ({status})"))
+    }
+}
+
+/// A private file decoder. No audio device or singleton state is involved.
+pub struct Decoder(*mut c_void);
+
+// Unique ownership moves from the preparation worker to the control thread.
+unsafe impl Send for Decoder {}
+
+impl Decoder {
+    pub fn open(path: &str) -> Result<Self, String> {
+        #[cfg(not(windows))]
+        let path = CString::new(path).map_err(|_| "Audio file path contains a NUL byte")?;
+        #[cfg(windows)]
+        let path = wide_file_path(path)?;
+        let decoder = unsafe { ffi::fp_ma_open_decoder(path.as_ptr()) };
+        if decoder.is_null() {
+            return Err("miniaudio could not open the audio file".into());
+        }
+        Ok(Self(decoder))
+    }
+
+    pub fn duration(&mut self) -> f64 {
+        unsafe { ffi::fp_ma_probe_duration(self.0) }
+    }
+
+    pub fn read_prefix(&mut self, samples: &mut [f32]) -> usize {
+        let frames = (samples.len() / CHANNELS as usize) as u32;
+        unsafe {
+            ffi::fp_ma_decode_prefix(self.0, samples.as_mut_ptr(), frames) as usize
+                * CHANNELS as usize
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { ffi::fp_ma_close_decoder(self.0) }
     }
 }
 
@@ -129,6 +186,11 @@ impl AudioEngine {
     }
 
     pub fn start(&mut self) -> Result<(), String> {
+        // A pause can stop the device between callback EOF and the next tick.
+        // Resume will deliver that EOF instead of starting an exhausted decoder.
+        if self.eof_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
         check_status(unsafe { ffi::fp_ma_start() }, "start")
     }
 
@@ -139,14 +201,33 @@ impl AudioEngine {
 
     /// Loads a local path without starting playback. Interior NULs are rejected.
     pub fn load_file(&mut self, path: &str) -> Result<(), String> {
-        if path.is_empty() {
-            return Err("Audio file path is empty".into());
-        }
-        let path =
-            CString::new(path).map_err(|_| "Audio file path contains a NUL byte".to_string())?;
-        let status = unsafe { ffi::fp_ma_load_file(path.as_ptr()) };
+        let decoder = Decoder::open(path)?;
+        check_status(unsafe { ffi::fp_ma_load_file(decoder.0) }, "file load")?;
+        std::mem::forget(decoder); // The device now owns this decoder.
         self.eof_pending.store(false, Ordering::Release);
-        check_status(status, "file load")
+        Ok(())
+    }
+
+    pub fn prepare_prefix(&mut self, samples: &[f32]) -> bool {
+        let frames = (samples.len() / CHANNELS as usize) as u32;
+        unsafe { ffi::fp_ma_prepare_prefix(samples.as_ptr(), frames) != 0 }
+    }
+
+    pub fn cancel_prefix(&mut self) {
+        unsafe { ffi::fp_ma_cancel_prefix() };
+    }
+
+    pub fn transitioned(&self) -> bool {
+        unsafe { ffi::fp_ma_transitioned() != 0 }
+    }
+
+    pub fn adopt_prefix(&mut self, decoder: Option<Decoder>) -> bool {
+        let handle = decoder.as_ref().map_or(ptr::null_mut(), |d| d.0);
+        if unsafe { ffi::fp_ma_adopt_prefix(handle) } == 0 {
+            return false;
+        }
+        std::mem::forget(decoder);
+        true
     }
 
     pub fn unload_file(&mut self) {
@@ -154,9 +235,8 @@ impl AudioEngine {
         self.eof_pending.store(false, Ordering::Release);
     }
 
-    pub fn seek_seconds(&mut self, seconds: f64) -> Result<(), String> {
+    pub fn seek_seconds(&mut self, seconds: f64, resume: bool) -> Result<(), String> {
         let seconds = checked_seek_seconds(seconds)?;
-        let resume = self.is_playing();
         self.stop()?;
         let result = check_status(unsafe { ffi::fp_ma_seek_seconds(seconds) }, "seek");
         if result.is_ok() {
@@ -166,10 +246,6 @@ impl AudioEngine {
         }
         let restart = if resume { self.start() } else { Ok(()) };
         result.and(restart)
-    }
-
-    pub fn duration(&self) -> f64 {
-        unsafe { ffi::fp_ma_get_duration() }
     }
 
     /// Media position; PCM underrun silence does not advance it.
@@ -221,6 +297,7 @@ impl AudioEngine {
         unsafe { ffi::fp_ma_is_eof() != 0 }
     }
 
+    #[allow(dead_code)]
     pub fn is_playing(&self) -> bool {
         unsafe { ffi::fp_ma_is_playing() != 0 }
     }
@@ -229,9 +306,9 @@ impl AudioEngine {
         unsafe { ffi::fp_ma_mode() }
     }
 
-    /// Consumes the EOF notification once. Seeking/loading/resetting clears it.
-    pub fn take_eof(&self) -> bool {
-        self.eof_pending.swap(false, Ordering::AcqRel)
+    /// Keep EOF pending while paused. Seeking/loading/resetting clears it.
+    pub fn take_eof(&self, paused: bool) -> bool {
+        !paused && self.eof_pending.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -249,6 +326,54 @@ impl Drop for AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_callback_transition_has_zero_silent_frames() {
+        extern "C" {
+            fn fp_ma_test_render(
+                output: *mut f32,
+                split: u32,
+                first_frames: u32,
+                cancel: i32,
+            ) -> i32;
+        }
+        assert!(!ENGINE_IN_USE.swap(true, Ordering::AcqRel));
+        let mut backend = AudioEngine {
+            eof_pending: Box::new(AtomicBool::new(true)),
+            volume: AtomicU32::new(1.0_f32.to_bits()),
+        };
+        assert!(!backend.take_eof(true));
+        backend.start().expect("resume defers to pending EOF");
+        assert!(backend.take_eof(false));
+        assert!(!backend.take_eof(false));
+        for split in 1..8 {
+            for first in 1..8 {
+                for cancel in [false, true] {
+                    let mut output = [f32::NAN; 16];
+                    let switched = unsafe {
+                        fp_ma_test_render(output.as_mut_ptr(), split, first, cancel as i32)
+                    };
+                    assert_eq!(switched, i32::from(!cancel));
+                    let (tail, prefix) = output.split_at(first as usize * 2);
+                    assert!(tail.iter().all(|&x| x == 0.5));
+                    let expected = if cancel { 0.0 } else { -0.5 };
+                    assert!(prefix.iter().all(|&x| x == expected));
+                }
+            }
+        }
+        drop(backend);
+    }
+
+    #[test]
+    fn windows_audio_paths_preserve_unicode_and_terminate_once() {
+        for ext in ["mp3", "flac", "wav"] {
+            let path = format!(r"C:\שירים\楽曲 🎧.{ext}");
+            let mut wide = wide_file_path(&path).unwrap();
+            assert_eq!(wide.pop(), Some(0));
+            assert_eq!(String::from_utf16(&wide).unwrap(), path);
+        }
+        assert!(wide_file_path("file\0.wav").is_err());
+    }
 
     #[test]
     fn pcm_rebuffer_threshold() {

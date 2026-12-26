@@ -28,7 +28,7 @@ class ParityV140UnitTest {
     fun innertubePlayerClientsOrderAndBodies() {
         val clients = Online.innertubePlayerClients()
         assertEquals(
-            listOf("ANDROID_VR", "IOS", "TVHTML5_SIMPLY_EMBEDDED_PLAYER"),
+            listOf("ANDROID_VR", "IOS", "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "WEB_EMBEDDED_PLAYER"),
             clients.map { it.clientName },
         )
 
@@ -41,6 +41,9 @@ class ParityV140UnitTest {
         assertEquals("IOS", iosBody.getJSONObject("context").getJSONObject("client").getString("clientName"))
         assertFalse(iosBody.getJSONObject("context").has("thirdParty"))
 
+        val web = JSONObject(Online.buildInnertubePlayerBody(clients[3], "video")).getJSONObject("context")
+        assertEquals("EMBED", web.getJSONObject("client").getString("clientScreen"))
+        assertEquals("https://www.youtube.com/", web.getJSONObject("thirdParty").getString("embedUrl"))
         val tv = clients[2]
         assertEquals("2.0", tv.clientVersion)
         assertEquals("https://www.youtube.com/", tv.thirdPartyEmbedUrl)

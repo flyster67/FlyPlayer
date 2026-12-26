@@ -248,7 +248,7 @@ fn append_pcm_output(args: &mut Vec<String>, loudness_norm: bool) {
     ]);
 }
 
-pub fn build_ytdlp_pipe_args(webpage_url: &str, generic: bool) -> Vec<String> {
+fn build_ytdlp_pipe_args(webpage_url: &str, generic: bool, temp_dir: &std::path::Path) -> Vec<String> {
     let mut args = vec![
         "--no-config",
         "--no-cache-dir",
@@ -271,7 +271,8 @@ pub fn build_ytdlp_pipe_args(webpage_url: &str, generic: bool) -> Vec<String> {
             "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio",
         ]);
     }
-    args.extend(["-o", "-", webpage_url]);
+    let temp = format!("temp:{}", temp_dir.display());
+    args.extend(["--no-part", "-P", &temp, "-o", "-", webpage_url]);
     args.into_iter().map(String::from).collect()
 }
 
@@ -454,9 +455,44 @@ pub(crate) fn kill_active_pid(active_pid: &Mutex<Option<u32>>) {
     }
 }
 
+// yt-dlp uses fixed fragment names for stdout. Keep concurrent pipes isolated,
+// and remove leftovers only after the associated producer has been reaped.
+struct FragmentDir(PathBuf);
+
+impl FragmentDir {
+    fn reserve() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "flyplayer-stream-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Drop for FragmentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Owns reaping even if thread creation fails or a consumer callback panics.
 struct ChildGuard {
     child: Child,
+    _fragments: Option<FragmentDir>,
     active_pid: Arc<Mutex<Option<u32>>>,
 }
 
@@ -561,6 +597,7 @@ pub(crate) fn output_cancellable_capped(
     *active = Some(child.id());
     drop(active);
     let mut child = ChildGuard {
+        _fragments: None,
         child,
         active_pid: Arc::clone(active_pid),
     };
@@ -793,17 +830,22 @@ impl FfmpegPcmStream {
         FEof: FnOnce() + Send + 'static,
         FErr: FnOnce(StreamError) + Send + 'static,
     {
+        let fragments = FragmentDir::reserve()
+            .map_err(|err| format!("Cannot create yt-dlp temporary directory: {err}"))?;
         let bin = resolve_bin("yt-dlp");
         let mut command = Command::new(&bin);
         hide_window(&mut command);
         let child = command
-            .args(build_ytdlp_pipe_args(&webpage_url, generic))
+            // Some fragment downloaders ignore -P when the output is stdout.
+            .current_dir(&fragments.0)
+            .args(build_ytdlp_pipe_args(&webpage_url, generic, &fragments.0))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| format!("Failed to start yt-dlp ('{}'): {err}", bin.display()))?;
         let mut aux_child = ChildGuard {
+            _fragments: Some(fragments),
             active_pid: Arc::new(Mutex::new(Some(child.id()))),
             child,
         };
@@ -850,6 +892,7 @@ impl FfmpegPcmStream {
             .map(|child| Arc::clone(&child.active_pid))
             .unwrap_or_else(|| Arc::new(Mutex::new(None)));
         let mut child = ChildGuard {
+            _fragments: None,
             child,
             active_pid: Arc::clone(&active_pid),
         };
@@ -1062,6 +1105,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut aux_child = ChildGuard {
+                _fragments: None,
                 active_pid: Arc::new(Mutex::new(Some(child.id()))),
                 child,
             };
@@ -1388,10 +1432,22 @@ mod tests {
     }
 
     #[test]
+    fn fragments_are_isolated_and_cleaned_on_drop() {
+        let dir = FragmentDir::reserve().unwrap();
+        let other = FragmentDir::reserve().unwrap();
+        let file = dir.0.join("--Frag18");
+        std::fs::write(&file, b"fragment").unwrap();
+        drop(dir);
+        assert!(!file.exists());
+        assert!(other.0.is_dir());
+    }
+
+    #[test]
     fn ytdlp_pipe_args_select_audio_and_stdout() {
+        let dir = FragmentDir::reserve().unwrap();
         let url = "https://example.test/watch?v=123&list=456";
         assert_eq!(
-            build_ytdlp_pipe_args(url, false),
+            build_ytdlp_pipe_args(url, false, &dir.0),
             [
                 "--no-config",
                 "--no-cache-dir",
@@ -1402,12 +1458,15 @@ mod tests {
                 "--hls-use-mpegts",
                 "-f",
                 "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio",
+                "--no-part",
+                "-P",
+                &format!("temp:{}", dir.0.display()),
                 "-o",
                 "-",
                 url,
             ]
         );
-        let mut expected = build_ytdlp_pipe_args(url, false);
+        let mut expected = build_ytdlp_pipe_args(url, false, &dir.0);
         expected[8] = "bestaudio".into();
         expected.splice(
             7..7,
@@ -1416,7 +1475,7 @@ mod tests {
                 "youtube:player_client=tv_embedded,web_safari,web_embedded,mweb".into(),
             ],
         );
-        assert_eq!(build_ytdlp_pipe_args(url, true), expected);
+        assert_eq!(build_ytdlp_pipe_args(url, true, &dir.0), expected);
     }
 
     #[cfg(unix)]
@@ -1446,6 +1505,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut producer = ChildGuard {
+                _fragments: None,
                 active_pid: Arc::new(Mutex::new(Some(child.id()))),
                 child,
             };

@@ -9,6 +9,7 @@
 
 #include <float.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -18,6 +19,7 @@ enum {
     FP_MA_SAMPLE_RATE = 48000,
     FP_MA_CHANNELS = 2,
     FP_MA_RING_FRAMES = 65536,
+    FP_MA_PREFIX_FRAMES = 16384,
     FP_MA_REBUFFER_FRAMES = 12288
 };
 
@@ -29,14 +31,22 @@ static ma_pcm_rb fp_ring;
 static ma_bool32 fp_ring_initialized;
 static ma_atomic_bool32 fp_pcm_rebuffering;
 static ma_mutex fp_decoder_mutex;
-static ma_decoder fp_decoder;
+static ma_decoder* fp_decoder;
+
+/* One bounded successor. Control fills it before publishing ready. Only the
+   callback consumes it, including while the UI is still observing old EOF. */
+static ma_pcm_rb fp_prefix;
+static float fp_prefix_samples[FP_MA_PREFIX_FRAMES * FP_MA_CHANNELS];
+static ma_atomic_bool32 fp_ready;
+static ma_atomic_bool32 fp_draining;
+static ma_atomic_bool32 fp_transition;
+static ma_atomic_uint64 fp_previous_frames;
 static ma_bool32 fp_initialized;
-static ma_bool32 fp_decoder_initialized;
+
 
 /* Serialize control/producer calls; the audio thread never takes this lock. */
 static ma_atomic_spinlock fp_control_lock;
 static ma_atomic_int32 fp_mode;
-static ma_atomic_uint64 fp_total_frames;
 static ma_atomic_uint64 fp_played_frames;
 static ma_atomic_bool32 fp_eof;
 static ma_atomic_bool32 fp_producer_eof;
@@ -50,7 +60,9 @@ static void* fp_eof_userdata;
 
 static void fp_clear_progress(void)
 {
-    ma_atomic_uint64_set(&fp_total_frames, 0);
+    ma_atomic_bool32_set(&fp_ready, MA_FALSE);
+    ma_atomic_bool32_set(&fp_draining, MA_FALSE);
+    ma_atomic_bool32_set(&fp_transition, MA_FALSE);
     ma_atomic_uint64_set(&fp_played_frames, 0);
     ma_atomic_bool32_set(&fp_eof, MA_FALSE);
     ma_atomic_bool32_set(&fp_producer_eof, MA_FALSE);
@@ -62,8 +74,15 @@ static void fp_finish(void)
     if (ma_atomic_bool32_exchange(&fp_eof, MA_TRUE)) {
         return;
     }
-    ma_atomic_bool32_set(&fp_playing, MA_FALSE);
     ma_atomic_spinlock_lock(&fp_callback_lock);
+    if (ma_atomic_bool32_exchange(&fp_ready, MA_FALSE)) {
+        ma_atomic_uint64_set(&fp_previous_frames, ma_atomic_uint64_get(&fp_played_frames));
+        ma_atomic_uint64_set(&fp_played_frames, 0);
+        ma_atomic_bool32_set(&fp_draining, MA_TRUE);
+        ma_atomic_bool32_set(&fp_transition, MA_TRUE);
+    } else {
+        ma_atomic_bool32_set(&fp_playing, MA_FALSE);
+    }
     /* Must return promptly and NEVER call any fp_ma_* function. */
     if (fp_eof_callback != NULL) {
         fp_eof_callback(fp_eof_userdata);
@@ -71,70 +90,76 @@ static void fp_finish(void)
     ma_atomic_spinlock_unlock(&fp_callback_lock);
 }
 
+static ma_uint32 fp_read_ring(ma_pcm_rb* ring, float* output, ma_uint32 frames)
+{
+    ma_uint32 done = 0;
+    while (done < frames) {
+        ma_uint32 count = frames - done;
+        void* source = NULL;
+        if (ma_pcm_rb_acquire_read(ring, &count, &source) != MA_SUCCESS || !count) break;
+        memcpy(output + (size_t)done * FP_MA_CHANNELS, source,
+               (size_t)count * FP_MA_CHANNELS * sizeof(float));
+        if (ma_pcm_rb_commit_read(ring, count) != MA_SUCCESS) break;
+        done += count;
+    }
+    ma_atomic_uint64_fetch_add(&fp_played_frames, done);
+    return done;
+}
+
 static void fp_data_callback(ma_device* device, void* output, const void* input,
                              ma_uint32 frame_count)
 {
     float* samples = (float*)output;
-    ma_uint64 frames_read = 0;
-    ma_int32 mode = ma_atomic_int32_get(&fp_mode);
+    ma_uint32 done = 0;
     size_t i;
     float volume;
     (void)device;
     (void)input;
-
-    if (output == NULL || frame_count == 0) {
-        return;
-    }
+    if (output == NULL || frame_count == 0) return;
     memset(output, 0, (size_t)frame_count * FP_MA_CHANNELS * sizeof(float));
 
-    if (mode == FP_MA_MODE_FILE) {
-        ma_mutex_lock(&fp_decoder_mutex);
-        if (fp_decoder_initialized && !ma_atomic_bool32_get(&fp_eof)) {
-            ma_result result = ma_decoder_read_pcm_frames(&fp_decoder, samples,
-                                                         frame_count, &frames_read);
-            ma_atomic_uint64_fetch_add(&fp_played_frames, frames_read);
-            /* Files have no transient producer underruns. Serialize EOF with seek. */
-            if (result == MA_AT_END || frames_read < frame_count) {
-                fp_finish();
+    while (done < frame_count) {
+        float* out = samples + (size_t)done * FP_MA_CHANNELS;
+        ma_uint32 remaining = frame_count - done;
+        ma_int32 mode;
+        if (ma_atomic_bool32_get(&fp_draining)) {
+            done += fp_read_ring(&fp_prefix, out, remaining);
+            if (!ma_pcm_rb_available_read(&fp_prefix)) {
+                ma_atomic_bool32_set(&fp_draining, MA_FALSE);
             }
+            continue;
         }
-        ma_mutex_unlock(&fp_decoder_mutex);
-    } else if (mode == FP_MA_MODE_PCM && !ma_atomic_bool32_get(&fp_eof)) {
-        if (ma_atomic_bool32_get(&fp_pcm_rebuffering)) {
-            if (!ma_atomic_bool32_get(&fp_producer_eof) &&
-                ma_pcm_rb_available_read(&fp_ring) < FP_MA_REBUFFER_FRAMES) {
-                return; /* Output already contains silence. */
+        /* Adoption publishes the continuation before clearing EOF. */
+        if (ma_atomic_bool32_get(&fp_eof)) break;
+        mode = ma_atomic_int32_get(&fp_mode);
+        if (mode == FP_MA_MODE_FILE) {
+            ma_uint64 count = 0;
+            ma_result result;
+            ma_mutex_lock(&fp_decoder_mutex);
+            result = ma_decoder_read_pcm_frames(fp_decoder, out, remaining, &count);
+            ma_atomic_uint64_fetch_add(&fp_played_frames, count);
+            done += (ma_uint32)count;
+            if (result == MA_AT_END || count < remaining) fp_finish();
+            ma_mutex_unlock(&fp_decoder_mutex);
+        } else if (mode == FP_MA_MODE_PCM) {
+            if (ma_atomic_bool32_get(&fp_pcm_rebuffering)) {
+                if (!ma_atomic_bool32_get(&fp_producer_eof) &&
+                    ma_pcm_rb_available_read(&fp_ring) < FP_MA_REBUFFER_FRAMES) break;
+                ma_atomic_bool32_set(&fp_pcm_rebuffering, MA_FALSE);
             }
-            ma_atomic_bool32_set(&fp_pcm_rebuffering, MA_FALSE);
-        }
-        while (frames_read < frame_count) {
-            ma_uint32 count = frame_count - (ma_uint32)frames_read;
-            void* source = NULL;
-            if (ma_pcm_rb_acquire_read(&fp_ring, &count, &source) != MA_SUCCESS || count == 0) {
+            done += fp_read_ring(&fp_ring, out, remaining);
+            if (ma_atomic_bool32_get(&fp_producer_eof)) {
+                if (!ma_pcm_rb_available_read(&fp_ring)) fp_finish();
+            } else if (done < frame_count) {
+                ma_atomic_bool32_set(&fp_pcm_rebuffering, MA_TRUE);
                 break;
             }
-            memcpy(samples + (size_t)frames_read * FP_MA_CHANNELS, source,
-                   (size_t)count * FP_MA_CHANNELS * sizeof(float));
-            if (ma_pcm_rb_commit_read(&fp_ring, count) != MA_SUCCESS) {
-                break;
-            }
-            frames_read += count;
-        }
-        /* Count real PCM only: silence inserted for underruns is not played media. */
-        ma_atomic_uint64_fetch_add(&fp_played_frames, frames_read);
-        if (frames_read < frame_count && !ma_atomic_bool32_get(&fp_producer_eof)) {
-            ma_atomic_bool32_set(&fp_pcm_rebuffering, MA_TRUE);
-        }
-        /* Read EOF first so the producer's final committed write is visible. */
-        if (ma_atomic_bool32_get(&fp_producer_eof) && ma_pcm_rb_available_read(&fp_ring) == 0) {
-            fp_finish();
+        } else {
+            break;
         }
     }
-
     volume = ma_atomic_float_get(&fp_volume);
-    for (i = 0; i < (size_t)frame_count * FP_MA_CHANNELS; ++i) {
-        samples[i] *= volume;
-    }
+    for (i = 0; i < (size_t)frame_count * FP_MA_CHANNELS; ++i) samples[i] *= volume;
 }
 
 static void fp_notification_callback(const ma_device_notification* notification)
@@ -206,17 +231,115 @@ static ma_result fp_stop_locked(void)
     return result;
 }
 
-static void fp_close_decoder_locked(void)
-{
-    if (fp_decoder_initialized) {
-        ma_decoder_uninit(&fp_decoder);
-        fp_decoder_initialized = MA_FALSE;
-    }
-}
-
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+void fp_ma_close_decoder(ma_decoder* decoder)
+{
+    if (decoder) {
+        ma_decoder_uninit(decoder);
+        free(decoder);
+    }
+}
+
+static void fp_close_decoder_locked(void)
+{
+    fp_ma_close_decoder(fp_decoder);
+    fp_decoder = NULL;
+}
+
+#ifdef _WIN32
+ma_decoder* fp_ma_open_decoder(const wchar_t* path)
+#else
+ma_decoder* fp_ma_open_decoder(const char* path)
+#endif
+{
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, FP_MA_CHANNELS, FP_MA_SAMPLE_RATE);
+    ma_decoder* decoder = (ma_decoder*)malloc(sizeof(ma_decoder));
+    ma_result result;
+    if (!decoder) return NULL;
+#ifdef _WIN32
+    result = ma_decoder_init_file_w(path, &config, decoder);
+#else
+    result = ma_decoder_init_file(path, &config, decoder);
+#endif
+    if (result != MA_SUCCESS) {
+        free(decoder);
+        return NULL;
+    }
+    return decoder;
+}
+
+double fp_ma_probe_duration(ma_decoder* decoder)
+{
+    ma_uint64 frames = 0;
+    return ma_decoder_get_length_in_pcm_frames(decoder, &frames) == MA_SUCCESS
+        ? (double)frames / FP_MA_SAMPLE_RATE : 0.0;
+}
+
+uint32_t fp_ma_decode_prefix(ma_decoder* decoder, float* samples, uint32_t frames)
+{
+    ma_uint64 count = 0;
+    ma_result result = ma_decoder_read_pcm_frames(decoder, samples, frames, &count);
+    return result == MA_SUCCESS || result == MA_AT_END ? (uint32_t)count : 0;
+}
+
+int32_t fp_ma_prepare_prefix(const float* samples, uint32_t frames)
+{
+    void* destination;
+    ma_uint32 count = frames;
+    if (!frames || frames > FP_MA_PREFIX_FRAMES || ma_atomic_bool32_get(&fp_ready) ||
+        ma_atomic_bool32_get(&fp_draining) || ma_atomic_bool32_get(&fp_eof)) return 0;
+    if (ma_pcm_rb_init(ma_format_f32, FP_MA_CHANNELS, FP_MA_PREFIX_FRAMES,
+                       fp_prefix_samples, NULL, &fp_prefix) != MA_SUCCESS) return 0;
+    if (ma_pcm_rb_acquire_write(&fp_prefix, &count, &destination) != MA_SUCCESS || count != frames) return 0;
+    memcpy(destination, samples, frames * FP_MA_CHANNELS * sizeof(float));
+    if (ma_pcm_rb_commit_write(&fp_prefix, count) != MA_SUCCESS) return 0;
+    ma_atomic_bool32_set(&fp_ready, MA_TRUE);
+    return 1;
+}
+
+void fp_ma_cancel_prefix(void)
+{
+    ma_atomic_spinlock_lock(&fp_callback_lock);
+    ma_atomic_bool32_set(&fp_ready, MA_FALSE);
+    if (ma_atomic_bool32_exchange(&fp_transition, MA_FALSE)) {
+        ma_atomic_bool32_set(&fp_draining, MA_FALSE);
+        ma_atomic_uint64_set(&fp_played_frames, ma_atomic_uint64_get(&fp_previous_frames));
+        ma_atomic_bool32_set(&fp_playing, MA_FALSE);
+    }
+    ma_atomic_spinlock_unlock(&fp_callback_lock);
+}
+
+int32_t fp_ma_transitioned(void)
+{
+    return ma_atomic_bool32_get(&fp_transition);
+}
+
+/* Until adoption, old EOF prevents any callback access to fp_decoder/fp_ring.
+   Transfer ownership only on success. Never restart the device at this point. */
+int32_t fp_ma_adopt_prefix(ma_decoder* decoder)
+{
+    if (!ma_atomic_bool32_get(&fp_transition)) return 0;
+    ma_atomic_spinlock_lock(&fp_control_lock);
+    if (!decoder && !fp_ensure_ring_locked()) {
+        ma_atomic_spinlock_unlock(&fp_control_lock);
+        return 0;
+    }
+    ma_mutex_lock(&fp_decoder_mutex);
+    fp_close_decoder_locked();
+    fp_decoder = decoder;
+    if (!decoder) ma_pcm_rb_reset(&fp_ring);
+    ma_atomic_int32_set(&fp_mode, decoder ? FP_MA_MODE_FILE : FP_MA_MODE_PCM);
+    ma_atomic_bool32_set(&fp_pcm_rebuffering, MA_FALSE);
+    ma_atomic_bool32_set(&fp_producer_eof, MA_FALSE);
+    ma_atomic_bool32_set(&fp_transition, MA_FALSE);
+    ma_atomic_bool32_set(&fp_eof, MA_FALSE);
+    ma_mutex_unlock(&fp_decoder_mutex);
+    ma_atomic_spinlock_unlock(&fp_control_lock);
+    return 1;
+}
 
 int32_t fp_ma_init(void)
 {
@@ -302,36 +425,19 @@ void fp_ma_set_volume(float volume)
     ma_atomic_float_set(&fp_volume, volume);
 }
 
-int32_t fp_ma_load_file(const char* path)
+int32_t fp_ma_load_file(ma_decoder* decoder)
 {
     ma_result result;
-    ma_decoder_config config;
-    ma_uint64 total_frames = 0;
-    if (path == NULL || path[0] == '\0') {
-        return (int32_t)MA_INVALID_ARGS;
-    }
-
     ma_atomic_spinlock_lock(&fp_control_lock);
     result = fp_init_locked();
-    if (result == MA_SUCCESS) {
-        result = fp_stop_locked();
-    }
+    if (result == MA_SUCCESS) result = fp_stop_locked();
     if (result == MA_SUCCESS) {
         ma_mutex_lock(&fp_decoder_mutex);
         fp_close_decoder_locked();
-        ma_atomic_int32_set(&fp_mode, FP_MA_MODE_NONE);
         fp_free_ring_locked();
         fp_clear_progress();
-        config = ma_decoder_config_init(ma_format_f32, FP_MA_CHANNELS, FP_MA_SAMPLE_RATE);
-        result = ma_decoder_init_file(path, &config, &fp_decoder);
-        if (result == MA_SUCCESS) {
-            fp_decoder_initialized = MA_TRUE;
-            if (ma_decoder_get_length_in_pcm_frames(&fp_decoder, &total_frames) != MA_SUCCESS) {
-                total_frames = 0;
-            }
-            ma_atomic_uint64_set(&fp_total_frames, total_frames);
-            ma_atomic_int32_set(&fp_mode, FP_MA_MODE_FILE);
-        }
+        fp_decoder = decoder;
+        ma_atomic_int32_set(&fp_mode, FP_MA_MODE_FILE);
         ma_mutex_unlock(&fp_decoder_mutex);
     }
     ma_atomic_spinlock_unlock(&fp_control_lock);
@@ -356,7 +462,7 @@ int32_t fp_ma_seek_seconds(double seconds)
 {
     ma_result result = MA_INVALID_OPERATION;
     ma_uint64 frame;
-    ma_uint64 total_frames;
+
     /* Reject NaN/infinity and values whose conversion would overflow. */
     if (seconds != seconds || seconds < -DBL_MAX ||
         seconds >= (double)UINT64_MAX / FP_MA_SAMPLE_RATE) {
@@ -369,12 +475,9 @@ int32_t fp_ma_seek_seconds(double seconds)
     ma_atomic_spinlock_lock(&fp_control_lock);
     if (fp_initialized && ma_atomic_int32_get(&fp_mode) == FP_MA_MODE_FILE) {
         ma_mutex_lock(&fp_decoder_mutex);
-        total_frames = ma_atomic_uint64_get(&fp_total_frames);
-        if (total_frames > 0 && frame > total_frames) {
-            frame = total_frames;
-        }
-        result = ma_decoder_seek_to_pcm_frame(&fp_decoder, frame);
+        result = ma_decoder_seek_to_pcm_frame(fp_decoder, frame);
         if (result == MA_SUCCESS) {
+            fp_clear_progress();
             ma_atomic_uint64_set(&fp_played_frames, frame);
             ma_atomic_bool32_set(&fp_eof, MA_FALSE);
             ma_atomic_bool32_set(&fp_playing, ma_device_is_started(&fp_device));
@@ -385,14 +488,9 @@ int32_t fp_ma_seek_seconds(double seconds)
     return (int32_t)result;
 }
 
-double fp_ma_get_duration(void)
-{
-    return ma_atomic_int32_get(&fp_mode) == FP_MA_MODE_FILE
-        ? (double)ma_atomic_uint64_get(&fp_total_frames) / FP_MA_SAMPLE_RATE : 0.0;
-}
-
 double fp_ma_get_position(void)
 {
+    if (ma_atomic_bool32_get(&fp_transition)) return (double)ma_atomic_uint64_get(&fp_previous_frames) / FP_MA_SAMPLE_RATE;
     return ma_atomic_int32_get(&fp_mode) != FP_MA_MODE_NONE
         ? (double)ma_atomic_uint64_get(&fp_played_frames) / FP_MA_SAMPLE_RATE : 0.0;
 }
@@ -485,6 +583,33 @@ int32_t fp_ma_is_playing(void)
 int32_t fp_ma_mode(void)
 {
     return ma_atomic_int32_get(&fp_mode);
+}
+
+/* Device-free callback fixture used by the Rust tests. The caller holds the
+   singleton and supplies complete stereo frames. */
+int32_t fp_ma_test_render(float* output, uint32_t split, uint32_t first_frames, int32_t cancel)
+{
+    float first[16], next[16];
+    unsigned i;
+    int32_t transitioned;
+    if (fp_initialized || first_frames > 8 || split > 8 || !fp_ensure_ring_locked()) return -1;
+    for (i = 0; i < 16; ++i) {
+        first[i] = 0.5f;
+        next[i] = -0.5f;
+    }
+    fp_clear_progress();
+    ma_atomic_int32_set(&fp_mode, FP_MA_MODE_PCM);
+    fp_ma_pcm_push(first, first_frames * 2);
+    fp_ma_pcm_mark_eof();
+    fp_ma_prepare_prefix(next, 8);
+    if (cancel) fp_ma_cancel_prefix();
+    fp_data_callback(NULL, output, NULL, split);
+    fp_data_callback(NULL, output + split * 2, NULL, 8 - split);
+    transitioned = fp_ma_transitioned();
+    fp_free_ring_locked();
+    ma_atomic_int32_set(&fp_mode, FP_MA_MODE_NONE);
+    fp_clear_progress();
+    return transitioned;
 }
 
 #ifdef __cplusplus

@@ -8,7 +8,9 @@ The FlyPlayer Android APK port was contributed by [@idanknafo](https://github.co
 | --- | --- |
 | [FlyPlayer-android.apk](https://github.com/flyster67/FlyPlayer/releases/latest/download/FlyPlayer-android.apk) | Signed release APK for Android 8.0+ (API 26+). |
 
-Prebuilt APKs are hosted on GitHub Releases rather than tracked in git.
+**Upgrading from v1.6.3 or earlier?** The v1.6.4 APK uses a new persistent signing key. If Android rejects the update, export your playlists and save any favorites you want to keep before uninstalling the old app. Uninstalling clears app data.
+
+The release certificate SHA-256 fingerprint starting with v1.6.4 is `3950de2bee2b1209f2be7ae400bfa382153a4de72840365594aff1c672c7ac2a`.
 
 ## Features
 
@@ -32,7 +34,7 @@ These steps follow [INSTALL.txt](INSTALL.txt).
 
 1. Download **FlyPlayer-android.apk** using the link above.
 2. If Auto Blocker is on, turn it off: **Settings → Security and privacy → Auto Blocker → Off**.
-3. Open **My Files** and tap **FlyPlayer-android.apk**. You can install over an older FlyPlayer installation; Favorites and playlists are kept.
+3. Open **My Files** and tap **FlyPlayer-android.apk**. In-place upgrades require a matching signing certificate.
 4. If prompted, allow **Install unknown apps** for My Files, then tap **Install**.
 5. Turn **Auto Blocker back on**. FlyPlayer keeps working.
 6. Open FlyPlayer and allow **Music and audio** and **Notifications** (and **Camera** when scanning a QR code).

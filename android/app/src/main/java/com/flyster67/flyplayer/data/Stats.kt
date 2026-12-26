@@ -66,8 +66,7 @@ class ActivePlayTracker(private val statsFile: File) {
             if (dt > 0.0 && dt <= 2.5) accumulatedSecs += dt
         }
         lastPos = positionSec
-        if (!counted && accumulatedSecs >= 30.0) {
-            persist(countPlay = true)
+        if (!counted && accumulatedSecs >= 30.0 && persist(countPlay = true)) {
             counted = true
             flushedSecs = accumulatedSecs
         }
@@ -75,8 +74,7 @@ class ActivePlayTracker(private val statsFile: File) {
 
     fun onFinished() {
         if (trackKey.isEmpty()) return
-        if (!counted && durationSecs > 0.0 && accumulatedSecs >= durationSecs * 0.5) {
-            persist(countPlay = true)
+        if (!counted && durationSecs > 0.0 && accumulatedSecs >= durationSecs * 0.5 && persist(countPlay = true)) {
             counted = true
             flushedSecs = accumulatedSecs
         } else {
@@ -86,8 +84,7 @@ class ActivePlayTracker(private val statsFile: File) {
     }
 
     fun flushRemaining() {
-        if (counted && accumulatedSecs > flushedSecs) {
-            persist(countPlay = false)
+        if (counted && accumulatedSecs > flushedSecs && persist(countPlay = false)) {
             flushedSecs = accumulatedSecs
         }
     }
@@ -105,7 +102,7 @@ class ActivePlayTracker(private val statsFile: File) {
     }
 
     private fun persist(countPlay: Boolean) = synchronized(statsLock) {
-        val stats = readStats(statsFile)
+        val stats = readStats(statsFile) ?: return@synchronized false
         val plays = if (countPlay) 1L else 0L
         val seconds = accumulatedSecs - flushedSecs
         stats.put("total_plays", stats.optLong("total_plays") + plays)
@@ -126,13 +123,18 @@ class ActivePlayTracker(private val statsFile: File) {
             entry.put("plays", entry.optLong("plays") + plays)
             entry.put("total_seconds", entry.optDouble("total_seconds", 0.0) + seconds)
         }
-        writeStats(statsFile, stats)
+        try {
+            writeStats(statsFile, stats)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 }
 
 object StatsStore {
     fun loadWrappedSummary(statsFile: File): WrappedSummary = synchronized(statsLock) {
-        val stats = readStats(statsFile)
+        val stats = readStats(statsFile) ?: emptyStats()
         val tracks = stats.optJSONObject("tracks") ?: JSONObject()
         val topTracks = tracks.keys().asSequence().mapNotNull { key ->
             val track = tracks.optJSONObject(key) ?: return@mapNotNull null
@@ -194,9 +196,20 @@ private fun emptyStats(): JSONObject = JSONObject()
     .put("tracks", JSONObject())
     .put("artists", JSONObject())
 
-private fun readStats(file: File): JSONObject = runCatching {
-    AtomicFile(file).openRead().bufferedReader().use { JSONObject(it.readText()) }
-}.getOrElse { emptyStats() }
+private fun readStats(file: File): JSONObject? = try {
+    val stats = readStoredJson(file)?.let(::JSONObject) ?: emptyStats()
+    require(stats.opt("total_plays") is Number && stats.opt("total_seconds") is Number)
+    for (key in listOf("tracks", "artists")) {
+        val entries = stats.getJSONObject(key)
+        for (id in entries.keys()) {
+            val entry = entries.getJSONObject(id)
+            require(entry.opt("plays") is Number && (!entry.has("total_seconds") || entry.opt("total_seconds") is Number))
+        }
+    }
+    stats
+} catch (_: Exception) {
+    null
+}
 
 private fun writeStats(file: File, stats: JSONObject) {
     val atomic = AtomicFile(file)

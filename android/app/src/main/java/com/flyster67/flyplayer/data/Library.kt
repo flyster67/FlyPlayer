@@ -15,6 +15,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.FileNotFoundException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import android.util.JsonReader
+import android.util.JsonToken
 import java.security.MessageDigest
 
 /** Same fields as the desktop `Track` (types.rs) so favorites/playlists JSON stays interchangeable. */
@@ -163,30 +168,55 @@ private fun walk(dir: DocumentFile): List<Track> = dir.listFiles().flatMap { fil
 }
 
 /** favorites.json / playlists.json in the desktop's root-array format, written atomically (tmp + rename). */
+// FileNotFoundException also covers permissions and directories. Only confirmed absence is empty.
+internal fun readStoredJson(file: File): String? {
+    val bytes = try {
+        AtomicFile(file).openRead().use { it.readBytes() }
+    } catch (e: FileNotFoundException) {
+        if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            Files.notExists(File(file.path + ".bak").toPath(), LinkOption.NOFOLLOW_LINKS)
+        ) return null
+        throw e
+    }
+    val text = bytes.decodeToString(throwOnInvalidSequence = true).trim()
+    // JSONObject alone accepts a valid prefix followed by trailing garbage.
+    JsonReader(text.reader()).use {
+        it.skipValue()
+        require(it.peek() == JsonToken.END_DOCUMENT)
+    }
+    return text
+}
+
+private fun storedTrack(json: JSONObject): Track {
+    require(listOf("id", "url").any { (json.opt(it) as? String)?.isNotBlank() == true })
+    return Track.fromJson(json)
+}
+
 class LibraryStore(private val dir: File) {
+    private val failedLoads = mutableSetOf<File>()
     private val favoritesFile = File(dir, "favorites.json")
     private val playlistsFile = File(dir, "playlists.json")
     private val recentsFile = File(dir, "recent_soundcloud.json")
 
     // Dedupe on load: desktop files may repeat a track, and list keys / id-based edits need unique ids.
-    fun loadFavorites(): List<Track> = readArray(favoritesFile, "favorites") { Track.fromJson(it) }
+    fun loadFavorites(): List<Track> = readArray(favoritesFile, "favorites") { storedTrack(it) }
         .filter { it.id.isNotEmpty() }
         .distinctBy { it.id }
 
     /** Desktop "recent mix": shown on the SoundCloud tab while the search box is empty. */
-    fun loadRecents(): List<Track> = readArray(recentsFile, "tracks") { Track.fromJson(it) }.distinctBy { it.id }
+    fun loadRecents(): List<Track> = readArray(recentsFile, "tracks") { storedTrack(it) }.distinctBy { it.id }
 
     fun saveRecents(tracks: List<Track>) {
         write(recentsFile, JSONArray(tracks.map { it.toJson() }))
     }
 
     fun loadPlaylists(): List<Playlist> = readArray(playlistsFile, "playlists") { json ->
-        val tracks = json.optJSONArray("tracks") ?: JSONArray()
+        val tracks = json.getJSONArray("tracks")
         Playlist(
             id = json.optString("id"),
             name = json.optString("name"),
             tracks = (0 until tracks.length())
-                .map { Track.fromJson(tracks.getJSONObject(it)) }
+                .map { storedTrack(tracks.getJSONObject(it)) }
                 .filter { it.id.isNotEmpty() }
                 .distinctBy { it.id },
         )
@@ -213,26 +243,25 @@ class LibraryStore(private val dir: File) {
 
     /** Root array, or the older desktop shape `{"<wrapperKey>": [...]}`. */
     private fun <T> readArray(file: File, wrapperKey: String, parse: (JSONObject) -> T): List<T> {
-        if (!file.exists()) {
-            return emptyList()
-        }
         return try {
-            val text = file.readText().trim()
+            val text = readStoredJson(file) ?: return emptyList()
             val array = if (text.startsWith("{")) {
-                JSONObject(text).optJSONArray(wrapperKey) ?: JSONArray()
+                val root = JSONObject(text)
+                val key = if (wrapperKey == "favorites" && !root.has(wrapperKey)) "tracks" else wrapperKey
+                root.getJSONArray(key)
             } else {
                 JSONArray(text)
             }
-            (0 until array.length()).map { parse(array.getJSONObject(it)) }
-        } catch (e: Exception) {
-            // Keep the unreadable file aside so the next save can't overwrite the user's data.
-            file.renameTo(File(dir, "${file.name}.corrupt-${System.currentTimeMillis()}"))
+            (0 until array.length()).map { parse(array.getJSONObject(it)) }.also { failedLoads.remove(file) }
+        } catch (_: Exception) {
+            failedLoads.add(file)
             emptyList()
         }
     }
 
     /** AtomicFile fsyncs before the rename, so a power cut can't leave a truncated file. */
     private fun write(file: File, json: JSONArray) {
+        if (file in failedLoads) return
         val atomic = AtomicFile(file)
         val out = atomic.startWrite()
         try {
@@ -298,13 +327,18 @@ class LocalMetadataStore(private val dir: File) {
     private val overridesFile = File(dir, "local_metadata_overrides.json")
     private val coversDir = File(dir, "covers")
 
-    fun loadAll(): Map<String, LocalMetadataOverride> = try {
-        val json = AtomicFile(overridesFile).openRead().bufferedReader().use { JSONObject(it.readText()) }
-        buildMap {
+    fun loadAll(): Map<String, LocalMetadataOverride> = synchronized(metadataLock) {
+        try { readOverrides() } catch (_: Exception) { emptyMap() }
+    }
+
+    private fun readOverrides(): Map<String, LocalMetadataOverride> {
+        val json = JSONObject(readStoredJson(overridesFile) ?: return emptyMap())
+        return buildMap {
             val keys = json.keys()
             while (keys.hasNext()) {
                 val trackId = keys.next()
-                val value = json.optJSONObject(trackId) ?: continue
+                val value = json.getJSONObject(trackId)
+                require(listOf("title", "artist", "album", "coverPath").all { !value.has(it) || value.opt(it) is String })
                 put(
                     trackId,
                     LocalMetadataOverride(
@@ -316,17 +350,18 @@ class LocalMetadataStore(private val dir: File) {
                 )
             }
         }
-    } catch (_: Exception) {
-        emptyMap()
     }
 
-    fun saveOverride(trackId: String, override: LocalMetadataOverride) {
-        val overrides = loadAll().toMutableMap().apply { put(trackId, override) }
+    fun saveOverride(trackId: String, override: LocalMetadataOverride) = updateOverride(trackId) { override }
+
+    fun updateOverride(trackId: String, update: (LocalMetadataOverride?) -> LocalMetadataOverride) = synchronized(metadataLock) {
+        val overrides = readOverrides().toMutableMap()
+        overrides[trackId] = update(overrides[trackId])
         writeAll(overrides)
     }
 
-    fun clearOverride(trackId: String) {
-        val overrides = loadAll().toMutableMap()
+    fun clearOverride(trackId: String) = synchronized(metadataLock) {
+        val overrides = readOverrides().toMutableMap()
         if (overrides.remove(trackId) != null) writeAll(overrides)
     }
 
@@ -444,6 +479,7 @@ class LocalMetadataStore(private val dir: File) {
     }
 
     private companion object {
+        val metadataLock = Any()
         const val MAX_IMPORTED_COVER_PX = 512
         const val MAX_FALLBACK_COVER_BYTES = 15L * 1024 * 1024
     }
@@ -512,12 +548,12 @@ fun normalizeHexColor(input: String, fallback: String): String {
 data class SavedSession(val track: Track, val positionSec: Double)
 
 class SessionStore(private val file: File) {
+    private var loadFailed = false
     fun load(): SavedSession? {
         return try {
-            val text = AtomicFile(file).openRead().bufferedReader().use { it.readText() }
+            val text = readStoredJson(file) ?: return null
             val json = JSONObject(text)
-            val trackJson = json.optJSONObject("track") ?: return null
-            val track = Track.fromJson(trackJson)
+            val track = storedTrack(json.getJSONObject("track"))
             if (track.id.isBlank() && track.url.isBlank()) return null
             val rawPos = if (json.has("position_secs")) {
                 json.optDouble("position_secs", 0.0)
@@ -525,13 +561,16 @@ class SessionStore(private val file: File) {
                 json.optDouble("positionSec", 0.0)
             }
             val pos = if (rawPos.isFinite()) rawPos.coerceAtLeast(0.0) else 0.0
+            loadFailed = false
             SavedSession(track = track, positionSec = pos)
         } catch (_: Exception) {
+            loadFailed = true
             null
         }
     }
 
     fun save(track: Track, positionSec: Double) {
+        if (loadFailed) return
         val safePos = if (positionSec.isFinite()) positionSec.coerceAtLeast(0.0) else 0.0
         val json = JSONObject()
             .put("track", track.toJson())
@@ -573,8 +612,9 @@ data class UiSettings(
 }
 
 class UiSettingsStore(private val file: File) {
+    private var loadFailed = false
     fun load(): UiSettings = try {
-        val json = AtomicFile(file).openRead().bufferedReader().use { JSONObject(it.readText()) }
+        val json = JSONObject(readStoredJson(file) ?: "{}")
         val defaults = UiSettings()
         UiSettings(
             fontChoice = FontChoice.valueOf(json.optString("fontChoice", defaults.fontChoice.name)),
@@ -587,12 +627,14 @@ class UiSettingsStore(private val file: File) {
             loudnessNorm = json.optBoolean("loudnessNorm", defaults.loudnessNorm),
             radioAutoplay = json.optBoolean("radioAutoplay", defaults.radioAutoplay),
             jamRelayUrl = json.optString("jamRelayUrl", defaults.jamRelayUrl).trim(),
-        )
+        ).also { loadFailed = false }
     } catch (_: Exception) {
+        loadFailed = true
         UiSettings()
     }
 
     fun save(settings: UiSettings) {
+        if (loadFailed) return
         val json = JSONObject()
             .put("fontChoice", settings.fontChoice.name)
             .put("fontScale", settings.fontScale.name)

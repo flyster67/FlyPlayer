@@ -24,7 +24,234 @@ use crate::types::Track;
 #[cfg(unix)]
 type IpcStream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
-type IpcStream = std::fs::File;
+use pipe::{IpcStream, Shutdown};
+#[cfg(unix)]
+#[derive(Clone)]
+struct Shutdown;
+#[cfg(unix)]
+impl Shutdown {
+    fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+    fn signal(&self) {}
+}
+
+#[cfg(windows)]
+mod pipe {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::ptr::{null, null_mut};
+
+    const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
+    const ERROR_IO_PENDING: i32 = 997;
+    const WAIT_TIMEOUT: u32 = 258;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: [u32; 2],
+        event: RawHandle,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(attrs: RawHandle, manual: i32, initial: i32, name: *const u16)
+            -> RawHandle;
+        fn SetEvent(event: RawHandle) -> i32;
+        fn WaitForMultipleObjects(count: u32, handles: *const RawHandle, all: i32, ms: u32) -> u32;
+        fn WaitForSingleObject(handle: RawHandle, ms: u32) -> u32;
+        fn ReadFile(
+            file: RawHandle,
+            data: *mut u8,
+            len: u32,
+            done: *mut u32,
+            op: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            file: RawHandle,
+            data: *const u8,
+            len: u32,
+            done: *mut u32,
+            op: *mut Overlapped,
+        ) -> i32;
+        fn CancelIoEx(file: RawHandle, op: *mut Overlapped) -> i32;
+        fn GetOverlappedResult(
+            file: RawHandle,
+            op: *mut Overlapped,
+            done: *mut u32,
+            wait: i32,
+        ) -> i32;
+    }
+
+    fn event() -> io::Result<OwnedHandle> {
+        let raw = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Shutdown(Arc<OwnedHandle>);
+    impl Shutdown {
+        pub(super) fn new() -> io::Result<Self> {
+            event().map(Arc::new).map(Self)
+        }
+        pub(super) fn signal(&self) {
+            unsafe {
+                SetEvent(self.0.as_raw_handle());
+            }
+        }
+    }
+
+    // Cancellation normally completes immediately. Never hold the caller hostage
+    // if a kernel driver is slow completing a cancelled IRP.
+    pub(super) fn join(worker: JoinHandle<()>) {
+        if unsafe { WaitForSingleObject(worker.as_raw_handle(), IO_TIMEOUT.as_millis() as u32) }
+            == 0
+        {
+            let _ = worker.join();
+        }
+    }
+
+    pub(super) struct IpcStream {
+        file: File,
+        shutdown: Shutdown,
+        deadline: Instant,
+    }
+
+    impl IpcStream {
+        pub(super) fn open(path: &str, shutdown: &Shutdown) -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(path)?;
+            Ok(Self {
+                file,
+                shutdown: shutdown.clone(),
+                deadline: Instant::now() + IO_TIMEOUT,
+            })
+        }
+
+        pub(super) fn begin_frame(&mut self) {
+            self.deadline = Instant::now() + IO_TIMEOUT;
+        }
+
+        // The same deadline covers every partial transfer in this frame. Keep
+        // both the borrowed buffer and OVERLAPPED alive through kernel completion.
+        fn transfer(
+            &self,
+            start: impl FnOnce(RawHandle, *mut Overlapped) -> i32,
+        ) -> io::Result<usize> {
+            let stop = self.shutdown.0.as_raw_handle();
+            if unsafe { WaitForSingleObject(stop, 0) } == 0 {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let done = event()?;
+            let mut op = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: [0; 2],
+                event: done.as_raw_handle(),
+            };
+            let op = std::ptr::addr_of_mut!(op);
+            let file = self.file.as_raw_handle();
+            let mut bytes = 0;
+            if start(file, op) == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_IO_PENDING) {
+                    return Err(error);
+                }
+                let handles = [stop, done.as_raw_handle()];
+                let ms = self
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u32;
+                let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
+                if result != 1 {
+                    let error = match result {
+                        0 => io::ErrorKind::ConnectionAborted.into(),
+                        WAIT_TIMEOUT => io::ErrorKind::TimedOut.into(),
+                        _ => io::Error::last_os_error(),
+                    };
+                    unsafe {
+                        CancelIoEx(file, op);
+                        GetOverlappedResult(file, op, &mut bytes, 1);
+                    }
+                    return Err(error);
+                }
+            }
+            if unsafe { GetOverlappedResult(file, op, &mut bytes, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(bytes as usize)
+        }
+    }
+
+    impl Read for IpcStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.transfer(|file, op| unsafe {
+                ReadFile(file, buf.as_mut_ptr(), buf.len() as u32, null_mut(), op)
+            })
+        }
+    }
+
+    impl Write for IpcStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.transfer(|file, op| unsafe {
+                WriteFile(file, buf.as_ptr(), buf.len() as u32, null_mut(), op)
+            })
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn silent_named_pipe_times_out_and_shutdown_cancels_an_inflight_read() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                access: u32,
+                mode: u32,
+                instances: u32,
+                output: u32,
+                input: u32,
+                timeout: u32,
+                security: RawHandle,
+            ) -> RawHandle;
+        }
+        let path = format!(r"\\.\pipe\flyplayer-discord-test-{}", std::process::id());
+        let wide: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
+        let raw = unsafe { CreateNamedPipeW(wide.as_ptr(), 3, 0, 1, 1024, 1024, 0, null_mut()) };
+        assert_ne!(raw as isize, -1, "{}", io::Error::last_os_error());
+        let _server = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let shutdown = Shutdown::new().unwrap();
+        let mut stream = IpcStream::open(&path, &shutdown).unwrap();
+        assert_eq!(
+            stream.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            stream.deadline = Instant::now() + Duration::from_secs(10);
+            tx.send(()).unwrap();
+            stream.read(&mut [0]).unwrap_err().kind()
+        });
+        rx.recv_timeout(IO_TIMEOUT).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        shutdown.signal();
+        assert_eq!(reader.join().unwrap(), io::ErrorKind::ConnectionAborted);
+    }
+}
 
 pub const STATE_OFF: u8 = 0;
 pub const STATE_WAITING: u8 = 1;
@@ -35,7 +262,6 @@ const MAX_FIELD_BYTES: usize = 128;
 const MAX_URL_BYTES: usize = 512;
 const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_RETAINED_BUF_CAP: usize = 8192;
-#[cfg(any(unix, test))]
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const RETRY_DELAYS: [Duration; 3] = [
@@ -67,6 +293,7 @@ pub struct PlaybackSnapshot {
 pub struct DiscordRpc {
     tx: Option<Sender<Message>>,
     worker: Option<JoinHandle<()>>,
+    shutdown: Option<Shutdown>,
     state: Arc<AtomicU8>,
 }
 
@@ -77,21 +304,50 @@ impl DiscordRpc {
     }
 
     fn start(enabled: bool, client_id: String) -> Self {
-        let state = Arc::new(AtomicU8::new(if enabled { STATE_WAITING } else { STATE_OFF }));
+        let state = Arc::new(AtomicU8::new(if enabled {
+            STATE_WAITING
+        } else {
+            STATE_OFF
+        }));
         if !enabled {
-            return Self { tx: None, worker: None, state };
+            return Self {
+                tx: None,
+                worker: None,
+                shutdown: None,
+                state,
+            };
         }
+        let Ok(shutdown) = Shutdown::new() else {
+            state.store(STATE_OFF, Relaxed);
+            return Self {
+                tx: None,
+                worker: None,
+                shutdown: None,
+                state,
+            };
+        };
+        let signal = shutdown.clone();
         let (tx, rx) = mpsc::channel();
         let worker_state = Arc::clone(&state);
         match thread::Builder::new()
             .name("discord-rpc".into())
             .stack_size(128 * 1024)
-            .spawn(move || run_worker(client_id, rx, worker_state))
+            .spawn(move || run_worker(client_id, rx, worker_state, signal))
         {
-            Ok(worker) => Self { tx: Some(tx), worker: Some(worker), state },
+            Ok(worker) => Self {
+                tx: Some(tx),
+                worker: Some(worker),
+                shutdown: Some(shutdown),
+                state,
+            },
             Err(_) => {
                 state.store(STATE_OFF, Relaxed);
-                Self { tx: None, worker: None, state }
+                Self {
+                    tx: None,
+                    worker: None,
+                    shutdown: None,
+                    state,
+                }
             }
         }
     }
@@ -114,10 +370,16 @@ impl DiscordRpc {
     }
 
     fn close(&mut self) {
+        if let Some(signal) = self.shutdown.take() {
+            signal.signal();
+        }
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Message::Close);
         }
         if let Some(worker) = self.worker.take() {
+            #[cfg(windows)]
+            pipe::join(worker);
+            #[cfg(unix)]
             let _ = worker.join();
         }
         self.state.store(STATE_OFF, Relaxed);
@@ -165,7 +427,7 @@ fn fingerprint(snapshot: &PlaybackSnapshot) -> Fingerprint {
     )
 }
 
-fn run_worker(client_id: String, rx: Receiver<Message>, state: Arc<AtomicU8>) {
+fn run_worker(client_id: String, rx: Receiver<Message>, state: Arc<AtomicU8>, shutdown: Shutdown) {
     let (mut stream, mut latest, mut wake_at): (
         Option<IpcStream>,
         Option<PlaybackSnapshot>,
@@ -179,7 +441,7 @@ fn run_worker(client_id: String, rx: Receiver<Message>, state: Arc<AtomicU8>) {
             wake_at = None;
             if let Some(snapshot) = latest.clone() {
                 if snapshot.playing && stream.is_none() {
-                    match connect(&client_id, &mut buf) {
+                    match connect(&client_id, &mut buf, &shutdown) {
                         Ok(socket) => {
                             stream = Some(socket);
                             state.store(STATE_CONNECTED, Relaxed);
@@ -256,8 +518,8 @@ fn schedule_retry(retry: &mut usize, wake_at: &mut Option<Instant>) {
     *wake_at = Some(Instant::now() + delay);
 }
 
-fn connect(client_id: &str, buf: &mut Vec<u8>) -> io::Result<IpcStream> {
-    let mut stream = connect_socket()?;
+fn connect(client_id: &str, buf: &mut Vec<u8>, shutdown: &Shutdown) -> io::Result<IpcStream> {
+    let mut stream = connect_socket(shutdown)?;
     #[cfg(unix)]
     {
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -265,12 +527,12 @@ fn connect(client_id: &str, buf: &mut Vec<u8>) -> io::Result<IpcStream> {
     }
     let payload = json!({"v": 1, "client_id": client_id}).to_string();
     send_frame(&mut stream, buf, OP_HANDSHAKE, payload.as_bytes())?;
-    let _ = drain_reply(&mut stream, buf);
+    drain_reply(&mut stream, buf)?;
     Ok(stream)
 }
 
 #[cfg(unix)]
-fn connect_socket() -> io::Result<IpcStream> {
+fn connect_socket(_: &Shutdown) -> io::Result<IpcStream> {
     for index in 0..=9 {
         for path in candidate_paths(index) {
             if let Ok(stream) = UnixStream::connect(&path) {
@@ -282,10 +544,10 @@ fn connect_socket() -> io::Result<IpcStream> {
 }
 
 #[cfg(windows)]
-fn connect_socket() -> io::Result<IpcStream> {
+fn connect_socket(shutdown: &Shutdown) -> io::Result<IpcStream> {
     for slot in 0..10 {
         let path = format!(r"\\.\pipe\discord-ipc-{slot}");
-        if let Ok(stream) = std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+        if let Ok(stream) = IpcStream::open(&path, shutdown) {
             return Ok(stream);
         }
     }
@@ -324,6 +586,8 @@ fn send_frame(
     buf.extend_from_slice(&opcode.to_le_bytes());
     buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     buf.extend_from_slice(payload);
+    #[cfg(windows)]
+    stream.begin_frame();
     stream.write_all(buf)
 }
 
@@ -344,6 +608,8 @@ fn read_frame(stream: &mut IpcStream, buf: &mut Vec<u8>) -> io::Result<u32> {
 
 /// Always consumes one reply frame without growing `buf`; answers PING with PONG.
 fn drain_reply(stream: &mut IpcStream, buf: &mut Vec<u8>) -> io::Result<()> {
+    #[cfg(windows)]
+    stream.begin_frame();
     let mut header = [0u8; 8];
     stream.read_exact(&mut header)?;
     let opcode = u32::from_le_bytes(header[0..4].try_into().expect("opcode"));
@@ -398,7 +664,7 @@ fn send_presence(
     })
     .to_string();
     send_frame(stream, buf, OP_FRAME, payload.as_bytes())?;
-    let _ = drain_reply(stream, buf);
+    drain_reply(stream, buf)?;
     *sent = Some(SentPresence {
         fingerprint: new_fingerprint,
         start,
@@ -414,9 +680,7 @@ fn send_close(stream: &mut IpcStream, buf: &mut Vec<u8>) {
         "nonce": fresh_nonce(),
     })
     .to_string();
-    if send_frame(stream, buf, OP_FRAME, payload.as_bytes()).is_ok() {
-        let _ = drain_reply(stream, buf);
-    }
+    let _ = send_frame(stream, buf, OP_FRAME, payload.as_bytes());
     let _ = send_frame(stream, buf, OP_CLOSE, &[]);
 }
 
@@ -602,6 +866,21 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn shutdown_does_not_consume_or_wait_for_an_ack() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        server.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut buf = Vec::new();
+        send_frame(&mut server, &mut buf, OP_FRAME, b"ack").unwrap();
+        send_close(&mut client, &mut buf);
+        assert_eq!(read_frame(&mut server, &mut buf).unwrap(), OP_FRAME);
+        assert_eq!(read_frame(&mut server, &mut buf).unwrap(), OP_CLOSE);
+        assert_eq!(read_frame(&mut client, &mut buf).unwrap(), OP_FRAME);
+        assert_eq!(buf, b"ack");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn frame_header_is_little_endian_and_roundtrips() {
         let (mut writer, mut reader) = UnixStream::pair().unwrap();
         writer.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -757,7 +1036,12 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            run_worker(String::new(), rx, Arc::new(AtomicU8::new(STATE_WAITING)));
+            run_worker(
+                String::new(),
+                rx,
+                Arc::new(AtomicU8::new(STATE_WAITING)),
+                Shutdown::new().unwrap(),
+            );
             done_tx.send(()).unwrap();
         });
         let mut idle = snapshot(None, true);

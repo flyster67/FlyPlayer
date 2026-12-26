@@ -198,7 +198,7 @@ mod imp {
     use std::fs::{self, Permissions};
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -314,8 +314,35 @@ mod imp {
         }
     }
 
+    struct SocketPath {
+        path: PathBuf,
+        identity: (u64, u64),
+    }
+
+    impl SocketPath {
+        fn identity(path: &Path) -> io::Result<(u64, u64)> {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::other("Remote endpoint is not a socket"));
+            }
+            Ok((meta.dev(), meta.ino()))
+        }
+
+        fn unlink_if_same(path: &Path, identity: (u64, u64)) {
+            if Self::identity(path).ok() == Some(identity) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    impl Drop for SocketPath {
+        fn drop(&mut self) {
+            Self::unlink_if_same(&self.path, self.identity);
+        }
+    }
+
     pub struct RemoteServer {
-        path: Option<PathBuf>,
+        path: Option<SocketPath>,
         shutdown: Arc<AtomicBool>,
         wake: Option<Arc<WakePipe>>,
         worker: Option<JoinHandle<()>>,
@@ -346,25 +373,30 @@ mod imp {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            if path.exists() {
-                // Keep a live instance's socket intact; only unlink stale sockets.
-                if let Ok(live) = UnixStream::connect(&path) {
-                    drop(live);
-                    return noop();
-                }
-                let _ = fs::remove_file(&path);
+            match SocketPath::identity(&path) {
+                Ok(identity) => match UnixStream::connect(&path) {
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                        SocketPath::unlink_if_same(&path, identity);
+                    }
+                    _ => return noop(),
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return noop(),
             }
 
             let Ok(listener) = UnixListener::bind(&path) else {
                 return noop();
             };
-            let _ = fs::set_permissions(&path, Permissions::from_mode(0o600));
-            if listener.set_nonblocking(true).is_err() {
-                let _ = fs::remove_file(&path);
+            let Ok(identity) = SocketPath::identity(&path) else {
+                return noop();
+            };
+            let path = SocketPath { path, identity };
+            if fs::set_permissions(&path.path, Permissions::from_mode(0o600)).is_err()
+                || listener.set_nonblocking(true).is_err()
+            {
                 return noop();
             }
             let Ok(wake) = WakePipe::new().map(Arc::new) else {
-                let _ = fs::remove_file(&path);
                 return noop();
             };
 
@@ -428,10 +460,7 @@ mod imp {
                     wake: Some(wake),
                     worker: Some(worker),
                 },
-                Err(_) => {
-                    let _ = fs::remove_file(&path);
-                    noop()
-                }
+                Err(_) => noop(),
             }
         }
 
@@ -444,9 +473,7 @@ mod imp {
                 let _ = worker.join();
             }
             self.wake = None;
-            if let Some(path) = self.path.take() {
-                let _ = fs::remove_file(&path);
-            }
+            self.path = None;
         }
     }
 
@@ -827,6 +854,40 @@ mod tests {
         server.shutdown();
         assert!(!sock_path.exists(), "socket must be removed on shutdown");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_and_shutdown_preserve_foreign_endpoints() {
+        use std::fs;
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let dir =
+            std::env::temp_dir().join(format!("flyplayer_remote_foreign_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flyplayer.sock");
+        let start = || {
+            RemoteServer::start_at(
+                path.clone(),
+                Arc::new(Mutex::new(RemoteStatus::default())),
+                |_| {},
+            )
+        };
+        fs::write(&path, "keep").unwrap();
+        drop(start());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(&path).unwrap();
+        let other = dir.join("other.sock");
+        drop(UnixListener::bind(&other).unwrap());
+        symlink(&other, &path).unwrap();
+        drop(start());
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+        let server = start();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&other, &path).unwrap();
+        drop(server);
+        assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]

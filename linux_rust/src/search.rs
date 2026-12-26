@@ -76,6 +76,9 @@ type ContinuationStore = Arc<Mutex<Vec<ContinuationEntry>>>;
 
 /// Canonical form used for in-memory search page cache keys.
 pub fn normalize_cache_query(query: &str) -> String {
+    if is_http_url(query) {
+        return query.trim().to_owned();
+    }
     query
         .split_whitespace()
         .map(|part| part.to_ascii_lowercase())
@@ -800,7 +803,12 @@ fn kill_child(slot: &Arc<Mutex<Option<Child>>>) {
 
 fn is_http_url(query: &str) -> bool {
     let trimmed = query.trim();
-    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+    trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
 }
 
 fn build_search_target(query: &str, source: SourceMode, end: usize) -> String {
@@ -4550,6 +4558,16 @@ mod tests {
         );
         assert_eq!(normalize_cache_query("ÄÖÜ ABC"), "ÄÖÜ abc");
         assert_eq!(normalize_cache_query("   "), "");
+        let url = "HTTPS://example.test/AbC?v=XyZ";
+        assert_eq!(normalize_cache_query(&format!("  {url}  ")), url);
+        assert_ne!(
+            normalize_cache_query(url),
+            normalize_cache_query(&url.to_lowercase())
+        );
+        assert_ne!(
+            normalize_cache_query("https://x/A"),
+            normalize_cache_query("https://x/a")
+        );
     }
 
     #[test]

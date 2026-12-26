@@ -667,7 +667,12 @@ impl PrewarmManager {
                 if gen_ref.load(Ordering::SeqCst) != gen {
                     return;
                 }
-                let res = crate::search::resolve_stream_cancellable(&track.url, &pid_ref);
+                let res = crate::search::resolve_stream_with_generation(
+                    0,
+                    &track.url,
+                    &pid_ref,
+                    Some((&gen_ref, gen)),
+                );
                 if gen_ref.load(Ordering::SeqCst) == gen {
                     if let Ok(resolved) = res {
                         on_resolved(track, resolved);

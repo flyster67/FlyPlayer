@@ -11,7 +11,7 @@ ICONDIR = $(PREFIX)/share/icons/hicolor/256x256/apps
 all: $(TARGET)
 	ln -sf $(TARGET) flyplayer-linux
 
-$(TARGET):
+$(TARGET): FORCE
 	$(CARGO) build --release --manifest-path $(RUST_DIR)/Cargo.toml
 	cp -f $(RUST_BIN) $(TARGET)
 
@@ -36,4 +36,6 @@ test: $(TARGET)
 	$(CARGO) test --manifest-path $(RUST_DIR)/Cargo.toml
 	python3 ../measure_runs.py $(CURDIR)/$(TARGET)
 
-.PHONY: all clean install uninstall test
+FORCE:
+
+.PHONY: FORCE all clean install uninstall test

@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::local_tags;
 use crate::types::hide_window;
@@ -12,6 +13,7 @@ use crate::types::hide_window;
 const LOCKED_FILE_ERROR: &str =
     "Cannot edit tags while file is playing or locked. Stop playback and try again.";
 const OGG_COVER_ERROR: &str = "Embedded cover art is not supported for .ogg/.opus files; save text tags without a cover image.";
+const MP4_COVER_ERROR: &str = "Cannot safely replace .mp4 cover art without losing other streams. Save text tags without a cover image.";
 const STDERR_CAP: u64 = 4096;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,7 +50,7 @@ pub fn read_editable_tags(path: &Path) -> EditableTags {
 }
 
 /// Keeps output beside the input and preserves its extension for muxer selection.
-pub fn temp_tag_path(path: &Path) -> Result<PathBuf, String> {
+fn temp_tag_path(path: &Path, sequence: u64) -> Result<PathBuf, String> {
     let stem = path
         .file_stem()
         .filter(|stem| !stem.is_empty())
@@ -59,9 +61,31 @@ pub fn temp_tag_path(path: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "Cannot create tag output: input path has no extension".to_string())?;
     let mut name = OsString::from(".");
     name.push(stem);
-    name.push(".tagtmp.");
+    name.push(format!(".tagtmp.{}.{sequence}.", std::process::id()));
     name.push(ext);
     Ok(path.with_file_name(name))
+}
+
+fn reserve_tag_output(path: &Path, sequence: &AtomicU64) -> Result<PathBuf, String> {
+    loop {
+        let tmp = temp_tag_path(path, sequence.fetch_add(1, Ordering::Relaxed))?;
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(_) => return Ok(tmp),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(tag_io_error("Cannot reserve tag output", err)),
+        }
+    }
+}
+
+fn check_cover_support(path: &Path, cover: Option<&Path>) -> Result<(), String> {
+    if cover.is_some() {
+        match tag_extension(path).as_deref() {
+            Some("mp4") => return Err(MP4_COVER_ERROR.into()),
+            Some("ogg" | "opus") => return Err(OGG_COVER_ERROR.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn path_arg(path: &Path) -> Result<String, String> {
@@ -120,9 +144,7 @@ pub fn build_ffmpeg_tag_args(
     let ext = tag_extension(input).ok_or_else(|| {
         "Unsupported audio extension. Use .mp3, .flac, .m4a, .mp4, .ogg, or .opus.".to_string()
     })?;
-    if matches!(ext.as_str(), "ogg" | "opus") && cover_image_path.is_some() {
-        return Err(OGG_COVER_ERROR.into());
-    }
+    check_cover_support(input, cover_image_path)?;
     if let Some(cover) = cover_image_path {
         validate_cover(cover)?;
     }
@@ -218,14 +240,16 @@ pub fn write_local_metadata_with_bin(
     album: &str,
     cover_image_path: Option<&Path>,
 ) -> Result<(), String> {
-    let tmp_path = temp_tag_path(path)?;
+    static NEXT_OUTPUT: AtomicU64 = AtomicU64::new(0);
+    check_cover_support(path, cover_image_path)?;
+    if !path.is_file() {
+        return Err(format!(
+            "Cannot edit tags: '{}' is missing or is not a regular file",
+            path.display()
+        ));
+    }
+    let tmp_path = reserve_tag_output(path, &NEXT_OUTPUT)?;
     let result = (|| {
-        if !path.is_file() {
-            return Err(format!(
-                "Cannot edit tags: '{}' is missing or is not a regular file",
-                path.display()
-            ));
-        }
         let args = build_ffmpeg_tag_args(path, &tmp_path, title, artist, album, cover_image_path)?;
         // Do not truncate the input or hold the probe handle during replacement.
         drop(
@@ -234,12 +258,6 @@ pub fn write_local_metadata_with_bin(
                 .open(path)
                 .map_err(|err| tag_io_error("Cannot open audio file for writing", err))?,
         );
-        match fs::remove_file(&tmp_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(tag_io_error("Cannot remove previous tag output", err)),
-        }
-
         let mut cmd = Command::new(ffmpeg_bin);
         hide_window(&mut cmd);
         let mut child = cmd
@@ -317,7 +335,6 @@ pub fn write_local_metadata_with_bin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -332,6 +349,15 @@ mod tests {
             ));
             fs::create_dir(&path).unwrap();
             Self(path)
+        }
+
+        #[cfg(unix)]
+        fn assert_no_temp(&self) {
+            assert!(!fs::read_dir(&self.0).unwrap().any(|item| item
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tagtmp.")));
         }
 
         fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
@@ -379,13 +405,108 @@ mod tests {
             ("music/演奏者.opus", "music/.演奏者.tagtmp.opus"),
         ] {
             assert_eq!(
-                temp_tag_path(Path::new(input)).unwrap(),
-                Path::new(expected)
+                temp_tag_path(Path::new(input), 0).unwrap(),
+                Path::new(
+                    &expected.replace(".tagtmp.", &format!(".tagtmp.{}.0.", std::process::id()))
+                )
             );
         }
         for input in ["", "/", "foo", "foo."] {
-            assert!(temp_tag_path(Path::new(input)).is_err());
+            assert!(temp_tag_path(Path::new(input), 0).is_err());
         }
+    }
+
+    #[test]
+    fn reservation_skips_existing_files_and_other_operations() {
+        let fixture = Fixture::new();
+        let path = fixture.file("song.mp3", b"original");
+        let counter = AtomicU64::new(0);
+        let collision = temp_tag_path(&path, 0).unwrap();
+        fs::write(&collision, b"unrelated").unwrap();
+        let first = reserve_tag_output(&path, &counter).unwrap();
+        let second = reserve_tag_output(&path, &counter).unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_file() && second.is_file());
+        assert_eq!(fs::read(collision).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn mp4_cover_rejected_before_any_file_access() {
+        let input = Path::new("missing.MP4");
+        let cover = Some(Path::new("missing.png"));
+        assert_eq!(
+            write_local_metadata(input, "", "", "", cover).unwrap_err(),
+            MP4_COVER_ERROR
+        );
+        assert_eq!(
+            build_ffmpeg_tag_args(input, input, "", "", "", cover).unwrap_err(),
+            MP4_COVER_ERROR
+        );
+    }
+
+    #[test]
+    fn mp4_cover_rejection_preserves_audio_video_and_subtitles() {
+        if ["ffmpeg", "ffprobe"]
+            .iter()
+            .any(|bin| Command::new(bin).arg("-version").output().is_err())
+        {
+            return;
+        }
+        let fixture = Fixture::new();
+        let subtitle = fixture.file("caption.srt", b"1\n00:00:00,000 --> 00:00:00,100\nHello\n");
+        let input = fixture.0.join("movie.mp4");
+        let output = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=16x16:duration=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=d=0.1",
+                "-i",
+            ])
+            .arg(subtitle)
+            .args([
+                "-map", "0:v", "-map", "1:a", "-map", "2:s", "-c:v", "mpeg4", "-c:a", "aac",
+                "-c:s", "mov_text",
+            ])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let original = fs::read(&input).unwrap();
+        let cover = fixture.file("cover.png", b"image");
+        assert_eq!(
+            write_local_metadata(&input, "", "", "", Some(&cover)).unwrap_err(),
+            MP4_COVER_ERROR
+        );
+        assert_eq!(fs::read(&input).unwrap(), original);
+        let streams = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(input)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&streams.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["video", "audio", "subtitle"]
+        );
     }
 
     #[test]
@@ -402,7 +523,7 @@ mod tests {
             ("opus", strings(&["-map", "0:a", "-c:a", "copy"])),
         ] {
             let input = PathBuf::from(format!("Artist - Song.{ext}"));
-            let output = temp_tag_path(&input).unwrap();
+            let output = temp_tag_path(&input, 0).unwrap();
             let args =
                 build_ffmpeg_tag_args(&input, &output, "Title ' 🎵", "Artist=Name", "", None)
                     .unwrap();
@@ -425,9 +546,9 @@ mod tests {
     fn cover_args_replace_art_and_copy_audio_for_supported_containers() {
         let fixture = Fixture::new();
         let cover = fixture.file("Album cover.PNG", b"image");
-        for ext in ["mp3", "flac", "m4a", "mp4"] {
+        for ext in ["mp3", "flac", "m4a"] {
             let input = PathBuf::from(format!("song.{ext}"));
-            let output = temp_tag_path(&input).unwrap();
+            let output = temp_tag_path(&input, 0).unwrap();
             let args =
                 build_ffmpeg_tag_args(&input, &output, "Title", "Artist", "Album", Some(&cover))
                     .unwrap();
@@ -488,7 +609,7 @@ mod tests {
                 assert_eq!(
                     build_ffmpeg_tag_args(
                         &input,
-                        &temp_tag_path(&input).unwrap(),
+                        &temp_tag_path(&input, 0).unwrap(),
                         "",
                         "",
                         "",
@@ -570,7 +691,7 @@ mod tests {
             let input = fixture.file(&format!("song.{ext}"), b"original audio");
             assert!(build_ffmpeg_tag_args(
                 &input,
-                &temp_tag_path(&input).unwrap(),
+                &temp_tag_path(&input, 0).unwrap(),
                 "",
                 "",
                 "",
@@ -632,7 +753,7 @@ mod tests {
     fn missing_binary_cleans_temp_and_preserves_original() {
         let fixture = Fixture::new();
         let input = fixture.file("song.mp3", b"original audio");
-        let tmp = temp_tag_path(&input).unwrap();
+        let tmp = temp_tag_path(&input, 0).unwrap();
         fs::write(&tmp, b"stale output").unwrap();
         let missing_bin = fixture.0.join("missing-ffmpeg");
         let error = write_local_metadata_with_bin(
@@ -646,7 +767,8 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("ffmpeg not found"), "{error}");
         assert!(error.contains("Install ffmpeg"));
-        assert!(!tmp.exists());
+        assert_eq!(fs::read(&tmp).unwrap(), b"stale output");
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
         assert_eq!(fs::read(&input).unwrap(), b"original audio");
     }
 
@@ -693,7 +815,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&input).unwrap(), b"updated audio");
-        assert!(!temp_tag_path(&input).unwrap().exists());
+        fixture.assert_no_temp();
     }
 
     #[test]
@@ -706,7 +828,7 @@ mod tests {
         ] {
             let fixture = Fixture::new();
             let input = fixture.file("song.flac", b"original audio");
-            let tmp = temp_tag_path(&input).unwrap();
+            let tmp = temp_tag_path(&input, 0).unwrap();
             // A successful child that writes nothing must not promote stale output.
             fs::write(&tmp, b"stale output").unwrap();
             let bin = fake_ffmpeg(&fixture, body);
@@ -714,7 +836,8 @@ mod tests {
                 write_local_metadata_with_bin(bin.to_str().unwrap(), &input, "", "", "", None)
                     .unwrap_err();
             assert!(error.contains("ffmpeg"), "{error}");
-            assert!(!tmp.exists());
+            assert_eq!(fs::read(&tmp).unwrap(), b"stale output");
+            assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 3);
             assert_eq!(fs::read(&input).unwrap(), b"original audio");
         }
     }
@@ -737,7 +860,7 @@ mod tests {
                 write_local_metadata_with_bin(bin.to_str().unwrap(), &input, "", "", "", None)
                     .unwrap_err();
             assert_eq!(error, LOCKED_FILE_ERROR);
-            assert!(!temp_tag_path(&input).unwrap().exists());
+            fixture.assert_no_temp();
             assert_eq!(fs::read(&input).unwrap(), b"original audio");
         }
     }
@@ -776,7 +899,7 @@ mod tests {
         let error = write_local_metadata_with_bin(bin.to_str().unwrap(), &input, "", "", "", None)
             .unwrap_err();
         assert!(error.contains("Cannot replace audio file"), "{error}");
-        assert!(!temp_tag_path(&input).unwrap().exists());
+        fixture.assert_no_temp();
         assert_eq!(
             fs::read(fixture.0.join("song.mp4.backup")).unwrap(),
             b"original audio"

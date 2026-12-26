@@ -217,10 +217,10 @@ class ParityV160UnitTest {
 
     @Test
     fun innertubeClientOrderAndSoundCloudDiskCache() {
-        assertEquals(listOf(0, 1, 2), Online.ytPlayerClientOrder(0))
-        assertEquals(listOf(1, 2, 0), Online.ytPlayerClientOrder(1))
-        assertEquals(listOf(2, 0, 1), Online.ytPlayerClientOrder(2))
-        assertEquals(listOf(0, 1, 2), Online.ytPlayerClientOrder(99))
+        assertEquals(listOf(0, 1, 2, 3), Online.ytPlayerClientOrder(0))
+        assertEquals(listOf(1, 2, 3, 0), Online.ytPlayerClientOrder(1))
+        assertEquals(listOf(2, 3, 0, 1), Online.ytPlayerClientOrder(2))
+        assertEquals(listOf(0, 1, 2, 3), Online.ytPlayerClientOrder(99))
 
         Online.setLastWorkingYtClientIndex(2)
         val ordered = Online.innertubePlayerClientsOrdered()

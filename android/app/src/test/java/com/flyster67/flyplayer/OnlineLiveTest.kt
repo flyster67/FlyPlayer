@@ -28,15 +28,15 @@ class OnlineLiveTest {
         assertTrue(hits.isNotEmpty())
         // SoundCloud Go+ tracks are subscriber-only: the app skips them, so does this check.
         val resolved = hits.take(5).firstNotNullOf { hit ->
-            runCatching { Online.resolve(hit.toMediaItem()) }
+            runCatching { Online.resolveStream(hit.url) }
                 .onFailure { println("$source: skip ${hit.title}: ${it.message}") }
                 .getOrNull()
         }
-        val uri = resolved.localConfiguration!!.uri
-        println("$source: stream ${resolved.localConfiguration!!.mimeType} ${uri.host}")
+        val uri = android.net.Uri.parse(resolved.url)
+        println("$source: stream ${resolved.mimeType} ${uri.host}")
         val http = ResolvingDataSource.Factory(
             DefaultHttpDataSource.Factory().setUserAgent(Online.WEB_USER_AGENT).setAllowCrossProtocolRedirects(true),
-            com.flyster67.flyplayer.data.YouTubeRequests,
+            com.flyster67.flyplayer.data.YouTubeRequests(resolved),
         ).createDataSource()
         http.open(DataSpec.Builder().setUri(uri).setLength(4096).build())
         val buffer = ByteArray(4096)

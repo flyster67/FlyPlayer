@@ -176,7 +176,13 @@ jobs:
           FLYPLAYER_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           FLYPLAYER_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+          if [[ "$GITHUB_REF" == refs/tags/v* || -n "$ANDROID_KEYSTORE_BASE64$FLYPLAYER_KEYSTORE_PASSWORD$FLYPLAYER_KEY_ALIAS$FLYPLAYER_KEY_PASSWORD" ]]; then
+            for name in ANDROID_KEYSTORE_BASE64 FLYPLAYER_KEYSTORE_PASSWORD FLYPLAYER_KEY_ALIAS FLYPLAYER_KEY_PASSWORD; do
+              if [[ ! "${!name}" =~ [^[:space:]] ]]; then
+                echo "::error::Incomplete Android release signing configuration ($name is empty). Configure all four Android signing secrets."
+                exit 1
+              fi
+            done
             FLYPLAYER_KEYSTORE="${RUNNER_TEMP}/flyplayer-release.jks"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$FLYPLAYER_KEYSTORE"
           else
@@ -198,6 +204,20 @@ jobs:
 
       - name: Test and build Android release
         run: cd android && chmod +x gradlew && ./gradlew --max-workers=4 testDebugUnitTest assembleRelease lintDebug -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2/ --no-daemon
+
+      - name: Check tagged APK against the configured signing certificate
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          expected=$(keytool -exportcert -keystore "$FLYPLAYER_KEYSTORE" -storepass:env FLYPLAYER_KEYSTORE_PASSWORD \
+            -alias "$FLYPLAYER_KEY_ALIAS" | sha256sum | cut -d' ' -f1)
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          actual=$("$signer" verify --print-certs android/app/build/outputs/apk/release/app-release.apk | \
+            awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+          if [[ -z "$actual" || "$actual" != "$expected" ]]; then
+            echo "::error::Tagged APK does not match the configured Android release certificate."
+            exit 1
+          fi
 
       - name: Package Android release
         run: cp android/app/build/outputs/apk/release/app-release.apk FlyPlayer-android.apk

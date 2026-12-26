@@ -87,6 +87,7 @@ pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, S
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(input)
         .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])
+        .args(["-f", "mp3"])
         .arg(&part_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -237,7 +238,7 @@ mod tests {
         let script = dir.join("fake-ffmpeg");
         fs::write(
             &script,
-            "#!/bin/sh\nfor out in \"$@\"; do :; done\nhead -c 131072 /dev/zero | tr '\\0' e >&2\nprintf ok > \"$out\"\n",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 3 ]; do shift; done\n[ \"$1 $2\" = \"-f mp3\" ] || exit 42\nout=$3\nhead -c 131072 /dev/zero | tr '\\0' e >&2\nprintf ok > \"$out\"\n",
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();

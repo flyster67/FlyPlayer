@@ -296,6 +296,16 @@ fn publish_jam_state(state: &AppState) {
     }
 }
 
+fn sync_paused_guest(audio: &mut AudioEngine, ui: &AppWindow, target: f64) {
+    audio.set_paused(true);
+    if audio.position != target {
+        // seek_absolute also restarts an in-flight PCM load at the host offset.
+        audio.seek_absolute(target);
+    }
+    update_playback_position(ui, audio.position);
+    ui.set_is_playing(false);
+}
+
 fn apply_guest_jam_state(state: &mut AppState, ui: &AppWindow, payload: jam::JamPayload) {
     if state.jam.role() != jam::JamRole::Guest {
         return;
@@ -335,30 +345,26 @@ fn apply_guest_jam_state(state: &mut AppState, ui: &AppWindow, payload: jam::Jam
             ..Default::default()
         };
         play_track(state, ui, track, None);
-        if payload.paused {
-            state.audio.set_paused(true);
-            state.audio.position = target_pos;
-            update_playback_position(ui, target_pos);
-            ui.set_is_playing(false);
-            sync_external_media_state(state);
-        } else if target_pos > 0.5 {
+    }
+    if payload.paused {
+        state.jam_pending_seek = None;
+        state.pending_resume_seek = None;
+        sync_paused_guest(&mut state.audio, ui, target_pos);
+        sync_external_media_state(state);
+    } else if !same_track {
+        if target_pos > 0.5 {
             state.jam_pending_seek = Some(target_pos);
         }
     } else {
-        let currently_playing = state.audio.is_playing || state.audio.autoplay_on_load;
-        if payload.paused && currently_playing {
-            state.audio.set_paused(true);
-            ui.set_is_playing(false);
-            sync_external_media_state(state);
-        } else if !payload.paused && !currently_playing {
+        if !state.audio.is_playing && !state.audio.autoplay_on_load {
             state.audio.set_paused(false);
             ui.set_is_playing(true);
             sync_external_media_state(state);
         }
         if jam::should_nudge_seek(state.audio.position, target_pos) {
+            state.jam_pending_seek = None;
             state.audio.seek_absolute(target_pos);
-            state.audio.position = target_pos;
-            update_playback_position(ui, target_pos);
+            update_playback_position(ui, state.audio.position);
         }
     }
 
@@ -717,7 +723,8 @@ fn ensure_frosted_grain_image(ui: &AppWindow) {
 }
 
 fn preview_seek(ui: &AppWindow, seconds: f32) {
-    let seconds = seconds.clamp(0.0, ui.get_duration_sec().max(0.0));
+    let duration = ui.get_duration_sec();
+    let seconds = if duration > 0.0 { seconds.clamp(0.0, duration) } else { seconds.max(0.0) };
     // Format only when the displayed second changes, not on every pointer move.
     let text = ui.get_position_str();
     let displayed_second = text.split_once(':').and_then(|(minutes, seconds)| {
@@ -827,6 +834,7 @@ fn track_to_item(
     };
     TrackItem {
         id: t.id.as_str().into(),
+        url: t.url.as_str().into(),
         title: t.title.as_str().into(),
         artist: if t.artist.is_empty() {
             "Unknown Artist".into()
@@ -1221,9 +1229,9 @@ fn track_dedupe_key(t: &Track) -> &str {
 
 fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, append: bool) -> usize {
     if !append {
+        state.audio.cancel_gapless();
         state.queue.clear();
         state.track_model.set_vec(Vec::new());
-        state.audio.cancel_gapless();
     }
 
     let mut seen: HashSet<String> = if append {
@@ -1242,6 +1250,9 @@ fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, a
         let key = track_dedupe_key(&t);
         if append && !key.is_empty() && !seen.insert(key.to_string()) {
             continue;
+        }
+        if append && added == 0 {
+            state.audio.cancel_gapless();
         }
         let is_fav = state.storage.is_favorite(&t);
         ensure_track_art(&t, &mut state.art_cache, &state.art);
@@ -1420,7 +1431,7 @@ fn add_track_to_playlist_and_sync(
                 let queue_len = state.queue.len();
                 let current = state.playing_index;
                 state.shuffle.sync_appended(queue_len, current);
-                state.prewarm_triggered_url.clear();
+                refresh_next_track(state);
             }
             refresh_playlist_names(state, ui);
             if state.active_source == SourceMode::Playlists {
@@ -1445,6 +1456,53 @@ fn add_track_to_playlist_and_sync(
             set_status(ui, &format!("Already in '{pl_name}'"), false);
         }
         Ok(AddTrackStatus::InvalidPlaylist) | Err(_) => {}
+    }
+}
+
+// Match the same non-empty IDs or URLs as Storage, independent of row order,
+// playlist filters, and whether the visible model is also the playback queue.
+fn row_matches_track(row: &TrackItem, track: &Track) -> bool {
+    (!track.id.is_empty() && row.id == track.id.as_str())
+        || (!track.url.is_empty() && row.url == track.url.as_str())
+}
+
+fn sync_favorite_rows(model: &impl Model<Data = TrackItem>, track: &Track, favorite: bool) {
+    for (index, mut row) in model.iter().enumerate() {
+        if row.is_favorite != favorite && row_matches_track(&row, track) {
+            row.is_favorite = favorite;
+            model.set_row_data(index, row);
+        }
+    }
+}
+
+fn toggle_and_sync_favorite(state: &mut AppState, ui: &AppWindow, track: &Track) {
+    let favorite = match state.storage.toggle_favorite(track) {
+        Ok(favorite) => favorite,
+        Err(error) => {
+            set_status(ui, &format!("Could not update favorites: {error}"), true);
+            return;
+        }
+    };
+    for model in [&state.track_model, &state.artist_tracks_model, &state.up_next_model] {
+        sync_favorite_rows(model.as_ref(), track, favorite);
+    }
+    for card in state.playlist_cards_model.iter().filter(|card| card.expanded) {
+        sync_favorite_rows(&card.tracks, track, favorite);
+    }
+    if let Some(current) = &state.current_track {
+        ui.set_current_is_fav(state.storage.is_favorite(current));
+    }
+    if state.active_source == SourceMode::Favorites {
+        let query = ui.get_search_query();
+        let q = query.trim();
+        let membership_changed = if favorite {
+            matches_filter(&track.title, q) || matches_filter(&track.artist, q)
+        } else {
+            state.track_model.iter().any(|row| row_matches_track(&row, track))
+        };
+        if membership_changed {
+            refresh_view_for_source(state, ui, q);
+        }
     }
 }
 
@@ -1839,6 +1897,14 @@ fn open_artist_for_track(state: &mut AppState, ui: &AppWindow, track: &Track) {
     );
 }
 
+fn sync_lyrics_position(ui: &AppWindow, lines: &[lyrics::LyricLine], position: f64) {
+    let index = lyrics::active_line_index(lines, position).map_or(-1, |idx| idx as i32);
+    if ui.get_lyrics_active_index() != index {
+        ui.set_lyrics_active_index(index);
+        ui.set_lyrics_scroll_y(-(index as f32 * 38.0 - 120.0).max(0.0));
+    }
+}
+
 fn clear_lyrics_state(state: &mut AppState, ui: &AppWindow) {
     state.lyrics_gen.fetch_add(1, Ordering::SeqCst);
     state.lyrics_lines.clear();
@@ -1914,13 +1980,7 @@ fn fetch_lyrics_for_current(state: &mut AppState, ui: &AppWindow) {
                             s.lyrics_model.set_vec(items);
                             ui.set_lyrics_synced(found.synced);
                             if found.synced {
-                                if let Some(idx) =
-                                    lyrics::active_line_index(&s.lyrics_lines, s.audio.position)
-                                {
-                                    ui.set_lyrics_active_index(idx as i32);
-                                    let scroll = ((idx as f32) * 38.0 - 120.0).max(0.0);
-                                    ui.set_lyrics_scroll_y(-scroll);
-                                }
+                                sync_lyrics_position(&ui, &s.lyrics_lines, s.audio.position);
                             } else {
                                 ui.set_lyrics_status("Unsynced lyrics".into());
                             }
@@ -2638,6 +2698,7 @@ fn main() {
                                 schedule_next_prewarm(&state);
                             }
                             if is_playing
+                                && state.sleep_mode != SleepMode::EndOfTrack
                                 && audio_engine::should_trigger_gapless(pos, state.audio.duration)
                             {
                                 let next_info = cache::peek_next_playback_track(
@@ -2671,21 +2732,12 @@ fn main() {
                                 .mpris
                                 .set_position_us((pos.max(0.0) * 1_000_000.0).round() as i64);
                             if ui.get_show_lyrics_drawer() && state.lyrics_synced {
-                                if let Some(idx) =
-                                    lyrics::active_line_index(&state.lyrics_lines, pos)
-                                {
-                                    let idx_i32 = idx as i32;
-                                    if ui.get_lyrics_active_index() != idx_i32 {
-                                        ui.set_lyrics_active_index(idx_i32);
-                                        let scroll = ((idx as f32) * 38.0 - 120.0).max(0.0);
-                                        ui.set_lyrics_scroll_y(-scroll);
-                                    }
-                                }
+                                sync_lyrics_position(&ui, &state.lyrics_lines, pos);
                             }
                         }
                         AudioUpdate::Duration(dur) => {
                             state.play_tracker.set_duration(dur);
-                            ui.set_duration_sec(dur.max(1.0) as f32);
+                            ui.set_duration_sec(dur.max(0.0) as f32);
                             ui.set_duration_str(format_duration(dur as i32).into());
                             if let Some(track) = state.current_track.as_mut() {
                                 track.duration = dur.max(0.0) as i32;
@@ -3821,23 +3873,7 @@ fn main() {
                 let mut s = rc.borrow_mut();
                 let Ok(i) = usize::try_from(idx) else { return };
                 let Some(track) = s.artist_tracks.get(i).cloned() else { return };
-                let is_fav = s.storage.toggle_favorite(&track).unwrap_or(false);
-                if let Some(mut row) = s.artist_tracks_model.row_data(i) {
-                    row.is_favorite = is_fav;
-                    s.artist_tracks_model.set_row_data(i, row);
-                }
-                if let Some(qi) = s.queue.iter().position(|t| t.identity_eq(&track)) {
-                    if let Some(mut row) = s.track_model.row_data(qi) {
-                        row.is_favorite = is_fav;
-                        s.track_model.set_row_data(qi, row);
-                    }
-                }
-                if s.current_track
-                    .as_ref()
-                    .is_some_and(|cur| cur.identity_eq(&track))
-                {
-                    ui.set_current_is_fav(is_fav);
-                }
+                toggle_and_sync_favorite(&mut s, &ui, &track);
             });
         });
     }
@@ -3884,20 +3920,7 @@ fn main() {
                 let mut s = rc.borrow_mut();
                 let Ok(i) = usize::try_from(idx) else { return };
                 let Some(track) = s.queue.get(i).cloned() else { return };
-                let is_fav = s.storage.toggle_favorite(&track).unwrap_or(false);
-                if let Some(mut row) = s.track_model.row_data(i) {
-                    row.is_favorite = is_fav;
-                    s.track_model.set_row_data(i, row);
-                }
-                if let Some(cur) = &s.current_track {
-                    if cur.identity_eq(&track) {
-                        ui.set_current_is_fav(is_fav);
-                    }
-                }
-                if matches!(s.active_source, SourceMode::Favorites | SourceMode::Playlists) {
-                    let q = ui.get_search_query().to_string();
-                    refresh_view_for_source(&mut s, &ui, &q);
-                }
+                toggle_and_sync_favorite(&mut s, &ui, &track);
             });
         });
     }
@@ -4048,28 +4071,19 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let (Some(pi), Ok(ti)) = (playlist_storage_index(&s, pidx), usize::try_from(tidx))
+                let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
+                    return;
+                };
+                let Some(card) = s.playlist_cards_model.row_data(pi) else { return };
+                let Some(row) = card.tracks.row_data(ti) else { return };
+                let Some(track) = s.storage.playlists().iter()
+                    .find(|pl| pl.id == card.id.as_str())
+                    .and_then(|pl| pl.tracks.iter().find(|t| row_matches_track(&row, t)))
+                    .cloned()
                 else {
                     return;
                 };
-                let q = ui.get_search_query().to_string();
-                let Some(track) = s.storage.playlists().get(pi).and_then(|pl| {
-                    let sort_mode = s
-                        .playlist_sort_modes
-                        .get(&pl.id)
-                        .copied()
-                        .unwrap_or_default();
-                    filtered_playlist_tracks(pl, &q, sort_mode).into_iter().nth(ti)
-                }) else {
-                    return;
-                };
-                let is_fav = s.storage.toggle_favorite(&track).unwrap_or(false);
-                if let Some(cur) = &s.current_track {
-                    if cur.identity_eq(&track) {
-                        ui.set_current_is_fav(is_fav);
-                    }
-                }
-                refresh_playlist_cards(&mut s, &ui, &q);
+                toggle_and_sync_favorite(&mut s, &ui, &track);
             });
         });
     }
@@ -4110,7 +4124,7 @@ fn main() {
                                 let current = s.playing_index;
                                 let queue_len = s.queue.len();
                                 s.shuffle.sync_removed(idx, queue_len, current);
-                                s.prewarm_triggered_url.clear();
+                                refresh_next_track(&mut s);
                                 ui.set_playing_index(current.map(|i| i as i32).unwrap_or(-1));
                             }
                         }
@@ -4150,7 +4164,7 @@ fn main() {
                                 s.playing_index = playing_idx;
                                 let q_len = s.queue.len();
                                 s.shuffle.sync_replaced(q_len, playing_idx);
-                                s.prewarm_triggered_url.clear();
+                                refresh_next_track(&mut s);
                                 ui.set_playing_index(playing_idx.map(|i| i as i32).unwrap_or(-1));
                             }
                         }
@@ -4320,20 +4334,7 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Some(cur) = s.current_track.clone() else { return };
-                let is_fav = s.storage.toggle_favorite(&cur).unwrap_or(false);
-                ui.set_current_is_fav(is_fav);
-                for i in 0..s.queue.len() {
-                    if s.queue[i].identity_eq(&cur) {
-                        if let Some(mut row) = s.track_model.row_data(i) {
-                            row.is_favorite = is_fav;
-                            s.track_model.set_row_data(i, row);
-                        }
-                    }
-                }
-                if matches!(s.active_source, SourceMode::Favorites | SourceMode::Playlists) {
-                    let q = ui.get_search_query().to_string();
-                    refresh_view_for_source(&mut s, &ui, &q);
-                }
+                toggle_and_sync_favorite(&mut s, &ui, &cur);
             });
         });
     }
@@ -4351,6 +4352,7 @@ fn main() {
         let weak = ui.as_weak();
         ui.on_seek_to(move |sec| {
             let Some(ui) = weak.upgrade() else { return };
+            if ui.get_duration_sec() <= 0.0 { return; }
             preview_seek(&ui, sec);
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
@@ -4595,6 +4597,7 @@ fn main() {
                 let current = state.playing_index;
                 let queue_len = state.queue.len();
                 state.shuffle.sync_removed(i, queue_len, current);
+                state.audio.cancel_gapless();
                 state.prewarm_triggered_url.clear();
                 ui.set_playing_index(
                     state
@@ -6347,6 +6350,9 @@ fn main() {
                 let expected_sleep_gen = s.sleep_gen;
                 restore_sleep_fade_volume(&mut s, &ui);
                 s.sleep_mode = mode;
+                if mode == SleepMode::EndOfTrack {
+                    s.audio.cancel_gapless();
+                }
                 if let Some(total_secs) = mode.duration_secs() {
                     let deadline = std::time::Instant::now() + Duration::from_secs(total_secs);
                     s.sleep_deadline = Some(deadline);
@@ -6663,6 +6669,82 @@ mod tests {
     }
 
     #[test]
+    fn unknown_duration_still_shows_elapsed_time() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        update_playback_position(&ui, 125.75);
+        assert_eq!(ui.get_duration_sec(), 0.0);
+        assert_eq!(ui.get_position_sec(), 125.75);
+        assert_eq!(ui.get_position_str(), "2:05");
+    }
+
+    #[test]
+    fn paused_jam_join_seeks_engine_and_preserves_pause() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        let mut audio = AudioEngine::new(|| {}).unwrap();
+        audio.current_url = "https://example.test/stream".into();
+        audio.autoplay_on_load = true;
+        sync_paused_guest(&mut audio, &ui, 42.5);
+        assert_eq!(audio.drain_events(), [AudioUpdate::Position(42.5)]);
+        assert_eq!(ui.get_position_str(), "0:42");
+        assert!(!audio.resolve_file_loaded_autoplay());
+        assert!(audio.paused);
+    }
+
+    #[test]
+    fn seeking_before_first_lyric_clears_highlight_and_scroll() {
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        let lines = lyrics::parse_lrc("[00:05]a\n[00:06]b\n[00:07]c\n[00:08]d\n[00:09]e");
+        sync_lyrics_position(&ui, &lines, 9.0);
+        assert_eq!(ui.get_lyrics_active_index(), 4);
+        assert!(ui.get_lyrics_scroll_y() < 0.0);
+        sync_lyrics_position(&ui, &lines, 4.0);
+        assert_eq!(ui.get_lyrics_active_index(), -1);
+        assert_eq!(ui.get_lyrics_scroll_y(), 0.0);
+    }
+
+    #[test]
+    fn escape_closes_picker_before_parent_artist_view() {
+        use slint::platform::{Key, WindowEvent};
+        init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        ui.show().unwrap();
+        ui.set_show_artist_view(true);
+        ui.set_show_playlist_picker(true);
+        let weak = ui.as_weak();
+        ui.on_close_playlist_picker(move || weak.unwrap().set_show_playlist_picker(false));
+        let weak = ui.as_weak();
+        ui.on_close_artist_view(move || weak.unwrap().set_show_artist_view(false));
+        let escape = || {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+        };
+        escape();
+        assert!(!ui.get_show_playlist_picker());
+        assert!(ui.get_show_artist_view());
+        escape();
+        assert!(!ui.get_show_artist_view());
+    }
+
+    #[test]
+    fn favorites_match_ids_and_urls_across_sorted_and_duplicate_rows() {
+        let track = Track { id: "id".into(), url: "url".into(), ..Default::default() };
+        let row = |id: &str, url: &str| TrackItem {
+            id: id.into(), url: url.into(), title: "Same title".into(), ..Default::default()
+        };
+        let rows = Rc::new(VecModel::from(vec![
+            row("", "url"), row("different", "other"), row("id", ""), row("id", "url"),
+        ]));
+        let card = PlaylistCardItem { tracks: ModelRc::from(rows.clone()), ..Default::default() };
+        sync_favorite_rows(&card.tracks, &track, true);
+        assert_eq!(rows.iter().map(|row| row.is_favorite).collect::<Vec<_>>(), [true, false, true, true]);
+        sync_favorite_rows(rows.as_ref(), &track, false);
+        assert!(card.tracks.iter().all(|row| !row.is_favorite));
+    }
+
+    #[test]
     fn playback_ticks_cannot_overwrite_a_seek_preview() {
         init_test_platform();
         let ui = AppWindow::new().unwrap();
@@ -6776,10 +6858,12 @@ mod tests {
         assert_eq!(releases.get(), 1);
 
         ui.set_maximum(0.0);
+        ui.set_value(17.0);
         press(100.0);
+        assert!(!ui.get_dragging());
         release(100.0);
-        assert_eq!(ui.get_value(), 0.0);
-        assert_eq!(releases.get(), 2);
+        assert_eq!(ui.get_value(), 17.0);
+        assert_eq!(releases.get(), 1);
         clock.set(Duration::from_millis(80));
         slint::platform::update_timers_and_animations();
         assert!(!ui.window().has_active_animations());

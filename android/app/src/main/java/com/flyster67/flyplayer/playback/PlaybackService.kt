@@ -11,6 +11,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -46,7 +47,7 @@ class PlaybackService : MediaSessionService() {
     @OptIn(UnstableApi::class)
     private var currentAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var consecutiveErrors = 0
-    private val retried403MediaIds = mutableSetOf<String>()
+    private var activeAttempt: PlaybackAttempt? = null
     private val prewarmGeneration = AtomicLong(0L)
     private val prewarmExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "stream-prewarmer").apply { isDaemon = true }
@@ -57,16 +58,20 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         Online.initCacheDir(cacheDir)
         loudnessEnabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_LOUDNESS_NORM, false)
-        val http = ResolvingDataSource.Factory(
-            DefaultHttpDataSource.Factory().setUserAgent(Online.WEB_USER_AGENT).setAllowCrossProtocolRedirects(true),
-            YouTubeRequests,
-        )
-        val defaultSources = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http))
+        val defaultSources = DefaultMediaSourceFactory(this)
         // YouTube/SoundCloud items carry the page URL; the stream is looked up only when the song is about to play.
         val sources = object : MediaSource.Factory by defaultSources {
             override fun createMediaSource(mediaItem: MediaItem): MediaSource =
                 if (Online.needsResolving(mediaItem.localConfiguration?.uri)) {
-                    ResolvingMediaSource(mediaItem, defaultSources) { Online.resolve(it) }
+                    ResolvingMediaSource(mediaItem) { stream ->
+                        // Keep headers with this child through cache expiry, eviction and concurrent lookups.
+                        val http = ResolvingDataSource.Factory(
+                            DefaultHttpDataSource.Factory().setUserAgent(Online.WEB_USER_AGENT)
+                                .setAllowCrossProtocolRedirects(true),
+                            YouTubeRequests(stream),
+                        )
+                        DefaultMediaSourceFactory(DefaultDataSource.Factory(this@PlaybackService, http))
+                    }
                 } else {
                     defaultSources.createMediaSource(mediaItem)
                 }
@@ -89,6 +94,13 @@ class PlaybackService : MediaSessionService() {
             .build()
         player.addListener(playerListener(player))
         player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+                if (eventTime.windowIndex !in 0 until eventTime.timeline.windowCount) return
+                val item = eventTime.timeline.getWindow(eventTime.windowIndex, Timeline.Window()).mediaItem
+                val tag = item.localConfiguration?.tag as? StreamTag ?: return
+                if (tag === player.currentMediaItem?.localConfiguration?.tag) tag.attempt.audioAdvanced(tag)
+            }
+
             override fun onAudioSessionIdChanged(eventTime: AnalyticsListener.EventTime, audioSessionId: Int) {
                 currentAudioSessionId = audioSessionId
                 applyLoudnessEnhancer(audioSessionId, loudnessEnabled)
@@ -137,18 +149,18 @@ class PlaybackService : MediaSessionService() {
     private fun playerListener(player: Player) = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
             val currentItem = player.currentMediaItem
-            val mediaKey = currentItem?.mediaId?.ifBlank { null }
-                ?: currentItem?.localConfiguration?.uri?.toString()
-            if (currentItem != null && mediaKey != null && isHttp403(error) && retried403MediaIds.add(mediaKey)) {
-                val pageUrl = currentItem.requestMetadata.mediaUri?.toString()
-                    ?: currentItem.localConfiguration?.uri?.toString()
-                    ?: mediaKey
-                Online.invalidateStream(pageUrl)
-                Online.markPreferFallback(pageUrl)
-                player.seekTo(player.currentMediaItemIndex, C.TIME_UNSET)
-                player.prepare()
-                player.play()
-                return
+            val attempt = (currentItem?.localConfiguration?.tag as? StreamTag)?.attempt
+            if (currentItem != null && attempt != null && isHttp403(error)) {
+                val page = currentItem.requestMetadata.mediaUri ?: currentItem.localConfiguration?.uri
+                if (page != null) Online.invalidateStream(page.toString())
+                if (attempt.reject()) {
+                    val position = player.currentPosition.coerceAtLeast(0L)
+                    val resume = player.playWhenReady
+                    player.seekTo(player.currentMediaItemIndex, position)
+                    player.prepare()
+                    player.playWhenReady = resume
+                    return
+                }
             }
 
             // Skip broken tracks; give up after every item failed once.
@@ -156,14 +168,17 @@ class PlaybackService : MediaSessionService() {
             if (consecutiveErrors < player.mediaItemCount && player.hasNextMediaItem()) {
                 player.seekToNextMediaItem()
                 player.prepare()
-                player.play()
             }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                 consecutiveErrors = 0
-                retried403MediaIds.clear()
+            }
+            val next = (mediaItem?.localConfiguration?.tag as? StreamTag)?.attempt
+            if (next !== activeAttempt || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                activeAttempt?.resetRetries()
+                activeAttempt = next
             }
             scheduleNextPrewarm(player)
         }
@@ -171,7 +186,6 @@ class PlaybackService : MediaSessionService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) {
                 consecutiveErrors = 0
-                player.currentMediaItem?.mediaId?.let { retried403MediaIds.remove(it) }
                 scheduleNextPrewarm(player)
             }
         }
@@ -190,16 +204,16 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun scheduleNextPrewarm(player: Player) {
+        val generation = prewarmGeneration.incrementAndGet()
         val nextIndex = player.nextMediaItemIndex
         if (nextIndex == C.INDEX_UNSET || nextIndex !in 0 until player.mediaItemCount) return
         val nextItem = player.getMediaItemAt(nextIndex)
         val nextUri = nextItem.requestMetadata.mediaUri ?: nextItem.localConfiguration?.uri
         if (!Online.needsResolving(nextUri)) return
         val pageUrl = nextUri.toString()
-        val generation = prewarmGeneration.incrementAndGet()
         prewarmExecutor.execute {
             if (prewarmGeneration.get() == generation) {
-                Online.prewarm(pageUrl)
+                Online.prewarm(pageUrl) { prewarmGeneration.get() == generation }
             }
         }
     }

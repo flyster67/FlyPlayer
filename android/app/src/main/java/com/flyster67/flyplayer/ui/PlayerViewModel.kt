@@ -299,7 +299,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     var jamOpenRequested by mutableStateOf(false)
         private set
     private var applyingRemoteJam = false
-    private var lastRemoteJamUrl: String? = null
+    private val playbackGeneration = AtomicLong()
     private var pendingDeepLinkJamCode: String? = null
 
     fun updateUiSettings(settings: UiSettings) {
@@ -467,13 +467,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val player = controller ?: return
+            playbackGeneration.incrementAndGet()
             activeTrack = findTrack(mediaItem?.mediaId)
             activeTrack?.let { extractYouTubeVideoIdForRadio(it)?.let { vid -> playedYoutubeIds.add(vid) } }
             if (mediaItem?.mediaId != trackedId || reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                 playTracker.onFinished()
                 trackedId = null
             }
-            if (sleepTimerOption == SleepTimerOption.EndOfTrack && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+            if (sleepTimerOption == SleepTimerOption.EndOfTrack &&
+                (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
+            ) {
                 pauseImmediatelyForEndOfTrack(player)
             }
             sync(player)
@@ -690,13 +693,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val source = online
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
             onlineLoading = true
+            val expectedGeneration = playbackGeneration.incrementAndGet()
+            val expectedController = controller
+            val expectedItem = expectedController?.currentMediaItem
             setStatus("Resolving link...")
             searchJob = viewModelScope.launch {
                 try {
                     val track = withContext(Dispatchers.IO) { Online.trackFromUrl(trimmed) }
                     if (searchGeneration == generation) {
                         showResults(null, listOf(track), page = 1)
-                        play(listOf(track), 0)
+                        if (expectedGeneration == playbackGeneration.get() && controller === expectedController &&
+                            expectedController?.currentMediaItem == expectedItem
+                        ) play(listOf(track), 0)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -890,10 +898,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         require(track.isLocal)
         originalTracks(listOf(track))
         withContext(Dispatchers.IO) {
-            val cover = if (coverUri == null) localMetadata.loadAll()[track.id]?.coverPath.orEmpty() else {
-                localMetadata.importCoverImage(getApplication(), track.id, coverUri) ?: error("Unable to read cover image")
+            localMetadata.updateOverride(track.id) { previous ->
+                val cover = if (coverUri == null) previous?.coverPath.orEmpty() else {
+                    localMetadata.importCoverImage(getApplication(), track.id, coverUri) ?: error("Unable to read cover image")
+                }
+                LocalMetadataOverride(title.trim(), artist.trim(), album.trim(), cover)
             }
-            localMetadata.saveOverride(track.id, LocalMetadataOverride(title.trim(), artist.trim(), album.trim(), cover))
         }
         refreshLocalMetadata()
         setStatus("Local metadata saved")
@@ -931,7 +941,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     expectedGeneration = generation,
                     currentGeneration = speculativeGeneration::get,
                     isActive = { isActive },
-                    prewarmOne = Online::prewarmFastOnly,
+                    prewarmOne = { url ->
+                        Online.prewarmFastOnly(url) { isActive && speculativeGeneration.get() == generation }
+                    },
                 )
             }
         }
@@ -947,6 +959,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun play(queue: List<Track>, index: Int, startPositionMs: Long = 0L, autoPlay: Boolean = true) {
         val player = controller ?: return
         val track = queue.getOrNull(index) ?: return
+        playbackGeneration.incrementAndGet()
         cancelRadioFetch()
         playTracker.onPosition(player.currentPosition / 1000.0, player.isPlaying)
         playTracker.onFinished()
@@ -1015,6 +1028,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private fun fetchAndPlayRadio(player: Player) {
         val current = currentTrack() ?: return
         val expectedTrackId = current.id
+        val expectedGeneration = playbackGeneration.get()
         val videoId = extractYouTubeVideoIdForRadio(current) ?: run {
             setStatus("Queue finished.")
             return
@@ -1028,7 +1042,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { Online.fetchRadioTracks(videoId, playedSnapshot) }.getOrDefault(emptyList())
             }
             if (radioGeneration != gen) return@launch
-            if (controller !== player) return@launch
+            if (controller !== player || expectedGeneration != playbackGeneration.get() ||
+                player.currentMediaItem?.mediaId != expectedTrackId
+            ) return@launch
             if (!uiSettings.radioAutoplay ||
                 repeatMode != Player.REPEAT_MODE_OFF ||
                 jamClient.role() == JamRole.Guest ||
@@ -1169,7 +1185,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun leaveJam() {
         jamClient.leave()
-        lastRemoteJamUrl = null
+        playbackGeneration.incrementAndGet()
         jamRole = JamRole.Idle
         jamRoomCode = null
         jamStatus = ""
@@ -1201,6 +1217,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun handleJamEvent(event: JamEvent) {
+        val expectedGeneration = playbackGeneration.get()
         viewModelScope.launch(Dispatchers.Main) {
             when (event) {
                 is JamEvent.Connected -> {
@@ -1218,10 +1235,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     jamRole = JamRole.Idle
                     jamRoomCode = null
                     jamStatus = ""
-                    lastRemoteJamUrl = null
+                    playbackGeneration.incrementAndGet()
                 }
                 is JamEvent.State -> {
-                    if (jamRole == JamRole.Guest) {
+                    if (jamRole == JamRole.Guest && expectedGeneration == playbackGeneration.get()) {
                         applyRemoteJamState(event.payload)
                     }
                 }
@@ -1233,18 +1250,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val player = controller ?: return
         val targetPosSecs = Jam.computeTargetPosition(payload, Jam.nowUnixMs())
         val targetPosMs = (targetPosSecs * 1000.0).toLong().coerceAtLeast(0L)
-        val current = currentTrack()
+        val item = player.currentMediaItem
         applyingRemoteJam = true
         try {
             if (payload.trackUrl.isBlank()) {
-                lastRemoteJamUrl = null
+                playbackGeneration.incrementAndGet()
                 player.pause()
                 jamStatus = "Host paused"
                 return
             }
-            val sameTrack = current?.url == payload.trackUrl || lastRemoteJamUrl == payload.trackUrl
+            val sameTrack = item?.requestMetadata?.mediaUri?.toString() == payload.trackUrl
             if (!sameTrack) {
-                lastRemoteJamUrl = payload.trackUrl
                 val source = payload.source.ifBlank { Track.SOURCE_YOUTUBE }
                 val id = Online.extractYoutubeVideoId(payload.trackUrl) ?: payload.trackUrl
                 val remoteTrack = Track(

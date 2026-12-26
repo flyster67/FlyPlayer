@@ -2,16 +2,13 @@ FlyPlayer for Android - install steps (Samsung Galaxy)
 
 1. Turn off Auto Blocker if it is on:
    Settings > Security and privacy > Auto Blocker > Off
-2. If an older FlyPlayer is installed, you can install over it.
-   Favorites and playlists are kept.
-3. Open My Files and tap FlyPlayer.apk.
+2. Starting with v1.6.4, FlyPlayer uses a new persistent signing key.
+   If Android rejects the update, export playlists and save favorites
+   before uninstalling the old app. Uninstalling clears app data.
+3. Open My Files and tap FlyPlayer-android.apk.
 4. If asked, allow "Install unknown apps" for My Files, then tap Install.
 5. Turn Auto Blocker back on. FlyPlayer keeps working.
 6. Open FlyPlayer. Allow "Music and audio" and "Notifications".
-
-FlyPlayer-backup.apk is the same app, built without size optimizations.
-Install it over FlyPlayer.apk only if search or playback fails or the app
-closes on its own. It is larger and a little slower.
 
 The screenshots folder shows how the app should look.
 

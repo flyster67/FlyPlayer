@@ -3,6 +3,7 @@ import { FluidSlider as FluidSliderBase } from "fluid-slider.slint";
 
 export struct TrackItem {
     id: string,
+    url: string,
     title: string,
     artist: string,
     duration-str: string,
@@ -1098,47 +1099,84 @@ export component AppWindow inherits Window {
     key-handler := FocusScope {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
-                if (root.show-search-suggestions) {
-                    root.dismiss-search-suggestions();
+                // Reverse paint order. The enclosing scope owns keyboard focus for all overlays.
+                if (root.show-sleep-popover) {
+                    root.close-sleep-popover();
+                    key-handler.focus();
+                    return accept;
                 }
-                root.show-spotify-done-modal = false;
-                if (root.show-playlist-picker) {
-                    root.close-playlist-picker();
+                if (root.show-jam-modal) {
+                    root.close-jam-modal();
+                    key-handler.focus();
+                    return accept;
                 }
-                root.show-name-modal = false;
-                if (root.show-share-modal) {
-                    if (root.spotify-porting) {
-                        root.cancel-spotify-port();
-                    } else {
-                        root.close-share-modal();
-                    }
-                }
-                if (root.show-queue-overlay) {
-                    root.close-queue-overlay();
-                }
-                if (root.show-lyrics-drawer) {
-                    root.close-lyrics();
-                }
-                if (root.show-artist-view) {
-                    root.close-artist-view();
-                }
-                root.show-delete-modal = false;
-                if (root.show-tiktok-modal) {
-                    if (root.tiktok-modal-state == 1) {
-                        root.tiktok-cancel-extract();
-                    }
-                    root.show-tiktok-modal = false;
-                }
-                if (root.show-settings-modal) {
-                    root.cancel-settings();
+                if (root.show-tag-editor-modal) {
+                    if (root.tag-editor-saving) { return accept; }
+                    root.close-tag-editor();
+                    key-handler.focus();
+                    return accept;
                 }
                 if (root.show-stats-modal) {
                     root.close-stats-modal();
+                    key-handler.focus();
+                    return accept;
                 }
-                if (root.show-jam-modal) { root.close-jam-modal(); }
-                if (root.show-sleep-popover) { root.close-sleep-popover(); }
-                if (root.show-tag-editor-modal && !root.tag-editor-saving) {
-                    root.close-tag-editor();
+                if (root.show-delete-modal) {
+                    root.show-delete-modal = false;
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-tiktok-modal) {
+                    if (root.tiktok-modal-state == 1) { root.tiktok-cancel-extract(); }
+                    root.show-tiktok-modal = false;
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-settings-modal) {
+                    root.cancel-settings();
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-spotify-done-modal) {
+                    root.show-spotify-done-modal = false;
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-share-modal) {
+                    if (root.spotify-porting) { root.cancel-spotify-port(); }
+                    else { root.close-share-modal(); }
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-name-modal) {
+                    root.show-name-modal = false;
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-playlist-picker) {
+                    root.close-playlist-picker();
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-artist-view) {
+                    root.close-artist-view();
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-lyrics-drawer) {
+                    root.close-lyrics();
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-queue-overlay) {
+                    root.close-queue-overlay();
+                    key-handler.focus();
+                    return accept;
+                }
+                if (root.show-search-suggestions) {
+                    root.dismiss-search-suggestions();
+                    key-handler.focus();
+                    return accept;
                 }
                 key-handler.focus();
                 return accept;
