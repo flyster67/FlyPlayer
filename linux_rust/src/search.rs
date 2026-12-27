@@ -49,6 +49,7 @@ pub struct ResolvedStream {
     pub duration_secs: Option<u64>,
     pub container_fmt: Option<String>,
     pub client_idx: Option<u8>,
+    pub is_live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2380,7 +2381,7 @@ pub fn extract_soundcloud_client_id(js: &str) -> Option<String> {
     None
 }
 
-/// Selects the best SoundCloud transcoding (preferring progressive audio/mpeg over HLS).
+/// Selects the best SoundCloud transcoding (full tracks first, then progressive audio/mpeg).
 /// Returns `(transcoding_url, container_fmt, duration_secs)`.
 pub fn select_soundcloud_transcoding(
     track_json: &Value,
@@ -2406,14 +2407,14 @@ pub fn select_soundcloud_transcoding(
                 .pointer("/format/mime_type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let is_snipped = t.get("snipped").and_then(Value::as_bool).unwrap_or(false);
+            let is_snipped = url.contains("/preview/") || t.get("snipped").and_then(Value::as_bool).unwrap_or(false);
             let is_mpeg = mime.to_ascii_lowercase().contains("audio/mpeg");
             let container_fmt = if is_hls {
                 None
             } else {
                 infer_container_fmt(mime, url)
             };
-            Some(((is_progressive, !is_snipped, is_mpeg), url, container_fmt))
+            Some(((!is_snipped, is_progressive, is_mpeg), url, container_fmt))
         })
         .max_by_key(|(rank, _, _)| *rank)?;
     let duration_secs = track_json
@@ -3233,6 +3234,7 @@ pub fn try_resolve_soundcloud_direct(
                 duration_secs,
                 container_fmt,
                 client_idx: None,
+                is_live: false,
             });
         }
         None
@@ -3315,6 +3317,9 @@ pub fn parse_innertube_player_stream(bytes: &[u8], user_agent: &str) -> Option<R
         duration_secs,
         container_fmt: infer_container_fmt(mime, url),
         client_idx: None,
+        is_live: value.pointer("/videoDetails/isLive").and_then(Value::as_bool) == Some(true)
+            || value.pointer("/microformat/playerMicroformatRenderer/liveBroadcastDetails/isLiveNow")
+                .and_then(Value::as_bool) == Some(true),
     })
 }
 
@@ -3414,7 +3419,11 @@ pub fn try_resolve_youtube_innertube(
 
 pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
     let fields: Vec<_> = line.split('\t').map(str::trim).collect();
-    let (duration, headers, referer, ext, url) = match fields.as_slice() {
+    let (is_live, fields) = match fields.as_slice() {
+        [live, rest @ ..] if rest.len() == 5 => (live.eq_ignore_ascii_case("true"), rest),
+        fields => (false, fields),
+    };
+    let (duration, headers, referer, ext, url) = match fields {
         [duration, headers, url] => (*duration, *headers, None, "", *url),
         [duration, headers, referer, url] => {
             (*duration, *headers, stream_header_value(referer), "", *url)
@@ -3454,6 +3463,7 @@ pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
             .map(|d| d.round() as u64),
         container_fmt: infer_container_fmt(ext, url),
         client_idx: None,
+        is_live,
     })
 }
 
@@ -3479,9 +3489,31 @@ fn select_alternate(original: &Track, tracks: Vec<Track>) -> Option<String> {
         artist: original.artist.clone(),
         duration_ms: original.duration.max(0) as u64 * 1000,
     };
+    let artist = target.artist.trim().to_lowercase();
+    let words = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let artist = words(artist.trim_end_matches(" - topic"));
+    let title = target.title.trim().to_lowercase();
+    let artist_phrase = format!(" {artist} ");
+    let names_artist = |text: &str| format!(" {} ", words(text)).contains(&artist_phrase);
     tracks.into_iter().filter_map(|track| {
         let id = extract_youtube_video_id(&track.url)?;
-        if id == failed || !track.title.to_lowercase().contains(&target.title.to_lowercase()) {
+        let candidate_title = track.title.to_lowercase();
+        if id == failed || title.is_empty() || !candidate_title.contains(&title)
+            || (original.duration > 0
+                && (track.duration <= 0 || original.duration.abs_diff(track.duration) > 15))
+        {
+            return None;
+        }
+        if !matches!(artist.as_str(), "" | "unknown" | "unknown artist")
+            && !names_artist(&track.artist.to_lowercase())
+            // The shared song title alone cannot establish the artist.
+            && !names_artist(&candidate_title.replace(&title, " "))
+        {
             return None;
         }
         let candidate = Candidate { uploader: track.artist.clone(), track };
@@ -3508,7 +3540,7 @@ fn build_ytdlp_resolve_args(url: &str) -> Vec<&str> {
         "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
         "--print",
         // A dotted User-Agent lookup can return "NA"; print the full header object.
-        "%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s",
+        "%(is_live)s\t%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s",
         url,
     ]);
     args
@@ -4036,6 +4068,7 @@ mod tests {
                 duration_secs: Some(214),
                 container_fmt: None,
                 client_idx: None,
+                is_live: false,
             }
         );
     }
@@ -4049,6 +4082,7 @@ mod tests {
             duration_secs: Some(12),
             container_fmt: None,
             client_idx: None,
+            is_live: false,
         };
         assert_eq!(
             parse_ytdlp_print_line("12.4\tTest UA\thttp://stream.test/audio"),
@@ -4134,6 +4168,7 @@ mod tests {
                 duration_secs: Some(214),
                 container_fmt: Some("matroska".into()),
                 client_idx: None,
+                is_live: false,
             })
         );
     }
@@ -4272,7 +4307,17 @@ mod tests {
         other.url = "https://www.youtube.com/watch?v=nOpZj9AdAoQ".into();
         assert!(select_alternate(&original, vec![other.clone()]).is_none());
         other.url = "https://youtu.be/abcdefghijk".into();
-        assert_eq!(select_alternate(&original, vec![other.clone()]), Some(other.url));
+        assert_eq!(select_alternate(&original, vec![other.clone()]), Some(other.url.clone()));
+        other.artist = "Other ArtistName".into();
+        assert!(select_alternate(&original, vec![other.clone()]).is_none());
+        let mut ambiguous = original.clone();
+        ambiguous.title = "The Artist".into();
+        other.title = ambiguous.title.clone();
+        assert!(select_alternate(&ambiguous, vec![other.clone()]).is_none());
+        other.title = "Artist - Song".into();
+        assert!(select_alternate(&original, vec![other.clone()]).is_some());
+        other.duration += 16;
+        assert!(select_alternate(&original, vec![other]).is_none());
         assert_eq!(original.url, "https://youtu.be/nOpZj9AdAoQ");
     }
 
@@ -4293,7 +4338,7 @@ mod tests {
         assert!(yt.contains(&"--no-cache-dir"));
         let idx = yt.iter().position(|a| *a == "--extractor-args").expect("missing --extractor-args");
         assert_eq!(yt.get(idx + 1), Some(&"youtube:player_client=visionos,default"));
-        assert!(yt.contains(&"%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s"));
+        assert!(yt.contains(&"%(is_live)s\t%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s"));
 
         let sc = build_ytdlp_resolve_args("https://soundcloud.com/artist/track");
         assert!(!sc.contains(&"--extractor-args"));
@@ -4340,6 +4385,24 @@ mod tests {
             "ftp://soundcloud.com/artist/track",
         ] {
             assert!(!is_soundcloud_track_url(rejected), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn full_hls_beats_progressive_preview() {
+        let track = serde_json::json!({"media": {"transcodings": [
+            {"url":"https://sc.test/preview/audio", "format":{"protocol":"progressive"}},
+            {"url":"https://sc.test/sample", "snipped":true, "format":{"protocol":"progressive"}},
+            {"url":"https://sc.test/full", "format":{"protocol":"hls"}}
+        ]}});
+        assert_eq!(select_soundcloud_transcoding(&track).unwrap().0, "https://sc.test/full");
+    }
+
+    #[test]
+    fn live_requires_explicit_metadata() {
+        for (flag, live) in [("True", true), ("NA", false), ("False", false)] {
+            let line = format!("{flag}\tNA\tNA\tNA\twebm\thttps://example.test/a");
+            assert_eq!(parse_ytdlp_print_line(&line).unwrap().is_live, live);
         }
     }
 

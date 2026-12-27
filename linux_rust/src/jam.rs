@@ -101,7 +101,7 @@ pub fn normalize_relay_url(configured: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct JamPayload {
     pub track_url: String,
     pub title: String,
@@ -111,6 +111,29 @@ pub struct JamPayload {
     pub pos_secs: f64,
     pub updated_at_ms: u64,
     pub host_name: String,
+}
+
+// Keep the privacy check at the wire boundary, including for mislabeled file URLs.
+impl Serialize for JamPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let share = !crate::is_local_track_source(self.source.trim())
+            && http_address(&self.track_url).is_some()
+            && !self.track_url.contains(['\\', '\n', '\r']);
+        let mut state = serializer.serialize_struct("JamPayload", 8)?;
+        state.serialize_field(
+            "track_url",
+            if share { self.track_url.as_str() } else { "" },
+        )?;
+        state.serialize_field("title", if share { self.title.as_str() } else { "" })?;
+        state.serialize_field("artist", if share { self.artist.as_str() } else { "" })?;
+        state.serialize_field("source", if share { self.source.as_str() } else { "" })?;
+        state.serialize_field("paused", &(!share || self.paused))?;
+        state.serialize_field("pos_secs", &if share { self.pos_secs } else { 0.0 })?;
+        state.serialize_field("updated_at_ms", &self.updated_at_ms)?;
+        state.serialize_field("host_name", &self.host_name)?;
+        state.end()
+    }
 }
 
 pub fn compute_target_position(payload: &JamPayload, now_ms: u64) -> f64 {
@@ -495,6 +518,34 @@ mod tests {
             "artist": "Zoë", "source": "Web", "paused": false, "pos_secs": 12.5,
             "updated_at_ms": 1000, "host_name": "Ada"
         })
+    }
+
+    #[test]
+    fn nontransferable_jam_tracks_publish_an_empty_pause() {
+        for (url, source) in [
+            ("/home/me/private.mp3", "Web"),
+            (r"C:\private.mp3", "Web"),
+            ("file:///private.mp3", "Local"),
+            ("content://private", "Web"),
+            ("https://private", "local"),
+            ("https://private", "TikTok"),
+            ("https:///private", "Web"),
+            ("", ""),
+        ] {
+            let state = JamPayload {
+                track_url: url.into(),
+                source: source.into(),
+                title: "private".into(),
+                ..payload()
+            };
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                json!({
+                    "track_url": "", "title": "", "artist": "", "source": "",
+                    "paused": true, "pos_secs": 0.0, "updated_at_ms": 1000, "host_name": "Ada"
+                })
+            );
+        }
     }
 
     #[test]

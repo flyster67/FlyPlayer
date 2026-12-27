@@ -10,7 +10,7 @@ $testState = @{}
 function Assert($condition, $message) {
     if (-not $condition) { throw $message }
 }
-function Invoke-RestMethod($Uri, $Headers) {
+function Invoke-RestMethod($Uri, $Headers, $TimeoutSec) {
     Assert ($Uri -eq 'https://api.github.com/repos/flyster67/FlyPlayer/releases/latest') 'Wrong release URL.'
     Assert ($Headers['User-Agent'] -eq $testState.expectedAgent) 'Wrong User-Agent.'
     return [pscustomobject]@{
@@ -18,7 +18,7 @@ function Invoke-RestMethod($Uri, $Headers) {
         assets = @([pscustomobject]@{ name = 'FlyPlayer-windows-x86_64.zip'; browser_download_url = 'https://example.test/release.zip' })
     }
 }
-function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
+function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec) {
     Assert ($Uri -eq 'https://example.test/release.zip') 'Wrong download URL.'
     if ($testState.emptyDownload) {
         [System.IO.File]::WriteAllBytes($OutFile, [byte[]]@())
@@ -26,7 +26,12 @@ function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
         Copy-Item -LiteralPath $testState.archive -Destination $OutFile
     }
 }
-function Get-Process($Name, $ErrorAction) {
+function Get-Process($Name, $ErrorAction, $Id) {
+    if ($Id) {
+        Assert ($Id -eq 404 -and $testState.waited) 'Parent exit checked before waiting.'
+        if ($testState.timeout) { [pscustomobject]@{ Id = $Id } }
+        return
+    }
     $names = @($Name)
     if (($names -join ',') -eq 'flyplayer') {
         [pscustomobject]@{ Id = 101; Path = (Join-Path $testState.target 'flyplayer.exe') }
@@ -50,6 +55,9 @@ function Wait-Process {
     process {
         if ($Id) {
             Assert ($Id -eq 404 -and $Timeout -eq 15) 'Wrong parent wait.'
+            if ($testState.status) {
+                Assert ($testState.status.ToString().Trim() -ceq 'FLYPLAYER_READY') 'Waited before notifying the UI.'
+            }
             $testState.waited = $true
         } else {
             Assert (($InputObject.Id -in @(101, 102, 103)) -and $Timeout -eq 5) 'Wrong stopped process wait.'
@@ -60,6 +68,23 @@ function Start-Process($FilePath, $WorkingDirectory) {
     Assert ($FilePath -eq (Join-Path $testState.target 'flyplayer.exe')) 'Wrong launch path.'
     Assert ($WorkingDirectory -eq $testState.target) 'Wrong working directory.'
     $testState.launched = $true
+    $testState.launchedContent = (Get-Content -LiteralPath $FilePath -Raw).Trim()
+}
+function Invoke-StagedUpdate($reply = 'APPLY') {
+    $savedInput = [Console]::In
+    $savedOutput = [Console]::Out
+    $testState.status = [IO.StringWriter]::new()
+    $testState.stopped = @()
+    $testState.waited = $false
+    $testState.launched = $false
+    try {
+        [Console]::SetIn([IO.StringReader]::new($reply))
+        [Console]::SetOut($testState.status)
+        & (Join-Path $repoRoot 'scripts/update.ps1') @arguments -NotifyReady
+    } finally {
+        [Console]::SetIn($savedInput)
+        [Console]::SetOut($savedOutput)
+    }
 }
 function New-Object {
     param($ComObject, [Parameter(Position = 0)]$TypeName, [Parameter(Position = 1)]$ArgumentList, [hashtable]$Property)
@@ -126,7 +151,9 @@ try {
             $testState.shortcutSaved = $false
             $testState.emptyDownload = $false
             $arguments = if ($scriptName -eq 'update.ps1') { @{ InstallDir = $testState.target; WaitPid = 404; Relaunch = $true } } else { @{} }
-            if ($scriptName -eq 'update.ps1') {
+            if ($scriptName -eq 'update.ps1' -and -not $preserve) {
+                Invoke-StagedUpdate
+            } elseif ($scriptName -eq 'update.ps1') {
                 & (Join-Path $repoRoot "scripts/$scriptName") @arguments
             } else {
                 Invoke-Expression (Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/install.ps1') -Raw)
@@ -142,6 +169,8 @@ try {
                 Assert $testState.waited 'Parent process was not awaited.'
             } else {
                 Assert $testState.shortcutSaved 'Shortcut was not saved.'
+                $userConfig = Join-Path (Join-Path $env:APPDATA 'flyplayer') 'config.config'
+                Assert ((Get-Content -LiteralPath $userConfig -Raw).Trim() -eq 'personal settings') 'Installer failed to migrate or preserve user settings.'
             }
             Assert (@(Get-ChildItem -LiteralPath $env:TEMP -Force).Count -eq 0) 'Temporary files were left after success.'
             Set-Content -LiteralPath (Join-Path $testState.target 'version.txt') -Value 'v1.0.0'
@@ -153,12 +182,24 @@ try {
             $testState.archive = Join-Path $testRoot 'incomplete.zip'
             Get-ChildItem -LiteralPath $package | Where-Object { $_.Name -ne 'ffmpeg.exe' } |
                 Compress-Archive -DestinationPath $testState.archive
-            $testState.stopped = @()
             $failed = $false
-            try { & (Join-Path $repoRoot 'scripts/update.ps1') @arguments }
+            try { Invoke-StagedUpdate }
             catch { $failed = $_.Exception.Message -like '*missing or empty ffmpeg.exe*' }
-            Assert ($failed -and $testState.stopped.Count -eq 0) 'Invalid staging disturbed the player.'
+            Assert ($testState.status.ToString() -like 'Update failed: *missing or empty ffmpeg.exe*') 'UI did not receive staging error.'
+            Assert ($failed -and -not $testState.waited -and -not $testState.launched -and $testState.stopped.Count -eq 0) 'Invalid staging disturbed the player.'
             $testState.archive = $validArchive
+
+            $failed = $false
+            try { Invoke-StagedUpdate '' }
+            catch { $failed = $_.Exception.Message -like '*cancelled before shutdown*' }
+            Assert ($failed -and -not $testState.waited -and -not $testState.launched -and $testState.stopped.Count -eq 0) 'Missing approval disturbed the player.'
+
+            $testState.timeout = $true
+            $failed = $false
+            try { Invoke-StagedUpdate }
+            catch { $failed = $_.Exception.Message -like '*Timed out waiting*' }
+            Assert ($failed -and $testState.waited -and -not $testState.launched -and $testState.stopped.Count -eq 0) 'Timeout disturbed the player.'
+            $testState.timeout = $false
 
             # Force failure after earlier files have already been installed.
             $player = Join-Path $testState.target 'flyplayer.exe'
@@ -169,10 +210,10 @@ try {
             New-Item -ItemType Directory -Path $helper | Out-Null
             $testState.launched = $false
             $failed = $false
-            try { & (Join-Path $repoRoot 'scripts/update.ps1') @arguments }
+            try { Invoke-StagedUpdate }
             catch { $failed = $_.Exception.Message -like '*blocks replacement of yt-dlp.exe*' }
             Assert $failed 'The simulated late update failure was not reached.'
-            Assert (-not $testState.launched) 'Relaunched after failed installation.'
+            Assert ($testState.launched -and $testState.launchedContent -eq 'original player') 'Did not relaunch the restored player.'
             Assert ((Get-Content -LiteralPath $player -Raw).Trim() -eq 'original player') 'Rollback lost the installed player.'
             Assert ((Get-Content -LiteralPath $config -Raw).Trim() -eq 'private settings') 'Rollback changed personal settings.'
             Assert (-not (Test-Path -LiteralPath $extra)) 'Rollback left a newly installed file.'

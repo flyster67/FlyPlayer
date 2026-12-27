@@ -25,6 +25,7 @@ pub struct StreamHeaders {
     pub referer: Option<String>,
     pub container_fmt: Option<String>,
     pub loudness_norm: bool,
+    pub is_live: bool,
 }
 
 fn sanitize_container_fmt(fmt: &str) -> Option<&str> {
@@ -181,6 +182,10 @@ pub fn build_ffmpeg_args_with_headers(
         .collect();
     let mut container_fmt = None;
     if is_http_url(input) {
+        let live = headers.is_some_and(|h| h.is_live);
+        if live {
+            args.extend(["-reconnect_at_eof".into(), "1".into()]);
+        }
         args.extend(
             [
                 "-probesize",
@@ -188,12 +193,10 @@ pub fn build_ffmpeg_args_with_headers(
                 "-analyzeduration",
                 "100000",
                 "-fflags",
-                "+nobuffer+discardcorrupt",
+                if live { "+nobuffer+discardcorrupt" } else { "+discardcorrupt" },
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
-                "1",
-                "-reconnect_at_eof",
                 "1",
                 "-reconnect_delay_max",
                 "2",
@@ -248,16 +251,22 @@ fn append_pcm_output(args: &mut Vec<String>, loudness_norm: bool) {
     ]);
 }
 
-fn build_ytdlp_pipe_args(webpage_url: &str, generic: bool, temp_dir: &std::path::Path) -> Vec<String> {
+fn build_ytdlp_pipe_args(
+    webpage_url: &str, generic: bool, seeking: bool, temp_dir: &std::path::Path,
+) -> Vec<String> {
     let mut args = vec![
         "--no-config",
         "--no-cache-dir",
         "--quiet",
         "--no-warnings",
-        "--no-progress",
-        "--no-playlist",
-        "--hls-use-mpegts",
     ];
+    if seeking {
+        args.extend(["--progress", "--newline", "--progress-template",
+            "download:fp:%(progress.downloaded_bytes)s"]);
+    } else {
+        args.push("--no-progress");
+    }
+    args.extend(["--no-playlist", "--hls-use-mpegts"]);
     if generic {
         args.extend([
             "--extractor-args",
@@ -467,7 +476,7 @@ struct FragmentDir(PathBuf);
 impl FragmentDir {
     fn reserve() -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -652,7 +661,7 @@ fn drain_stderr(reader: impl Read) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&kept).trim().to_string())
 }
 
-fn drain_ytdlp_stderr(mut reader: impl Read) -> io::Result<String> {
+fn drain_ytdlp_stderr(mut reader: impl Read, progress: Option<&AtomicU64>) -> io::Result<String> {
     // yt-dlp normally prints the actionable error last.
     let mut tail = std::collections::VecDeque::with_capacity(STDERR_CAP);
     let mut buf = [0; 4096];
@@ -665,13 +674,24 @@ fn drain_ytdlp_stderr(mut reader: impl Read) -> io::Result<String> {
         };
         tail.drain(..(tail.len() + n).saturating_sub(STDERR_CAP));
         tail.extend(&buf[..n]);
+        // A line can straddle reads. Only increasing byte counts are activity.
+        if let Some(progress) = progress {
+            let bytes = tail.make_contiguous();
+            for line in bytes[bytes.len().saturating_sub(n + 32)..].split_inclusive(|&c| c == b'\n') {
+                if let Some(count) = line.strip_suffix(b"\n").and_then(|l| l.strip_prefix(b"fp:"))
+                    .and_then(|n| std::str::from_utf8(n).ok()?.trim().parse::<u64>().ok())
+                {
+                    progress.fetch_max(count, Ordering::Release);
+                }
+            }
+        }
     }
     let text = String::from_utf8_lossy(tail.make_contiguous());
     let mut lines = text.lines().rev().map(str::trim);
     let detail = lines
         .clone()
         .find(|line| line.starts_with("ERROR:"))
-        .or_else(|| lines.find(|line| !line.is_empty()))
+        .or_else(|| lines.find(|line| !line.is_empty() && !line.starts_with("fp:")))
         .unwrap_or_default();
     Ok(detail.chars().take(400).collect())
 }
@@ -789,7 +809,7 @@ impl FfmpegPcmStream {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| format!("Failed to start FFmpeg ('{}'): {err}", bin.display()))?;
-        Self::spawn_reader(child, None, push_pcm, on_ready, on_eof, on_error)
+        Self::spawn_reader(child, None, None, push_pcm, on_ready, on_eof, on_error)
     }
 
     #[allow(dead_code)]
@@ -812,6 +832,7 @@ impl FfmpegPcmStream {
             start_sec,
             false,
             false,
+            None,
             push_pcm,
             on_ready,
             on_eof,
@@ -824,6 +845,7 @@ impl FfmpegPcmStream {
         start_sec: f64,
         loudness_norm: bool,
         generic: bool,
+        seek_progress: Option<Arc<AtomicU64>>,
         push_pcm: FPush,
         on_ready: FReady,
         on_eof: FEof,
@@ -843,7 +865,7 @@ impl FfmpegPcmStream {
         let child = command
             // Some fragment downloaders ignore -P when the output is stdout.
             .current_dir(&fragments.0)
-            .args(build_ytdlp_pipe_args(&webpage_url, generic, &fragments.0))
+            .args(build_ytdlp_pipe_args(&webpage_url, generic, seek_progress.is_some(), &fragments.0))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -874,12 +896,13 @@ impl FfmpegPcmStream {
                 .spawn()
                 .map_err(|err| format!("Failed to start FFmpeg ('{}'): {err}", bin.display()))?
         }; // Drop the parent's copy of the input pipe immediately after spawning.
-        Self::spawn_reader(child, Some(aux_child), push_pcm, on_ready, on_eof, on_error)
+        Self::spawn_reader(child, Some(aux_child), seek_progress, push_pcm, on_ready, on_eof, on_error)
     }
 
     fn spawn_reader<FPush, FReady, FEof, FErr>(
         child: Child,
         mut aux_child: Option<ChildGuard>,
+        seek_progress: Option<Arc<AtomicU64>>,
         push_pcm: FPush,
         on_ready: FReady,
         on_eof: FEof,
@@ -918,7 +941,7 @@ impl FfmpegPcmStream {
                 thread::Builder::new()
                     .name("fp-ytdlp-stderr".into())
                     .stack_size(128 * 1024)
-                    .spawn(move || drain_ytdlp_stderr(pipe))
+                    .spawn(move || drain_ytdlp_stderr(pipe, seek_progress.as_deref()))
             })
             .transpose()
             .map_err(|err| format!("Failed to start yt-dlp stderr reader: {err}"))?;
@@ -1133,6 +1156,7 @@ mod tests {
             let mut stream = FfmpegPcmStream::spawn_reader(
                 child,
                 Some(aux_child),
+                None,
                 |samples| samples.len(),
                 || panic!("An empty pipe must not announce readiness"),
                 move || {
@@ -1232,13 +1256,21 @@ mod tests {
     }
 
     #[test]
+    fn seek_progress_ignores_regressions_and_preserves_errors() {
+        let bytes = AtomicU64::new(0);
+        let mut data = vec![b' '; 4092];
+        data.extend_from_slice(b"\nfp:12345\r\nfp:12\nfp:invalid\nERROR: forbidden\nfp:88\n");
+        let error = drain_ytdlp_stderr(&data[..], Some(&bytes)).unwrap();
+        assert_eq!(bytes.load(Ordering::Acquire), 12345);
+        assert_eq!(error, "ERROR: forbidden");
+    }
+
+    #[test]
     fn network_options_are_http_input_only() {
         let flags = [
             "-reconnect",
             "1",
             "-reconnect_streamed",
-            "1",
-            "-reconnect_at_eof",
             "1",
             "-reconnect_delay_max",
             "2",
@@ -1247,6 +1279,11 @@ mod tests {
         ];
         for url in ["http://cdn.test/a", "https://cdn.test/a"] {
             let args = build_ffmpeg_args(url, 42.5);
+            assert!(!args.iter().any(|a| a == "-reconnect_at_eof" || a.contains("nobuffer")));
+            let live = StreamHeaders { is_live: true, ..Default::default() };
+            let args = build_ffmpeg_args_with_headers(url, 42.5, Some(&live));
+            assert!(args.windows(2).any(|w| w == ["-reconnect_at_eof", "1"]));
+            assert!(args.windows(2).any(|w| w == ["-fflags", "+nobuffer+discardcorrupt"]));
             let input = args.iter().position(|a| a == "-i").unwrap();
             assert!(args[..input].windows(flags.len()).any(|w| w == flags));
             assert!(args[..input].windows(2).any(|w| w == ["-ss", "42.500"]));
@@ -1275,12 +1312,10 @@ mod tests {
                 "-analyzeduration",
                 "100000",
                 "-fflags",
-                "+nobuffer+discardcorrupt",
+                "+discardcorrupt",
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
-                "1",
-                "-reconnect_at_eof",
                 "1",
                 "-reconnect_delay_max",
                 "2",
@@ -1352,12 +1387,10 @@ mod tests {
                 "-analyzeduration",
                 "100000",
                 "-fflags",
-                "+nobuffer+discardcorrupt",
+                "+discardcorrupt",
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
-                "1",
-                "-reconnect_at_eof",
                 "1",
                 "-reconnect_delay_max",
                 "2",
@@ -1452,7 +1485,7 @@ mod tests {
         let dir = FragmentDir::reserve().unwrap();
         let url = "https://example.test/watch?v=123&list=456";
         assert_eq!(
-            build_ytdlp_pipe_args(url, false, &dir.0),
+            build_ytdlp_pipe_args(url, false, false, &dir.0),
             [
                 "--no-config",
                 "--no-cache-dir",
@@ -1471,7 +1504,10 @@ mod tests {
                 url,
             ]
         );
-        let mut expected = build_ytdlp_pipe_args(url, false, &dir.0);
+        let seeking = build_ytdlp_pipe_args(url, false, true, &dir.0);
+        assert!(seeking.iter().any(|arg| arg == "download:fp:%(progress.downloaded_bytes)s"));
+        assert!(!seeking.iter().any(|arg| arg == "--no-progress"));
+        let mut expected = build_ytdlp_pipe_args(url, false, false, &dir.0);
         expected[8] = "bestaudio/best".into();
         expected.splice(
             7..7,
@@ -1480,7 +1516,7 @@ mod tests {
                 "youtube:player_client=default,visionos,android_vr".into(),
             ],
         );
-        assert_eq!(build_ytdlp_pipe_args(url, true, &dir.0), expected);
+        assert_eq!(build_ytdlp_pipe_args(url, true, false, &dir.0), expected);
     }
 
     #[cfg(unix)]
@@ -1530,6 +1566,7 @@ mod tests {
             let mut stream = FfmpegPcmStream::spawn_reader(
                 decoder,
                 Some(producer),
+                None,
                 |samples| samples.len(),
                 || {},
                 || panic!("decoder failed"),

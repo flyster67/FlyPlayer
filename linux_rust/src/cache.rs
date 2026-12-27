@@ -239,15 +239,10 @@ impl TrackCache {
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(windows)]
+        return base.join("flyplayer");
         #[cfg(unix)]
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("flyplayer")
+        crate::config::user_config_dir()
     }
 
     fn path(&self) -> PathBuf {
@@ -356,6 +351,10 @@ impl TrackCache {
         stream: crate::search::ResolvedStream,
         ttl_secs: u64,
     ) {
+        if stream.is_live {
+            self.invalidate(&track.url);
+            return;
+        }
         self.speculative.retain(|(t, _, _)| !t.identity_eq(track));
         let now = now_ts();
         let entry = if let Some(i) = self
@@ -389,6 +388,10 @@ impl TrackCache {
         stream: crate::search::ResolvedStream,
         ttl_secs: u64,
     ) {
+        if stream.is_live {
+            self.invalidate(&track.url);
+            return;
+        }
         let now = now_ts();
         let expires_ts = stream_expiry(&stream.url, now.saturating_add(ttl_secs));
         if let Some(entry) = self.entries.iter_mut().find(|e| e.track.identity_eq(track)) {
@@ -432,6 +435,7 @@ impl TrackCache {
                     duration_secs: entry.stream_duration_secs,
                     container_fmt: entry.container_fmt.clone(),
                     client_idx: entry.client_idx,
+                    is_live: false,
                 });
             }
         }
@@ -848,6 +852,19 @@ mod tests {
     }
 
     #[test]
+    fn live_streams_are_never_reused_as_finite_inputs() {
+        let mut cache = TrackCache::new_in_dir(Default::default());
+        let song = track("live", SourceMode::YouTube);
+        let mut stream = resolved_stream("https://stream.test/live");
+        cache.set_resolved_stream(&song, stream.clone(), 3600);
+        stream.is_live = true;
+        cache.set_speculative_stream(&song, stream.clone(), 3600);
+        assert!(cache.get_fresh_resolved_stream(&song).is_none());
+        cache.set_resolved_stream(&song, stream, 3600);
+        assert!(cache.get_fresh_resolved_stream(&song).is_none());
+    }
+
+    #[test]
     fn resolved_stream_jsonl_roundtrip_and_legacy_defaults() {
         let dir = tmp_dir("resolved_roundtrip");
         let song = track("headers", SourceMode::YouTube);
@@ -859,6 +876,7 @@ mod tests {
             duration_secs: Some(213),
             container_fmt: Some("matroska".into()),
             client_idx: Some(3),
+            is_live: false,
         };
         let mut cache = TrackCache::new_in_dir(dir.clone());
         cache.set_resolved_stream(&song, stream.clone(), 3600);
@@ -937,6 +955,7 @@ mod tests {
                     duration_secs: Some(60),
                     container_fmt: None,
                     client_idx: None,
+                    is_live: false,
                 },
                 3600,
             );

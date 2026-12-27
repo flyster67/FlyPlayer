@@ -1,6 +1,7 @@
 //! Listening statistics persisted on demand. Keep failed deltas until a successful flush.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::env;
 use std::fs;
 use std::io;
@@ -47,19 +48,7 @@ struct ArtistStats {
 
 /// Uses the same platform configuration directory as `Storage::new_default()`.
 pub fn default_stats_path() -> PathBuf {
-    #[cfg(windows)]
-    let base = env::var_os("APPDATA")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(unix)]
-    let base = match env::var_os("XDG_CONFIG_HOME") {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(".config"))
-            .unwrap_or_else(|| PathBuf::from(".config")),
-    };
-    base.join("flyplayer").join("stats.json")
+    crate::config::user_config_dir().join("stats.json")
 }
 
 #[derive(Debug, Default)]
@@ -406,7 +395,11 @@ mod tests {
     fn default_path_honors_platform_environment_and_fallbacks() {
         const EXPECTED_PATH: &str = "FLYPLAYER_STATS_TEST_EXPECTED_PATH";
         if let Some(expected) = env::var_os(EXPECTED_PATH) {
-            assert_eq!(default_stats_path(), PathBuf::from(expected));
+            if expected.is_empty() {
+                assert!(default_stats_path().is_absolute());
+            } else {
+                assert_eq!(default_stats_path(), PathBuf::from(expected));
+            }
             return;
         }
 
@@ -423,7 +416,8 @@ mod tests {
                 Some("/listener"),
                 "/listener/.config/flyplayer/stats.json",
             ),
-            (None, None, ".config/flyplayer/stats.json"),
+            (None, None, ""),
+            (Some("relative"), Some("relative"), ""),
         ];
         #[cfg(windows)]
         let cases: [(Option<&str>, Option<&str>, &str); 3] = [

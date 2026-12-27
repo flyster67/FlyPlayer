@@ -432,6 +432,12 @@ impl LoaderQueue {
     }
 }
 
+fn same_local_path(left: &str, right: &str) -> bool {
+    left == right
+        || (cfg!(windows)
+            && left.replace('/', "\\").to_uppercase() == right.replace('/', "\\").to_uppercase())
+}
+
 pub struct AudioEngine {
     backend: Option<Arc<Mutex<audio_miniaudio::AudioEngine>>>,
     generation: Arc<AtomicU64>,
@@ -448,12 +454,16 @@ pub struct AudioEngine {
     pcm_bytes_seen: Arc<AtomicU64>,
     producer_eof: Arc<AtomicBool>,
     stream_spawned: Arc<AtomicBool>,
+    seek_bytes: Arc<AtomicU64>,
+    last_seek_bytes: u64,
     last_observed_pcm_bytes: u64,
     last_pcm_activity: Option<Instant>,
     gapless_handoff_deadline: Option<Instant>,
     gapless_handoff_baseline_bytes: u64,
     loudness_norm: bool,
     gapless: Option<GaplessPrebuffer>,
+    mutating_file: Option<String>,
+    native_reads: Arc<std::sync::RwLock<()>>,
     event_tx: mpsc::Sender<(u64, EngineEvent)>,
     event_rx: mpsc::Receiver<(u64, EngineEvent)>,
     on_wakeup: Arc<dyn Fn() + Send + Sync>,
@@ -491,12 +501,16 @@ impl AudioEngine {
             pcm_bytes_seen: Arc::new(AtomicU64::new(0)),
             producer_eof: Arc::new(AtomicBool::new(false)),
             stream_spawned: Arc::new(AtomicBool::new(false)),
+            seek_bytes: Arc::default(),
+            last_seek_bytes: 0,
             last_observed_pcm_bytes: 0,
             last_pcm_activity: None,
             gapless_handoff_deadline: None,
             gapless_handoff_baseline_bytes: 0,
             loudness_norm: false,
             gapless: None,
+            mutating_file: None,
+            native_reads: Arc::default(),
             event_tx,
             event_rx,
             on_wakeup: Arc::new(on_wakeup),
@@ -538,8 +552,8 @@ impl AudioEngine {
     }
 
     fn initialize_backend(&mut self) -> Result<(), String> {
-        if self.backend.is_some() {
-            return Ok(());
+        if let Some(backend) = &self.backend {
+            return backend.lock().unwrap().initialize_device();
         }
         let mut backend = audio_miniaudio::AudioEngine::new()?;
         backend.set_volume(self.volume as f32 / 100.0);
@@ -576,6 +590,79 @@ impl AudioEngine {
         Ok(())
     }
 
+    pub fn file_is_mutating(&self, path: &str) -> bool {
+        self.mutating_file
+            .as_deref()
+            .is_some_and(|p| same_local_path(p, path))
+    }
+
+    /// Disarm the matching slot on the UI thread. Its handles and worker are
+    /// transferred to the file operation, which must run this closure first.
+    pub fn begin_local_mutation(
+        &mut self,
+        path: &str,
+    ) -> Result<impl FnOnce() -> Result<(), String> + Send + 'static, String> {
+        if self.mutating_file.is_some() {
+            return Err("Another local file operation is in progress.".into());
+        }
+        self.mutating_file = Some(path.to_owned());
+        let mut prepared = None;
+        if self
+            .gapless
+            .as_ref()
+            .is_some_and(|slot| same_local_path(&slot.source_url, path))
+        {
+            if let Some(backend) = &self.backend {
+                backend.lock().unwrap().cancel_prefix();
+            }
+            prepared = self.gapless.take();
+            if let Some(slot) = &prepared {
+                slot.cancel.store(true, Ordering::Release);
+                slot.cancel_gen.fetch_add(1, Ordering::AcqRel);
+                slot.sink.cancel();
+            }
+        }
+        let current = same_local_path(&self.current_url, path);
+        let handoff = if current {
+            self.handoff_stream.take()
+        } else {
+            None
+        };
+        if current {
+            // Invalidate events and stop ticking, deferring device teardown.
+            self.reset_track(true);
+        }
+        let backend = self.backend.clone().filter(|_| current);
+        let generation = Arc::clone(&self.generation);
+        let expected = generation.load(Ordering::Acquire);
+        let native_reads = Arc::clone(&self.native_reads);
+        Ok(move || {
+            if let Some(backend) = backend {
+                let mut backend = backend.lock().unwrap();
+                // A newer playback request has already unloaded the old file.
+                if generation.load(Ordering::Acquire) == expected {
+                    backend.stop()?;
+                    backend.unload_file();
+                }
+            }
+            drop(handoff);
+            if let Some(mut slot) = prepared {
+                if let Some(worker) = slot.worker.take() {
+                    let _ = worker.join();
+                }
+                drop(slot);
+            }
+            // Wait out an already-running probe or detached prefix read. Queued
+            // readers check their generation/cancel flag under the same lock.
+            drop(native_reads.write().unwrap());
+            Ok(())
+        })
+    }
+
+    pub fn finish_local_mutation(&mut self) {
+        self.mutating_file = None;
+    }
+
     pub fn cancel_gapless(&mut self) {
         if let Some(mut prebuf) = self.gapless.take() {
             if let Some(backend) = &self.backend {
@@ -592,7 +679,7 @@ impl AudioEngine {
         _known_duration: Option<f64>,
     ) {
         let trimmed = source_url.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || self.file_is_mutating(source_url) {
             self.cancel_gapless();
             return;
         }
@@ -620,6 +707,7 @@ impl AudioEngine {
         let stream_slot = Arc::new(Mutex::new(None));
         let resolved_slot = Arc::new(Mutex::new(cached.clone()));
 
+        let native_reads = Arc::clone(&self.native_reads);
         let worker_url = source_url.to_string();
         let loudness_norm = self.loudness_norm;
         let worker_cancel = Arc::clone(&cancel);
@@ -636,6 +724,10 @@ impl AudioEngine {
                     return;
                 }
                 if !loudness_norm && audio_ffmpeg::is_native_miniaudio_ext(&worker_url) {
+                    let _read = native_reads.read().unwrap();
+                    if worker_cancel.load(Ordering::Acquire) {
+                        return;
+                    }
                     let Ok(mut decoder) = audio_miniaudio::Decoder::open(&worker_url) else {
                         return;
                     };
@@ -651,6 +743,9 @@ impl AudioEngine {
                             inner.eof = count < GAPLESS_PREBUFFER_SAMPLES;
                         }
                     }
+                    // If cancellation detached this worker, release its last sink
+                    // reference before leaving the native read barrier.
+                    drop(worker_sink);
                     return;
                 }
                 let resolved = match cached {
@@ -689,6 +784,7 @@ impl AudioEngine {
                     resolved.url,
                     0.0,
                     Some(StreamHeaders {
+                        is_live: resolved.is_live,
                         user_agent: resolved.user_agent,
                         referer: resolved.referer,
                         container_fmt: resolved.container_fmt,
@@ -823,7 +919,7 @@ impl AudioEngine {
         cached: Option<crate::search::ResolvedStream>,
         known_duration: Option<f64>,
     ) {
-        if source_url.trim().is_empty() {
+        if source_url.trim().is_empty() || self.file_is_mutating(source_url) {
             return;
         }
         // A failed prebuffer has no PCM to hand off, but its URL must not be reopened.
@@ -860,6 +956,8 @@ impl AudioEngine {
         self.is_playing = false;
         self.paused = false;
         if let Err(error) = self.initialize_backend() {
+            self.autoplay_on_load = false;
+            self.current_url.clear();
             if let Some(mut prebuf) = gapless_handoff {
                 prebuf.stop_and_free();
             }
@@ -982,9 +1080,11 @@ impl AudioEngine {
         }
         let events = self.load_events();
         let path = self.current_url.clone();
+        let native_reads = Arc::clone(&self.native_reads);
         let _ = LoaderQueue::submit(
             &self.loaders,
             Box::new(move || {
+                let _read = native_reads.read().unwrap();
                 if !events.is_current() {
                     return;
                 }
@@ -1003,6 +1103,7 @@ impl AudioEngine {
     fn spawn_loader(&mut self, start_sec: f64, probe: bool, tier: LoadTier) {
         self.set_ticking(false, self.autoplay_on_load && !self.paused);
         let spawned = Arc::clone(&self.stream_spawned);
+        let seek_progress = (start_sec > 0.0).then(|| Arc::clone(&self.seek_bytes));
         let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
             return;
         };
@@ -1172,6 +1273,7 @@ impl AudioEngine {
                     start_sec,
                     loudness_norm,
                     pipe_retried,
+                    seek_progress,
                     push_pcm,
                     on_ready,
                     on_eof,
@@ -1183,6 +1285,7 @@ impl AudioEngine {
                     stream.url,
                     start_sec,
                     Some(StreamHeaders {
+                        is_live: stream.is_live,
                         user_agent: stream.user_agent,
                         referer: stream.referer,
                         container_fmt: stream.container_fmt,
@@ -1329,6 +1432,8 @@ impl AudioEngine {
         self.stream_spawned = Arc::new(AtomicBool::new(false));
         self.producer_eof = Arc::new(AtomicBool::new(false));
         self.pcm_bytes_seen = Arc::new(AtomicU64::new(0));
+        self.seek_bytes = Arc::default();
+        self.last_seek_bytes = 0;
         self.last_observed_pcm_bytes = 0;
         self.last_pcm_activity = None;
         self.gapless_handoff_deadline = None;
@@ -1489,6 +1594,16 @@ impl AudioEngine {
         }
         let bytes = self.pcm_bytes_seen.load(Ordering::Acquire);
         let eof = self.producer_eof.load(Ordering::Acquire);
+        // pipe:0 must decode and discard the prefix before producing PCM. Bound
+        // credit to 1 MiB per requested second and stop at the first PCM frame.
+        if bytes == 0 && self.pcm_seek_offset > 0.0 {
+            let limit = (self.pcm_seek_offset.ceil() * 1_048_576.0) as u64;
+            let seek = self.seek_bytes.load(Ordering::Acquire).min(limit);
+            if seek > self.last_seek_bytes {
+                self.last_seek_bytes = seek;
+                self.last_pcm_activity = Some(now);
+            }
+        }
         if bytes > self.last_observed_pcm_bytes {
             self.last_observed_pcm_bytes = bytes;
             self.last_pcm_activity = Some(now);
@@ -1532,11 +1647,19 @@ impl AudioEngine {
         self.is_playing = false;
         self.paused = false;
         self.autoplay_on_load = false;
+        self.current_url.clear();
         trim_allocator();
         vec![AudioUpdate::PlayState(false), AudioUpdate::TrackFinished]
     }
 
     pub fn drain_events(&mut self) -> Vec<AudioUpdate> {
+        if self.backend.as_ref().is_some_and(|b| b.lock().unwrap().device_lost()) {
+            self.stop();
+            self.backend.as_ref().unwrap().lock().unwrap().release_device();
+            return vec![AudioUpdate::PlayState(false), AudioUpdate::Error(
+                "Audio output disconnected. Reconnect it and press Play to retry.".into(),
+            )];
+        }
         let mut updates = Vec::new();
         while let Ok((generation, event)) = self.event_rx.try_recv() {
             if generation != self.generation.load(Ordering::Acquire) {
@@ -1734,6 +1857,21 @@ mod tests {
         engine.current_url = "https://www.youtube.com/watch?v=abcdefghijk".into();
         engine.autoplay_on_load = true;
         engine
+    }
+
+    #[test]
+    fn pipe_seek_progress_credits_only_the_prefix_and_keeps_the_stall_limit() {
+        let mut engine = loading_engine();
+        engine.pcm_seek_offset = 300.0;
+        engine.stream_spawned.store(true, Ordering::Release);
+        let start = Instant::now();
+        for i in 0..4 {
+            engine.seek_bytes.store(i * 1024, Ordering::Release);
+            assert!(engine.check_stream_progress(start + Duration::from_secs(i * 7)).is_empty());
+        }
+        assert!(!engine.check_stream_progress(start + Duration::from_secs(30)).is_empty());
+        assert_eq!(engine.network_retries, 1);
+        assert_eq!(engine.seek_bytes.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -2065,6 +2203,18 @@ mod tests {
     }
 
     #[test]
+    fn play_reloads_after_failure_or_finish_but_resumes_a_paused_load() {
+        let mut engine = loading_engine();
+        engine.set_paused(true);
+        assert!(!engine.current_url.is_empty());
+        engine.set_paused(false);
+        engine.handle_eof();
+        assert!(engine.current_url.is_empty());
+        engine.stop();
+        assert!(engine.current_url.is_empty());
+    }
+
+    #[test]
     fn mid_load_pause_overrides_autoplay() {
         let mut engine = loading_engine();
         assert!(engine.autoplay_on_load);
@@ -2118,8 +2268,7 @@ mod tests {
         assert_eq!(wakeups.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn native_duration_probe_skips_known_and_discards_superseded_results() {
+    fn short_wav() -> Vec<u8> {
         // A 10 ms 48 kHz, mono, signed 16-bit WAV.
         let mut wav = b"RIFF".to_vec();
         wav.extend(996u32.to_le_bytes());
@@ -2132,8 +2281,13 @@ mod tests {
         wav.extend(b"data");
         wav.extend(960u32.to_le_bytes());
         wav.resize(1004, 0);
+        wav
+    }
+
+    #[test]
+    fn native_duration_probe_skips_known_and_discards_superseded_results() {
         let path = std::env::temp_dir().join(format!("fp-duration-{}.wav", std::process::id()));
-        std::fs::write(&path, wav).unwrap();
+        std::fs::write(&path, short_wav()).unwrap();
         let (notify, wake) = mpsc::channel();
         let mut engine = AudioEngine::new(move || {
             let _ = notify.send(());
@@ -2303,6 +2457,48 @@ mod tests {
             engine
         };
         drop(dummy_backend);
+    }
+
+    #[test]
+    fn local_mutation_retires_only_matching_decoders_and_blocks_reprepare() {
+        let mut engine = loading_engine();
+        engine.current_url = "/music/current.wav".into();
+        engine.is_playing = true;
+        let next = std::env::temp_dir().join(format!("fp-next-{}.wav", std::process::id()));
+        std::fs::write(&next, short_wav()).unwrap();
+        let path = next.to_str().unwrap();
+        engine.prepare_gapless(path, None, None);
+        let slot = engine.gapless.as_mut().unwrap();
+        slot.worker.take().unwrap().join().unwrap();
+        let sink = Arc::downgrade(&slot.sink);
+        let cancel = Arc::clone(&slot.cancel);
+        let release = engine.begin_local_mutation(path).unwrap();
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(engine.is_playing);
+        assert!(engine.gapless.is_none());
+        engine.prepare_gapless(path, None, None);
+        assert!(engine.gapless.is_none());
+        engine.play(path);
+        assert_eq!(engine.current_url, "/music/current.wav");
+        assert!(sink
+            .upgrade()
+            .unwrap()
+            .inner
+            .lock()
+            .unwrap()
+            .native
+            .is_some());
+        thread::spawn(release).join().unwrap().unwrap();
+        assert!(sink.upgrade().is_none());
+        std::fs::remove_file(&next).unwrap();
+        engine.finish_local_mutation();
+        engine.prepare_gapless(path, None, None);
+        assert!(engine.gapless.is_some());
+        let release = engine.begin_local_mutation("/music/current.wav").unwrap();
+        assert!(!engine.is_playing);
+        assert!(engine.current_url.is_empty());
+        thread::spawn(release).join().unwrap().unwrap();
+        engine.finish_local_mutation();
     }
 
     #[test]

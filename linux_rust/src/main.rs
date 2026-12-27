@@ -142,7 +142,10 @@ struct AppState {
     radio_fetching: bool,
     radio_gen: u64,
     prewarm_triggered_url: String,
-    tiktok_ready_track: Option<Track>,
+    tiktok_ready_track: Option<local::ConfirmedFile>,
+    pending_rename: Option<local::ConfirmedFile>,
+    pending_delete: Option<local::ConfirmedFile>,
+    local_scan: Option<Arc<()>>,
     spotify_cancel: Option<Arc<AtomicBool>>,
     track_model: Rc<VecModel<TrackItem>>,
     up_next_model: Rc<VecModel<TrackItem>>,
@@ -222,6 +225,13 @@ fn save_current_session(state: &AppState) {
     }
 }
 
+fn radio_intent_unchanged(
+    audio: &AudioEngine, generation: u64, expected: u64, deadline: Option<std::time::Instant>,
+) -> bool {
+    generation == expected && !audio.paused && !audio.is_playing && !audio.autoplay_on_load
+        && deadline.is_none_or(|end| std::time::Instant::now() < end)
+}
+
 fn format_sleep_remaining(deadline: Option<std::time::Instant>, mode: SleepMode) -> String {
     match mode {
         SleepMode::Off => String::new(),
@@ -274,8 +284,7 @@ fn build_jam_payload(state: &AppState) -> jam::JamPayload {
         Some(t) => (t.url.clone(), t.title.clone(), t.artist.clone(), t.source.clone()),
         None => (String::new(), String::new(), String::new(), String::new()),
     };
-    let paused = state.current_track.is_none()
-        || !(state.audio.is_playing || state.audio.autoplay_on_load);
+    let paused = state.current_track.is_none() || !state.audio.is_playing;
     let host_name =
         config::resolve_welcome_name(&state.config.display_name).unwrap_or_else(|| "Host".into());
     jam::JamPayload {
@@ -358,7 +367,7 @@ fn apply_guest_jam_state(state: &mut AppState, ui: &AppWindow, payload: jam::Jam
     } else {
         if !state.audio.is_playing && !state.audio.autoplay_on_load {
             state.audio.set_paused(false);
-            ui.set_is_playing(true);
+            ui.set_is_playing(state.audio.is_playing);
             sync_external_media_state(state);
         }
         if jam::should_nudge_seek(state.audio.position, target_pos) {
@@ -665,9 +674,10 @@ fn apply_refreshed_local_metadata(
     for entry in &mut state.local_tracks {
         update_entry(entry);
     }
-    for entry in &mut state.queue {
+    for entry in state.queue.iter_mut().chain(state.up_next.tracks_mut()) {
         update_entry(entry);
     }
+    refresh_up_next_ui(state, ui);
     if let Some(cur) = state.current_track.as_mut() {
         if cur.url == target_str || cur.id == target_str {
             cur.title.clone_from(&refreshed.title);
@@ -1063,7 +1073,7 @@ fn flush_dirty_volume(state: &mut AppState) {
 }
 
 fn push_discord_rpc(state: &AppState) {
-    let playing = state.audio.is_playing || state.audio.autoplay_on_load;
+    let playing = state.audio.is_playing;
     state.discord_rpc.update(discord_rpc::PlaybackSnapshot {
         track: state.current_track.clone().filter(|_| playing || state.audio.paused),
         playing,
@@ -1078,7 +1088,7 @@ fn push_discord_rpc(state: &AppState) {
 fn sync_external_media_state(state: &AppState) {
     push_discord_rpc(state);
 
-    let playing = state.audio.is_playing || state.audio.autoplay_on_load;
+    let playing = state.audio.is_playing;
     let status_str = if state.current_track.is_some() && playing {
         "Playing"
     } else if state.current_track.is_some() && state.audio.paused {
@@ -1133,8 +1143,32 @@ fn sync_external_media_state(state: &AppState) {
     });
 }
 
+fn track_to_reload<'a>(
+    cmd: &remote::MediaCommand,
+    audio: &AudioEngine,
+    selected: Option<&'a Track>,
+) -> Option<&'a Track> {
+    selected.filter(|_| {
+        audio.current_url.is_empty()
+            && matches!(cmd, remote::MediaCommand::Play | remote::MediaCommand::Toggle)
+    })
+}
+
 fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::MediaCommand) {
+    #[cfg(windows)]
+    if matches!(cmd, remote::MediaCommand::Activate | remote::MediaCommand::JoinJam(_)) {
+        ui.window().with_winit_window(|window| {
+            window.set_minimized(false);
+            window.focus_window();
+        });
+    }
+    if let Some(track) = track_to_reload(&cmd, &state.audio, state.current_track.as_ref()) {
+        play_track(state, ui, track.clone(), state.playing_index);
+        return;
+    }
     match cmd {
+        #[cfg(windows)]
+        remote::MediaCommand::Activate => {}
         remote::MediaCommand::Toggle => {
             if state.current_track.is_none() && !state.queue.is_empty() {
                 let queue_len = state.queue.len();
@@ -1143,7 +1177,7 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
             } else {
                 let paused = state.audio.paused;
                 state.audio.toggle_play_pause();
-                ui.set_is_playing(state.audio.is_playing || state.audio.autoplay_on_load);
+                ui.set_is_playing(state.audio.is_playing);
                 if state.audio.paused != paused {
                     if state.audio.paused {
                         cancel_sleep_fade_if_active(state, ui);
@@ -1161,12 +1195,13 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
                 play_track_at(state, ui, idx);
             } else if state.audio.paused || !state.audio.is_playing {
                 state.audio.set_paused(false);
-                ui.set_is_playing(true);
+                ui.set_is_playing(state.audio.is_playing);
                 sync_external_media_state(state);
                 publish_jam_state(state);
             }
         }
         remote::MediaCommand::Pause => {
+            state.radio_gen = state.radio_gen.wrapping_add(1);
             if state.current_track.is_some()
                 && (state.audio.is_playing || state.audio.autoplay_on_load)
             {
@@ -1411,13 +1446,30 @@ fn resolve_picker_track(
     }
 }
 
+fn persistence_error(ui: &AppWindow, message: &str) {
+    // Only Library has a status footer.
+    if ui.get_active_tab() == "home" {
+        ui.set_active_tab("library".into());
+    }
+    set_status(ui, message, true);
+}
+
+fn playlist_result<T>(ui: &AppWindow, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            persistence_error(ui, &format!("Could not save playlists: {error}"));
+            None
+        }
+    }
+}
+
 fn add_track_to_playlist_and_sync(
     state: &mut AppState,
     ui: &AppWindow,
     pidx: usize,
     track: Track,
     q: &str,
-    created_name: Option<&str>,
 ) {
     match state.storage.add_track_to_playlist_checked(pidx, &track) {
         Ok(AddTrackStatus::Added) => {
@@ -1440,11 +1492,7 @@ fn add_track_to_playlist_and_sync(
             if ui.get_active_tab() == "home" {
                 refresh_home(state, ui);
             }
-            if let Some(name) = created_name {
-                set_status(ui, &format!("Created '{name}' and added track"), false);
-            } else {
-                set_status(ui, "Added to playlist", false);
-            }
+            set_status(ui, "Added to playlist", false);
         }
         Ok(AddTrackStatus::Duplicate) => {
             let pl_name = state
@@ -1455,7 +1503,8 @@ fn add_track_to_playlist_and_sync(
                 .unwrap_or("playlist");
             set_status(ui, &format!("Already in '{pl_name}'"), false);
         }
-        Ok(AddTrackStatus::InvalidPlaylist) | Err(_) => {}
+        Ok(AddTrackStatus::InvalidPlaylist) => persistence_error(ui, "Playlist unavailable"),
+        Err(error) => persistence_error(ui, &format!("Could not save playlist: {error}")),
     }
 }
 
@@ -1479,7 +1528,7 @@ fn toggle_and_sync_favorite(state: &mut AppState, ui: &AppWindow, track: &Track)
     let favorite = match state.storage.toggle_favorite(track) {
         Ok(favorite) => favorite,
         Err(error) => {
-            set_status(ui, &format!("Could not update favorites: {error}"), true);
+            persistence_error(ui, &format!("Could not update favorites: {error}"));
             return;
         }
     };
@@ -2033,6 +2082,7 @@ fn start_save_to_local(state: &AppState, ui: &AppWindow, track: Track) {
                         let title = saved_track.title.clone();
                         with_global_state(|rc| {
                             let mut s = rc.borrow_mut();
+                            restart_pending_scan(&mut s, &ui);
                             if !s.local_tracks.iter().any(|t| t.url == saved_track.url) {
                                 s.local_tracks.push(saved_track);
                                 s.local_tracks.sort_by(|a, b| {
@@ -2176,6 +2226,10 @@ fn play_track_at(state: &mut AppState, ui: &AppWindow, idx: usize) {
 }
 
 fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<usize>) {
+    if state.audio.file_is_mutating(&track.url) {
+        set_status(ui, "This file is being changed. Try again shortly.", true);
+        return;
+    }
     if idx.is_some() {
         state.last_main_queue_index = idx;
     }
@@ -2253,7 +2307,7 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         &if will_buffer {
             format!("Buffering: {}", track.title)
         } else {
-            format!("Playing: {}", track.title)
+            format!("Loading: {}", track.title)
         },
         false,
     );
@@ -2265,6 +2319,7 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         (track.duration > 0).then_some(track.duration as f64),
     );
     state.audio.allow_alternate(&track);
+    ui.set_is_playing(state.audio.is_playing);
 
     sync_external_media_state(state);
     publish_jam_state(state);
@@ -2482,24 +2537,187 @@ fn rewrite_track_path(track: &mut Track, old_path: &str, new_path: &str, new_tit
     }
 }
 
+fn capture_local_row(queue: &[Track], idx: i32, ui: &AppWindow) -> Option<local::ConfirmedFile> {
+    let track = queue
+        .get(idx as usize)
+        .filter(|t| is_local_track_source(&t.source))?;
+    local::ConfirmedFile::capture(track)
+        .map_err(|e| {
+            set_status(ui, &format!("Could not verify local file: {e}"), true);
+        })
+        .ok()
+}
+
+fn apply_local_delete(state: &mut AppState, ui: &AppWindow, track: Track) {
+    state.local_tracks.retain(|local| local.url != track.url);
+    state.up_next.remove_local_path(&track.url);
+    refresh_up_next_ui(state, ui);
+    // The user may have switched lists while the worker was closing the file.
+    if let Some(i) = state.queue.iter().position(|t| t.url == track.url) {
+        state.queue.retain(|queued| queued.url != track.url);
+        state.playing_index = state.current_track.as_ref().and_then(|current| {
+            state
+                .queue
+                .iter()
+                .position(|queued| queued.identity_eq(current))
+        });
+        state
+            .shuffle
+            .sync_removed(i, state.queue.len(), state.playing_index);
+        state.audio.cancel_gapless();
+        state.prewarm_triggered_url.clear();
+        ui.set_playing_index(
+            state
+                .playing_index
+                .map(|playing| playing as i32)
+                .unwrap_or(-1),
+        );
+        let selected = ui.get_selected_index();
+        ui.set_selected_index(if selected == i as i32 {
+            -1
+        } else if selected > i as i32 {
+            selected - 1
+        } else {
+            selected
+        });
+    }
+    let path = Path::new(&track.url);
+    let tiktok_dir = state.config.resolved_tiktok_dir();
+    if path.parent() == Some(tiktok_dir.as_path()) {
+        if let Some(filename) = path.file_name().and_then(|s| s.to_str()) {
+            let _ =
+                tiktok::TiktokIndex::load(&tiktok_dir).remove_by_filename(&tiktok_dir, filename);
+        }
+    }
+    let saved = state.storage.remove_local_track_path(&track.url);
+    let query = ui.get_search_query().to_string();
+    refresh_view_for_source(state, ui, &query);
+    refresh_playlist_names(state, ui);
+    match saved {
+        Ok(_) => set_status(ui, &format!("Deleted {}", track.title), false),
+        Err(e) => set_status(
+            ui,
+            &format!("File deleted. Could not update library: {e}"),
+            true,
+        ),
+    }
+}
+
+fn run_local_mutation<T: Send + 'static>(
+    state: &mut AppState,
+    ui: &AppWindow,
+    path: &str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    finish: impl FnOnce(&mut AppState, &AppWindow, Result<T, String>) + Send + 'static,
+) -> Result<(), String> {
+    let release = state.audio.begin_local_mutation(path)?;
+    if state
+        .current_track
+        .as_ref()
+        .is_some_and(|track| state.audio.file_is_mutating(&track.url))
+    {
+        state.current_track = None;
+        state.playing_index = None;
+        state.playing_playlist_id = None;
+        ui.set_playing_playlist_index(-1);
+        ui.set_playing_index(-1);
+        ui.set_current_title("Nothing playing".into());
+        ui.set_current_artist("Pick a track from the list".into());
+        ui.set_current_has_art(false);
+        ui.set_current_art(Image::default());
+        ui.set_current_is_fav(false);
+        ui.set_is_playing(false);
+        ui.set_is_buffering(false);
+        ui.set_position_sec(0.0);
+        ui.set_duration_sec(0.0);
+        ui.set_position_str("0:00".into());
+        ui.set_duration_str("0:00".into());
+        let theme = ui.global::<Theme>();
+        theme.set_ambient_color(theme.get_accent_color());
+        state.prewarm.cancel();
+        state
+            .play_tracker
+            .flush_remaining(&stats::default_stats_path());
+        sync_external_media_state(state);
+    }
+    let weak = ui.as_weak();
+    std::thread::Builder::new()
+        .name("local-mutation".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let result = release().and_then(|()| work());
+            trim_allocator();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.upgrade() else { return };
+                with_global_state(|rc| {
+                    let mut state = rc.borrow_mut();
+                    state.audio.finish_local_mutation();
+                    if result.is_ok() {
+                        restart_pending_scan(&mut state, &ui);
+                    }
+                    finish(&mut state, &ui, result);
+                });
+            });
+        })
+        .map_err(|e| {
+            state.audio.finish_local_mutation();
+            format!("Could not start local file operation: {e}")
+        })?;
+    Ok(())
+}
+
 fn rename_local_track(
     state: &mut AppState,
     ui: &AppWindow,
+    file: local::ConfirmedFile,
+    new_title: String,
+    play: bool,
+) {
+    let path = file.track.url.clone();
+    let old = path.clone();
+    let started = run_local_mutation(
+        state,
+        ui,
+        &path,
+        move || {
+            file.rename(&new_title)
+                .map_err(|e| format!("Rename failed: {e}"))
+        },
+        move |state, ui, result| match result {
+            Ok((path, title)) => {
+                let (track, saved) = apply_local_rename(state, ui, &old, path, title);
+                if play {
+                    play_tiktok_track(state, ui, track.clone());
+                }
+                match saved {
+                    Ok(_) => set_status(ui, &format!("Renamed to {}", track.title), false),
+                    Err(e) => set_status(
+                        ui,
+                        &format!("File renamed. Could not update library: {e}"),
+                        true,
+                    ),
+                }
+            }
+            Err(e) => set_status(ui, &e, true),
+        },
+    );
+    if let Err(e) = started {
+        set_status(ui, &e, true);
+    }
+}
+
+fn apply_local_rename(
+    state: &mut AppState,
+    ui: &AppWindow,
     old_path: &str,
-    new_title: &str,
-) -> Result<Track, String> {
+    new_path: PathBuf,
+    sanitized_title: String,
+) -> (Track, std::io::Result<bool>) {
     let old = Path::new(old_path);
-    let (new_path, sanitized_title) =
-        local::rename_local_file(old, new_title).map_err(|e| format!("Rename failed: {e}"))?;
     let new_path_str = new_path.to_string_lossy().to_string();
 
     let mut updated_track = None;
-    for t in &mut state.local_tracks {
-        if rewrite_track_path(t, old_path, &new_path_str, &sanitized_title) && updated_track.is_none() {
-            updated_track = Some(t.clone());
-        }
-    }
-    for t in &mut state.queue {
+    for t in state.local_tracks.iter_mut().chain(&mut state.queue).chain(state.up_next.tracks_mut()) {
         if rewrite_track_path(t, old_path, &new_path_str, &sanitized_title) && updated_track.is_none() {
             updated_track = Some(t.clone());
         }
@@ -2521,13 +2739,16 @@ fn rename_local_track(
         new_path.file_name().and_then(|n| n.to_str()),
     ) {
         let tiktok_dir = state.config.resolved_tiktok_dir();
-        let mut idx = tiktok::TiktokIndex::load(&tiktok_dir);
-        let _ = idx.update_track(&tiktok_dir, old_name, new_name, &sanitized_title);
+        if old.parent() == Some(tiktok_dir.as_path()) {
+            let mut idx = tiktok::TiktokIndex::load(&tiktok_dir);
+            let _ = idx.update_track(&tiktok_dir, old_name, new_name, &sanitized_title);
+        }
     }
 
-    let _ = state
+    let saved = state
         .storage
         .update_local_track_path(old_path, &new_path_str, &sanitized_title);
+    refresh_up_next_ui(state, ui);
 
     let q = ui.get_search_query().to_string();
     match state.active_source {
@@ -2551,25 +2772,61 @@ fn rename_local_track(
         }
     }
 
-    Ok(updated_track.unwrap_or_else(|| local::track_from_local_path(&new_path)))
+    (updated_track.unwrap_or_else(|| local::track_from_local_path(&new_path)), saved)
 }
 
 fn finalize_tiktok_ready_track(
     state: &mut AppState,
     ui: &AppWindow,
     edited_title: &str,
-) -> Option<Track> {
-    let mut track = state.tiktok_ready_track.take()?;
+    play: bool,
+) {
+    let Some(file) = state.tiktok_ready_track.take() else {
+        return;
+    };
     let trimmed = edited_title.trim();
-    if !trimmed.is_empty() && trimmed != track.title {
-        if let Ok(updated) = rename_local_track(state, ui, &track.url, trimmed) {
-            track = updated;
-        }
+    if !trimmed.is_empty() && trimmed != file.track.title {
+        rename_local_track(state, ui, file, trimmed.to_owned(), play);
+    } else if play {
+        play_tiktok_track(state, ui, file.track);
     }
-    Some(track)
 }
 
-fn spawn_local_scan(weak: slint::Weak<AppWindow>, dirs: Vec<PathBuf>) {
+fn play_tiktok_track(s: &mut AppState, ui: &AppWindow, track: Track) {
+    s.playing_playlist_id = None;
+    ui.set_playing_playlist_index(-1);
+    let idx = if let Some(pos) = s.queue.iter().position(|t| t.url == track.url) {
+        pos
+    } else {
+        let is_fav = s.storage.is_favorite(&track);
+        ensure_track_art(&track, &mut s.art_cache, &s.art);
+        s.track_model
+            .push(track_to_item(&track, is_fav, &s.art_cache));
+        s.queue.push(track.clone());
+        s.shuffle.sync_appended(s.queue.len(), s.playing_index);
+        s.prewarm_triggered_url.clear();
+        s.queue.len() - 1
+    };
+    s.shuffle.on_user_select(idx, s.queue.len());
+    play_track(s, ui, track, Some(idx));
+}
+
+fn restart_pending_scan(state: &mut AppState, ui: &AppWindow) {
+    if state.local_scan.is_some() {
+        spawn_local_scan(state, ui.as_weak());
+    }
+}
+
+fn finish_local_scan(active: &mut Option<Arc<()>>, generation: &Arc<()>) -> bool {
+    active
+        .take_if(|current| Arc::ptr_eq(current, generation))
+        .is_some()
+}
+
+fn spawn_local_scan(state: &mut AppState, weak: slint::Weak<AppWindow>) {
+    let dirs = state.config.all_scan_dirs();
+    let generation = Arc::new(());
+    state.local_scan = Some(Arc::clone(&generation));
     let _ = std::thread::Builder::new()
         .name("local-scan".into())
         .stack_size(256 * 1024)
@@ -2588,6 +2845,9 @@ fn spawn_local_scan(weak: slint::Weak<AppWindow>, dirs: Vec<PathBuf>) {
                 let Some(ui) = weak.upgrade() else { return };
                 with_global_state(|rc| {
                     let mut state = rc.borrow_mut();
+                    if !finish_local_scan(&mut state.local_scan, &generation) {
+                        return;
+                    }
                     state.local_tracks = tracks;
                     if state.active_source == SourceMode::Local {
                         let q = ui.get_search_query().to_string();
@@ -2641,6 +2901,7 @@ fn main() {
         remote::CliAction::RunApp => {}
         remote::CliAction::Remote(req) => std::process::exit(remote::run_cli_remote(req)),
         remote::CliAction::JoinJam(code) => {
+            #[cfg(not(windows))]
             if remote::try_send_join_jam(&code).is_ok() {
                 return;
             }
@@ -2660,7 +2921,25 @@ fn main() {
         }
     }
 
-    let (config, config_path) = AppConfig::load_or_create();
+    #[cfg(windows)]
+    let mut instance = match remote::activation::Instance::claim(startup_join_jam.as_deref()) {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("Could not activate FlyPlayer: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let config_path = config::find_config_path();
+    let (config, config_error) = match AppConfig::load_or_create(&config_path) {
+        Ok(config) => (config, None),
+        Err(error) => {
+            let message = format!("Cannot load config.config: {error}");
+            eprintln!("{}: {message}", config_path.display());
+            (AppConfig::default(), Some(message))
+        }
+    };
     autostart::sync_if_enabled(config.launch_on_startup);
     let watcher = ConfigWatcher::new(config_path);
     let storage = Storage::new_default();
@@ -2747,7 +3026,6 @@ fn main() {
                         }
                         AudioUpdate::Buffering(buffering) => ui.set_is_buffering(buffering),
                         AudioUpdate::PlayState(playing) => {
-                            let was_buffering = ui.get_is_buffering();
                             ui.set_is_buffering(false);
                             ui.set_is_playing(playing);
                             if playing {
@@ -2766,7 +3044,8 @@ fn main() {
                                     }
                                 }
                             }
-                            if playing && was_buffering {
+                            if playing {
+                                publish_jam_state(&state);
                                 if let Some(track) = &state.current_track {
                                     set_status(&ui, &format!("Playing: {}", track.title), false);
                                 }
@@ -2781,6 +3060,7 @@ fn main() {
                             ui.set_is_buffering(false);
                             state.play_tracker.on_finished(&stats::default_stats_path());
                             if state.sleep_mode == SleepMode::EndOfTrack {
+                                state.radio_gen = state.radio_gen.wrapping_add(1);
                                 state.sleep_mode = SleepMode::Off;
                                 state.sleep_deadline = None;
                                 ui.set_sleep_mode(0);
@@ -2845,14 +3125,13 @@ fn main() {
                                                         with_global_state(|rc| {
                                                             let mut s = rc.borrow_mut();
                                                             s.radio_fetching = false;
-                                                            let still_eligible = s.radio_gen
-                                                                == expected_radio_gen
+                                                            let still_eligible = radio_intent_unchanged(
+                                                                &s.audio, s.radio_gen, expected_radio_gen, s.sleep_deadline,
+                                                            )
                                                                 && s.config.radio_autoplay
                                                                 && s.audio.repeat_mode == RepeatMode::Off
                                                                 && s.jam.role() != jam::JamRole::Guest
                                                                 && s.sleep_mode != SleepMode::EndOfTrack
-                                                                && !s.audio.paused
-                                                                && !s.audio.is_playing
                                                                 && s.up_next.is_empty()
                                                                 && s.current_track
                                                                     .as_ref()
@@ -3062,6 +3341,10 @@ fn main() {
             });
         }
     };
+    #[cfg(windows)]
+    if let Err(error) = instance.listen(dispatch_media_cmd.clone()) {
+        eprintln!("Could not listen for FlyPlayer activations: {error}");
+    }
     let remote_server =
         remote::RemoteServer::start(Arc::clone(&remote_status), dispatch_media_cmd.clone());
     let mpris = mpris::MprisHandle::start(dispatch_media_cmd.clone());
@@ -3103,6 +3386,9 @@ fn main() {
         radio_gen: 0,
         prewarm_triggered_url: String::new(),
         tiktok_ready_track: None,
+        pending_rename: None,
+        pending_delete: None,
+        local_scan: None,
         spotify_cancel: None,
         track_model,
         up_next_model,
@@ -3157,7 +3443,9 @@ fn main() {
     {
         let mut s = state.borrow_mut();
         refresh_playlist_names(&mut s, &ui);
-        if s.config.start_on_home {
+        if let Some(message) = config_error {
+            persistence_error(&ui, &message);
+        } else if s.config.start_on_home {
             refresh_home(&mut s, &ui);
         } else {
             refresh_view_for_source(&mut s, &ui, "");
@@ -3421,8 +3709,7 @@ fn main() {
                 }
                 if s.active_source == SourceMode::Local && s.local_tracks.is_empty() {
                     set_status(&ui, "Scanning local music folders...", false);
-                    let dirs = s.config.all_scan_dirs();
-                    spawn_local_scan(weak.clone(), dirs);
+                    spawn_local_scan(&mut s, weak.clone());
                 } else {
                     let q = ui.get_search_query().to_string();
                     if matches!(s.active_source, SourceMode::YouTube | SourceMode::SoundCloud) && !q.trim().is_empty() {
@@ -3645,20 +3932,23 @@ fn main() {
                     set_status(&ui, "Scanning selected folder...", false);
                 }
                 let dir_str = dir.to_string_lossy().to_string();
-                let mut dirs = Vec::new();
                 with_global_state(|rc| {
                     let mut s = rc.borrow_mut();
                     if !s.config.local_folders.iter().any(|f| f == &dir_str) {
-                        s.config.local_folders.push(dir_str);
-                        s.config.clamp();
-                        let path = s.watcher.path.clone();
-                        if s.config.save(&path).is_ok() {
-                            s.watcher.mark_synced();
+                        let mut config = s.config.clone();
+                        config.local_folders.push(dir_str);
+                        config.clamp();
+                        if let Err(error) = config.save(&s.watcher.path) {
+                            if let Some(ui) = weak.upgrade() {
+                                persistence_error(&ui, &format!("Cannot save folder: {error}"));
+                            }
+                            return;
                         }
+                        s.config = config;
+                        s.watcher.mark_synced();
                     }
-                    dirs = s.config.all_scan_dirs();
+                    spawn_local_scan(&mut s, weak.clone());
                 });
-                spawn_local_scan(weak.clone(), dirs);
             }
         });
     }
@@ -3961,6 +4251,7 @@ fn main() {
                             let title = mp3_track.title.clone();
                             with_global_state(|rc| {
                                 let mut s = rc.borrow_mut();
+                                restart_pending_scan(&mut s, &ui);
                                 let already = s.local_tracks.iter().any(|t| {
                                     t.url == mp3_track.url || t.identity_eq(&mp3_track)
                                 });
@@ -4111,7 +4402,7 @@ fn main() {
                     Some((pl.id.clone(), pos, target))
                 });
                 if let Some((pl_id, pos, target)) = removal {
-                    if s.storage.remove_track_from_playlist(pi, pos).unwrap_or(false) {
+                    if let Some(true) = playlist_result(&ui, s.storage.remove_track_from_playlist(pi, pos)) {
                         if s.playing_playlist_id.as_ref() == Some(&pl_id) {
                             if let Some(idx) = s.queue.iter().position(|t| t.identity_eq(&target)) {
                                 s.queue.remove(idx);
@@ -4154,7 +4445,7 @@ fn main() {
                 }
                 let to = to_i64 as usize;
                 let pl_id = s.storage.playlists().get(pi).map(|p| p.id.clone());
-                if s.storage.move_track_in_playlist(pi, ti, to).unwrap_or(false) {
+                if let Some(true) = playlist_result(&ui, s.storage.move_track_in_playlist(pi, ti, to)) {
                     if let Some(pid) = pl_id {
                         if s.playing_playlist_id.as_ref() == Some(&pid) {
                             if let Some(pl) = s.storage.playlists().get(pi) {
@@ -4428,7 +4719,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                if let Ok(idx) = s.storage.create_playlist(name.as_str()) {
+                if let Some(idx) = playlist_result(&ui, s.storage.create_playlist(name.as_str())) {
                     let id = s.storage.playlists()[idx].id.clone();
                     s.expanded_playlists.insert(id);
                     refresh_playlist_names(&mut s, &ui);
@@ -4449,7 +4740,7 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Some(idx) = playlist_storage_index(&s, pidx) else { return };
-                if s.storage.rename_playlist(idx, name.as_str()).unwrap_or(false) {
+                if let Some(true) = playlist_result(&ui, s.storage.rename_playlist(idx, name.as_str())) {
                     refresh_playlist_names(&mut s, &ui);
                     if s.active_source == SourceMode::Playlists {
                         let q = ui.get_search_query().to_string();
@@ -4465,16 +4756,13 @@ fn main() {
         ui.on_open_rename_track(move |idx| {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
-                let s = rc.borrow();
-                let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = s.queue.get(i) else { return };
-                if !is_local_track_source(&track.source) {
-                    return;
-                }
+                let mut s = rc.borrow_mut();
+                s.pending_rename = capture_local_row(&s.queue, idx, &ui);
+                let Some(file) = &s.pending_rename else { return };
                 ui.set_rename_track_mode(true);
                 ui.set_modal_is_rename(false);
                 ui.set_rename_track_index(idx);
-                ui.set_modal_input(track.title.as_str().into());
+                ui.set_modal_input(file.track.title.as_str().into());
                 ui.set_show_name_modal(true);
             });
         });
@@ -4486,19 +4774,12 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(i) = usize::try_from(idx) else { return };
-                let Some(old_path) = s
-                    .queue
-                    .get(i)
-                    .filter(|t| is_local_track_source(&t.source))
-                    .map(|t| t.url.clone())
-                else {
+                let Some(file) = s.pending_rename.take() else { return };
+                if !file.matches_row(s.queue.get(idx as usize)) || file.revalidate().is_err() {
+                    set_status(&ui, local::FILE_CHANGED, true);
                     return;
-                };
-                match rename_local_track(&mut s, &ui, &old_path, new_title.as_str()) {
-                    Ok(updated) => set_status(&ui, &format!("Renamed to {}", updated.title), false),
-                    Err(e) => set_status(&ui, &e, true),
                 }
+                rename_local_track(&mut s, &ui, file, new_title.to_string(), false);
             });
         });
     }
@@ -4508,17 +4789,11 @@ fn main() {
         ui.on_open_delete_track(move |idx| {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
-                let state = rc.borrow();
-                let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = state
-                    .queue
-                    .get(i)
-                    .filter(|track| is_local_track_source(&track.source))
-                else {
-                    return;
-                };
+                let mut s = rc.borrow_mut();
+                s.pending_delete = capture_local_row(&s.queue, idx, &ui);
+                let Some(file) = &s.pending_delete else { return };
                 ui.set_delete_track_index(idx);
-                ui.set_delete_track_title(track.title.as_str().into());
+                ui.set_delete_track_title(file.track.title.as_str().into());
                 ui.set_show_delete_modal(true);
             });
         });
@@ -4530,99 +4805,31 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut state = rc.borrow_mut();
-                let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = state
-                    .queue
-                    .get(i)
-                    .filter(|track| is_local_track_source(&track.source))
-                    .cloned()
-                else {
+                let Some(file) = state.pending_delete.take() else {
                     return;
                 };
-                let Some(filename) = Path::new(&track.url)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                else {
-                    set_status(&ui, "Failed to delete track: invalid filename", true);
+                if !file.matches_row(state.queue.get(idx as usize)) || file.revalidate().is_err() {
+                    set_status(&ui, local::FILE_CHANGED, true);
                     return;
-                };
-
-                let was_playing =
-                    state.current_track.as_ref().is_some_and(|current| {
-                        current.url == track.url || current.identity_eq(&track)
-                    }) || state.audio.current_url == track.url;
-                let selected_index = ui.get_selected_index();
-                if was_playing {
-                    state.audio.stop();
-                    state.current_track = None;
-                    state.playing_index = None;
-                    state.playing_playlist_id = None;
-                    ui.set_playing_playlist_index(-1);
-                    ui.set_playing_index(-1);
-                    ui.set_current_title("Nothing playing".into());
-                    ui.set_current_artist("Pick a track from the list".into());
-                    ui.set_current_has_art(false);
-                    ui.set_current_art(Image::default());
-                    ui.set_current_is_fav(false);
-                    ui.set_is_playing(false);
-                    ui.set_is_buffering(false);
-                    ui.set_position_sec(0.0);
-                    ui.set_duration_sec(0.0);
-                    ui.set_position_str("0:00".into());
-                    ui.set_duration_str("0:00".into());
-                    let theme = ui.global::<Theme>();
-                    theme.set_ambient_color(theme.get_accent_color());
-                    state.prewarm.cancel();
-                    state.play_tracker.flush_remaining(&stats::default_stats_path());
-                    sync_external_media_state(&state);
                 }
-                if let Err(err) = std::fs::remove_file(&track.url) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        set_status(&ui, &format!("Failed to delete track: {err}"), true);
-                        return;
-                    }
-                }
-
-                state
-                    .local_tracks
-                    .retain(|local| local.url != track.url && local.id != track.url);
-                state
-                    .queue
-                    .retain(|queued| queued.url != track.url && queued.id != track.url);
-                state.playing_index = state.current_track.as_ref().and_then(|current| {
-                    state
-                        .queue
-                        .iter()
-                        .position(|queued| queued.identity_eq(current))
-                });
-                let current = state.playing_index;
-                let queue_len = state.queue.len();
-                state.shuffle.sync_removed(i, queue_len, current);
-                state.audio.cancel_gapless();
-                state.prewarm_triggered_url.clear();
-                ui.set_playing_index(
-                    state
-                        .playing_index
-                        .map(|playing| playing as i32)
-                        .unwrap_or(-1),
+                let path = file.track.url.clone();
+                let started = run_local_mutation(
+                    &mut state,
+                    &ui,
+                    &path,
+                    move || {
+                        file.delete()
+                            .map_err(|e| format!("Failed to delete track: {e}"))?;
+                        Ok(file.track)
+                    },
+                    |state, ui, result| match result {
+                        Ok(track) => apply_local_delete(state, ui, track),
+                        Err(e) => set_status(ui, &e, true),
+                    },
                 );
-                ui.set_selected_index(if selected_index == idx {
-                    -1
-                } else if selected_index > idx {
-                    selected_index - 1
-                } else {
-                    selected_index
-                });
-
-                let tiktok_dir = state.config.resolved_tiktok_dir();
-                let _ = tiktok::TiktokIndex::load(&tiktok_dir)
-                    .remove_by_filename(&tiktok_dir, filename);
-                let _ = state.storage.remove_local_track_path(&track.url);
-
-                let query = ui.get_search_query().to_string();
-                refresh_view_for_source(&mut state, &ui, &query);
-                refresh_playlist_names(&mut state, &ui);
-                set_status(&ui, &format!("Deleted {}", track.title), false);
+                if let Err(e) = started {
+                    set_status(&ui, &e, true);
+                }
             });
         });
     }
@@ -4689,9 +4896,15 @@ fn main() {
                                 video_id: _,
                                 already_in_library,
                             } => {
+                                let Ok(file) = local::ConfirmedFile::capture(&track) else {
+                                    ui.set_tiktok_modal_state(0);
+                                    ui.set_tiktok_status(local::FILE_CHANGED.into());
+                                    return;
+                                };
                                 with_global_state(|rc| {
                                     let mut s = rc.borrow_mut();
-                                    s.tiktok_ready_track = Some(track.clone());
+                                    restart_pending_scan(&mut s, &ui);
+                                    s.tiktok_ready_track = Some(file);
                                     if !s.local_tracks.iter().any(|t| t.url == track.url) {
                                         s.local_tracks.push(track.clone());
                                         if s.active_source == SourceMode::Local {
@@ -4741,26 +4954,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                if let Some(track) = finalize_tiktok_ready_track(&mut s, &ui, edited_title.as_str()) {
-                    s.playing_playlist_id = None;
-                    ui.set_playing_playlist_index(-1);
-                    let idx = if let Some(pos) = s.queue.iter().position(|t| t.url == track.url) {
-                        pos
-                    } else {
-                        let s = &mut *s;
-                        let is_fav = s.storage.is_favorite(&track);
-                        ensure_track_art(&track, &mut s.art_cache, &s.art);
-                        s.track_model
-                            .push(track_to_item(&track, is_fav, &s.art_cache));
-                        s.queue.push(track.clone());
-                        s.shuffle.sync_appended(s.queue.len(), s.playing_index);
-                        s.prewarm_triggered_url.clear();
-                        s.queue.len() - 1
-                    };
-                    let queue_len = s.queue.len();
-                    s.shuffle.on_user_select(idx, queue_len);
-                    play_track(&mut s, &ui, track, Some(idx));
-                }
+                finalize_tiktok_ready_track(&mut s, &ui, edited_title.as_str(), true);
             });
             ui.set_show_tiktok_modal(false);
             trim_allocator();
@@ -4773,7 +4967,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let _ = finalize_tiktok_ready_track(&mut s, &ui, edited_title.as_str());
+                finalize_tiktok_ready_track(&mut s, &ui, edited_title.as_str(), false);
             });
             ui.set_show_tiktok_modal(false);
             trim_allocator();
@@ -4788,7 +4982,7 @@ fn main() {
                 let mut s = rc.borrow_mut();
                 let Some(idx) = playlist_storage_index(&s, pidx) else { return };
                 let deleted_id = s.storage.playlists().get(idx).map(|p| p.id.clone());
-                if s.storage.delete_playlist(idx).unwrap_or(false) {
+                if let Some(true) = playlist_result(&ui, s.storage.delete_playlist(idx)) {
                     if let Some(id) = deleted_id {
                         s.expanded_playlists.remove(&id);
                         if s.playing_playlist_id.as_deref() == Some(&id) {
@@ -4819,7 +5013,7 @@ fn main() {
                     String::new()
                 };
                 if let Some(track) = resolve_picker_track(&s, src_pl_idx, track_idx, &q) {
-                    add_track_to_playlist_and_sync(&mut s, &ui, pidx, track, &q, None);
+                    add_track_to_playlist_and_sync(&mut s, &ui, pidx, track, &q);
                 } else {
                     set_status(&ui, "Track unavailable to add", true);
                 }
@@ -4842,7 +5036,8 @@ fn main() {
                     set_status(&ui, "Track unavailable to add", true);
                     return;
                 };
-                if let Ok(new_idx) = s.storage.create_playlist(name.as_str()) {
+                let result = s.storage.create_playlist_with_tracks(name.as_str(), vec![track]);
+                if let Some(new_idx) = playlist_result(&ui, result) {
                     let (id, pl_name) = {
                         let pl = &s.storage.playlists()[new_idx];
                         (pl.id.clone(), pl.name.clone())
@@ -4852,7 +5047,14 @@ fn main() {
                         ui.set_search_query("".into());
                         ui.set_search_is_rtl(false);
                     }
-                    add_track_to_playlist_and_sync(&mut s, &ui, new_idx, track, "", Some(&pl_name));
+                    refresh_playlist_names(&mut s, &ui);
+                    if s.active_source == SourceMode::Playlists {
+                        refresh_playlist_cards(&mut s, &ui, "");
+                    }
+                    if ui.get_active_tab() == "home" {
+                        refresh_home(&mut s, &ui);
+                    }
+                    set_status(&ui, &format!("Created '{pl_name}' and added track"), false);
                 }
             });
             ui.set_picker_new_playlist_name("".into());
@@ -5019,6 +5221,7 @@ fn main() {
                                     }
                                 }
                             }
+                            s.local_scan = None;
                             s.local_tracks = scanned;
                         }
                         let mut local_index = local::LocalIndex::from_tracks(&s.local_tracks);
@@ -5596,9 +5799,34 @@ fn main() {
                 return;
             }
             #[cfg(windows)]
-            match updater::launch_windows_updater() {
-                Ok(()) => ui.invoke_close_window(),
-                Err(err) => ui.set_updater_status_text(err.into()),
+            {
+                use std::io::Write;
+                ui.set_updater_checking(true);
+                ui.set_updater_status_text("Downloading and checking update...".into());
+                let weak = weak.clone();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("update-stage".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let result = updater::stage_windows_update();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(ui) = weak.upgrade() else { return };
+                            // Dropping the pipe without approval cancels the staged update.
+                            match result.and_then(|mut input| {
+                                input.write_all(b"APPLY\n").map_err(|err| err.to_string())
+                            }) {
+                                Ok(()) => ui.invoke_close_window(),
+                                Err(err) => {
+                                    ui.set_updater_checking(false);
+                                    ui.set_updater_status_text(err.into());
+                                }
+                            }
+                        });
+                    })
+                {
+                    ui.set_updater_checking(false);
+                    ui.set_updater_status_text(format!("Cannot start updater: {err}").into());
+                }
             }
             #[cfg(not(windows))]
             with_global_state(|rc| {
@@ -5822,7 +6050,6 @@ fn main() {
         let weak = ui.as_weak();
         ui.on_save_settings(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let mut rescan_dirs: Option<Vec<PathBuf>> = None;
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let mut new_cfg = read_settings_from_ui(&ui, &s.config);
@@ -5837,7 +6064,7 @@ fn main() {
                         return;
                     }
                 }
-                let folders_changed = s.config.local_folders != new_cfg.local_folders;
+                let folders_changed = s.config.all_scan_dirs() != new_cfg.all_scan_dirs();
                 let restart_rpc = s.config.discord_rpc != new_cfg.discord_rpc
                     || s.config.discord_client_id != new_cfg.discord_client_id;
                 let path = s.watcher.path.clone();
@@ -5846,7 +6073,7 @@ fn main() {
                         s.watcher.mark_synced();
                         s.config = new_cfg;
                         if folders_changed {
-                            rescan_dirs = Some(s.config.all_scan_dirs());
+                            spawn_local_scan(&mut s, weak.clone());
                         }
                         if restart_rpc {
                             s.discord_rpc = discord_rpc::DiscordRpc::from_config(&s.config);
@@ -5866,9 +6093,6 @@ fn main() {
                     }
                 }
             });
-            if let Some(dirs) = rescan_dirs {
-                spawn_local_scan(weak.clone(), dirs);
-            }
         });
     }
 
@@ -5901,13 +6125,24 @@ fn main() {
         }
         with_global_state(|rc| {
             let mut s = rc.borrow_mut();
-            if let Some(new_cfg) = s.watcher.poll_changed() {
+            let new_cfg = match s.watcher.poll_changed() {
+                Ok(config) => config,
+                Err(error) => {
+                    persistence_error(&ui, &format!("Cannot reload config.config: {error}"));
+                    return;
+                }
+            };
+            if let Some(new_cfg) = new_cfg {
                 if s.config.launch_on_startup != new_cfg.launch_on_startup {
                     let _ = autostart::set_enabled(new_cfg.launch_on_startup);
                 }
                 let restart_rpc = s.config.discord_rpc != new_cfg.discord_rpc
                     || s.config.discord_client_id != new_cfg.discord_client_id;
+                let folders_changed = s.config.all_scan_dirs() != new_cfg.all_scan_dirs();
                 s.config = new_cfg;
+                if folders_changed {
+                    spawn_local_scan(&mut s, ui.as_weak());
+                }
                 if restart_rpc {
                     s.discord_rpc = discord_rpc::DiscordRpc::from_config(&s.config);
                 }
@@ -5984,12 +6219,8 @@ fn main() {
                 return;
             }
             let path = PathBuf::from(&track.url);
-            if !local_tag_write::is_supported_tag_ext(&path) {
-                set_status(
-                    &ui,
-                    "Metadata editing is not supported for this file format.",
-                    true,
-                );
+            if let Err(error) = local_tag_write::check_edit_support(&path, None) {
+                set_status(&ui, &error, true);
                 return;
             }
             let tags = local_tag_write::read_editable_tags(&path);
@@ -6098,109 +6329,81 @@ fn main() {
             if ui.get_tag_editor_saving() {
                 return;
             }
-            let mut path = None;
-            let mut cover = None;
-            with_global_state(|rc| {
-                let s = rc.borrow();
-                path = s.tag_editor_path.clone();
-                cover = s.tag_editor_cover_path.clone();
-            });
-            let Some(path) = path else {
-                ui.set_tag_editor_status("No local track selected.".into());
-                return;
-            };
-            let target_str = path.to_string_lossy().to_string();
-            let mut is_loaded_or_playing = false;
-            with_global_state(|rc| {
-                let s = rc.borrow();
-                is_loaded_or_playing = s.audio.current_url == target_str
-                    && (s.audio.is_playing
-                        || s.current_track
-                            .as_ref()
-                            .is_some_and(|t| t.url == target_str));
-            });
-            if is_loaded_or_playing {
-                ui.set_tag_editor_status(
-                    "Stop playback of this track before editing its metadata.".into(),
-                );
-                return;
-            }
-
             let title = ui.get_tag_editor_title().to_string();
             let artist = ui.get_tag_editor_artist().to_string();
             let album = ui.get_tag_editor_album().to_string();
-            ui.set_tag_editor_saving(true);
-            ui.set_tag_editor_status("".into());
-
-            let weak_cb = ui.as_weak();
-            let _ = std::thread::Builder::new()
-                .name("tag-writer".into())
-                .stack_size(256 * 1024)
-                .spawn(move || {
-                    let result = local_tag_write::write_local_metadata(
-                        &path,
-                        &title,
-                        &artist,
-                        &album,
-                        cover.as_deref(),
-                    );
-                    trim_allocator();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        let Some(ui) = weak_cb.upgrade() else { return };
-                        match result {
-                            Err(msg) => {
-                                ui.set_tag_editor_saving(false);
-                                ui.set_tag_editor_status(msg.into());
+            with_global_state(|rc| {
+                let mut s = rc.borrow_mut();
+                let Some(path) = s.tag_editor_path.clone() else {
+                    ui.set_tag_editor_status("No local track selected.".into());
+                    return;
+                };
+                let cover = s.tag_editor_cover_path.clone();
+                let target = path.to_string_lossy().into_owned();
+                ui.set_tag_editor_saving(true);
+                ui.set_tag_editor_status("".into());
+                let started = run_local_mutation(
+                    &mut s,
+                    &ui,
+                    &target,
+                    move || {
+                        local_tag_write::write_local_metadata(
+                            &path,
+                            &title,
+                            &artist,
+                            &album,
+                            cover.as_deref(),
+                        )?;
+                        Ok(local::track_from_local_path(&path))
+                    },
+                    |s, ui, result| {
+                        ui.set_tag_editor_saving(false);
+                        let refreshed = match result {
+                            Ok(track) => track,
+                            Err(e) => {
+                                ui.set_tag_editor_status(e.into());
+                                return;
                             }
-                            Ok(()) => {
-                                let refreshed = local::track_from_local_path(&path);
-                                let target_str = path.to_string_lossy().to_string();
-                                let art_url = format!("local-art://{target_str}");
-                                with_global_state(|rc| {
-                                    let mut s = rc.borrow_mut();
-                                    s.art.invalidate(&art_url);
-                                    s.art_cache.remove(&art_url);
-                                    apply_refreshed_local_metadata(
-                                        &mut s,
-                                        &ui,
-                                        &target_str,
-                                        &refreshed,
-                                    );
-                                    if let Err(err) = s.storage.update_local_track_metadata(
-                                        &target_str,
-                                        &refreshed.title,
-                                        &refreshed.artist,
-                                        &refreshed.art_url,
-                                    ) {
-                                        eprintln!("Failed to update stored metadata: {err}");
-                                    }
-                                    let q = ui.get_search_query().to_string();
-                                    refresh_view_for_source(&mut s, &ui, &q);
-                                    if !refreshed.art_url.is_empty() {
-                                        if s.current_track
-                                            .as_ref()
-                                            .is_some_and(|t| t.url == target_str)
-                                        {
-                                            s.art.request_cover(&refreshed.art_url);
-                                        } else {
-                                            s.art.request(&refreshed.art_url);
-                                        }
-                                    }
-                                    s.tag_editor_path = None;
-                                    s.tag_editor_cover_path = None;
-                                });
-                                ui.set_show_tag_editor_modal(false);
-                                ui.set_tag_editor_cover_image(Image::default());
-                                ui.set_tag_editor_has_cover(false);
-                                ui.set_tag_editor_cover_path("".into());
-                                ui.set_tag_editor_saving(false);
-                                ui.set_tag_editor_status("".into());
-                                set_status(&ui, "Metadata saved.", false);
-                                trim_allocator();
-                            }
+                        };
+                        let target = &refreshed.url;
+                        let art_url = format!("local-art://{target}");
+                        s.art.invalidate(&art_url);
+                        s.art_cache.remove(&art_url);
+                        apply_refreshed_local_metadata(s, ui, target, &refreshed);
+                        let saved = s.storage.update_local_track_metadata(
+                            target,
+                            &refreshed.title,
+                            &refreshed.artist,
+                            &refreshed.art_url,
+                        );
+                        let q = ui.get_search_query().to_string();
+                        refresh_view_for_source(s, ui, &q);
+                        if !refreshed.art_url.is_empty() {
+                            s.art.request(&refreshed.art_url);
                         }
-                    });
-                });
+                        s.tag_editor_path = None;
+                        s.tag_editor_cover_path = None;
+                        ui.set_show_tag_editor_modal(false);
+                        ui.set_tag_editor_cover_image(Image::default());
+                        ui.set_tag_editor_has_cover(false);
+                        ui.set_tag_editor_cover_path("".into());
+                        ui.set_tag_editor_status("".into());
+                        match saved {
+                            Ok(_) => set_status(ui, "Metadata saved.", false),
+                            Err(e) => set_status(
+                                ui,
+                                &format!("Metadata saved. Could not update library: {e}"),
+                                true,
+                            ),
+                        }
+                        trim_allocator();
+                    },
+                );
+                if let Err(e) = started {
+                    ui.set_tag_editor_saving(false);
+                    ui.set_tag_editor_status(e.into());
+                }
+            });
         });
     }
 
@@ -6238,9 +6441,7 @@ fn main() {
                 ui.set_jam_room_code(code.as_str().into());
                 ui.set_jam_status_text("Hosting".into());
                 ui.set_jam_status_is_error(false);
-                if s.current_track.is_some() {
-                    publish_jam_state(&s);
-                }
+                publish_jam_state(&s);
                 set_status(&ui, &format!("Hosting Jam {code}"), false);
             });
         });
@@ -6401,6 +6602,7 @@ fn main() {
                                                 s.audio.set_volume(vol);
                                             } else {
                                                 done = true;
+                                                s.radio_gen = s.radio_gen.wrapping_add(1);
                                                 if s.current_track.is_some()
                                                     && (s.audio.is_playing || s.audio.autoplay_on_load)
                                                 {
@@ -6484,6 +6686,33 @@ mod tests {
         let clock = Rc::new(Cell::new(Duration::ZERO));
         slint::platform::set_platform(Box::new(TestPlatform(clock.clone()))).unwrap();
         clock
+    }
+
+    #[test]
+    fn play_and_toggle_retry_an_unloaded_selection_only() {
+        use remote::MediaCommand::{Pause, Play, Stop, Toggle};
+        let mut audio = AudioEngine::new(|| {}).unwrap();
+        let selected = Track { url: "song.mp3".into(), ..Default::default() };
+        for cmd in [Play, Toggle] {
+            assert_eq!(track_to_reload(&cmd, &audio, Some(&selected)).unwrap().url, selected.url);
+            assert!(track_to_reload(&cmd, &audio, None).is_none());
+        }
+        for cmd in [Pause, Stop] {
+            assert!(track_to_reload(&cmd, &audio, Some(&selected)).is_none());
+        }
+        audio.current_url = selected.url.clone();
+        audio.set_paused(true);
+        assert!(track_to_reload(&Play, &audio, Some(&selected)).is_none());
+    }
+
+    #[test]
+    fn pending_radio_cannot_restart_after_idle_sleep_expiry_or_new_play() {
+        let mut audio = AudioEngine::new(|| {}).unwrap();
+        assert!(radio_intent_unchanged(&audio, 1, 1, None));
+        assert!(!radio_intent_unchanged(&audio, 1, 1, Some(std::time::Instant::now())));
+        assert!(!radio_intent_unchanged(&audio, 2, 1, None));
+        audio.autoplay_on_load = true;
+        assert!(!radio_intent_unchanged(&audio, 1, 1, None));
     }
 
     #[test]
@@ -6911,6 +7140,16 @@ mod tests {
     }
 
     #[test]
+    fn late_local_scans_cannot_overwrite_a_newer_generation() {
+        let old = Arc::new(());
+        let current = Arc::new(());
+        let mut active = Some(current.clone());
+        assert!(!finish_local_scan(&mut active, &old));
+        assert!(finish_local_scan(&mut active, &current));
+        assert!(!finish_local_scan(&mut active, &old));
+    }
+
+    #[test]
     fn rewrite_track_path_updates_playing_track_for_repeat_one() {
         let old_path = "/tmp/music/old_song.mp3";
         let new_path = "/tmp/music/New Song.mp3";
@@ -6925,7 +7164,17 @@ mod tests {
             ..Default::default()
         }];
 
-        assert!(rewrite_track_path(&mut queue[0], old_path, new_path, "New Song"));
+        let mut up_next = UpNextQueue::new();
+        up_next.push_back(queue[0].clone());
+        up_next.push_back(Track { url: "other.mp3".into(), ..Default::default() });
+        up_next.push_back(queue[0].clone());
+        for track in queue.iter_mut().chain(up_next.tracks_mut()) {
+            rewrite_track_path(track, old_path, new_path, "New Song");
+        }
+        assert_eq!(up_next.tracks()[0].url, new_path);
+        up_next.remove_local_path(new_path);
+        assert_eq!(up_next.len(), 1);
+        assert_eq!(up_next.tracks()[0].url, "other.mp3");
         let repeat_idx = RepeatMode::One
             .next_index_on_finish(Some(0), queue.len())
             .expect("RepeatMode::One should replay current index");

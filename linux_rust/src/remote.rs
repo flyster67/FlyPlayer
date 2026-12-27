@@ -4,11 +4,14 @@
 //! (falling back to `/tmp/flyplayer-<uid>.sock`) on a single 128 KiB thread
 //! using blocking `accept()` for 0.00% idle CPU.
 
+#[cfg(any(target_os = "linux", test))]
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaCommand {
+    #[cfg(windows)]
+    Activate,
     Toggle,
     Play,
     Pause,
@@ -22,6 +25,7 @@ pub enum MediaCommand {
 pub enum RemoteRequest {
     Command(MediaCommand),
     Status,
+    #[cfg(target_os = "linux")]
     JoinJam(String),
 }
 
@@ -58,6 +62,7 @@ impl Default for RemoteStatus {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn clamp_tenths(val: f64) -> f64 {
     if !val.is_finite() || val <= 0.0 {
         0.0
@@ -66,6 +71,7 @@ fn clamp_tenths(val: f64) -> f64 {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl RemoteStatus {
     pub fn to_compact_json(&self) -> String {
         let pos = clamp_tenths(self.position);
@@ -552,10 +558,245 @@ mod imp {
     }
 }
 
+#[cfg(any(windows, test))]
+fn activation_code(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    extract_jam_code_arg(text).filter(|code| code == text)
+}
+
+#[cfg(windows)]
+pub mod activation {
+    use super::{activation_code, MediaCommand};
+    use std::cell::OnceCell;
+    use std::fs::{self, File, TryLockError};
+    use std::io;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const HWND_MESSAGE: isize = -3;
+    const WM_COPYDATA: u32 = 0x004a;
+    const SMTO_ABORTIFHUNG: u32 = 2;
+    const TAG: usize = 0x46504a4d;
+    const STATIC: [u16; 7] = [83, 84, 65, 84, 73, 67, 0];
+
+    #[repr(C)]
+    struct CopyData {
+        tag: usize,
+        len: u32,
+        bytes: *const u8,
+    }
+
+    type Proc = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: isize,
+        ) -> isize;
+        fn DestroyWindow(hwnd: isize) -> i32;
+        fn FindWindowExW(
+            parent: isize,
+            after: isize,
+            class: *const u16,
+            title: *const u16,
+        ) -> isize;
+        fn SendMessageTimeoutW(
+            hwnd: isize,
+            msg: u32,
+            wp: usize,
+            lp: isize,
+            flags: u32,
+            timeout: u32,
+            reply: *mut usize,
+        ) -> isize;
+    }
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(hwnd: isize, proc: Proc, id: usize, data: usize) -> i32;
+        fn DefSubclassProc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    }
+
+    thread_local! {
+        static DISPATCH: OnceCell<Box<dyn Fn(MediaCommand)>> = OnceCell::new();
+    }
+
+    unsafe extern "system" fn receive(
+        hwnd: isize,
+        msg: u32,
+        wp: usize,
+        lp: isize,
+        _: usize,
+        _: usize,
+    ) -> isize {
+        if msg != WM_COPYDATA {
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        // Windows provides this buffer only for the duration of WM_COPYDATA.
+        let Some(data) = (lp as *const CopyData).as_ref() else {
+            return 0;
+        };
+        if data.tag != TAG || data.len > 38 || data.bytes.is_null() {
+            return 0;
+        }
+        let bytes = std::slice::from_raw_parts(data.bytes, data.len as usize);
+        let command = if bytes == b"show" {
+            MediaCommand::Activate
+        } else if let Some(code) = activation_code(bytes) {
+            MediaCommand::JoinJam(code)
+        } else {
+            return 0;
+        };
+        DISPATCH.with(|slot| match slot.get() {
+            Some(send) => {
+                send(command);
+                1
+            }
+            None => 0,
+        })
+    }
+
+    pub struct Instance {
+        _lock: File,
+        title: Vec<u16>,
+        hwnd: isize,
+    }
+
+    impl Instance {
+        // Claim before loading any mutable state. The OS releases the lock on process exit.
+        pub fn claim(code: Option<&str>) -> io::Result<Option<Self>> {
+            let profile = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| io::Error::other("Missing LOCALAPPDATA"))?;
+            Self::claim_in(&profile.join("FlyPlayer"), code)
+        }
+
+        fn claim_in(dir: &std::path::Path, code: Option<&str>) -> io::Result<Option<Self>> {
+            fs::create_dir_all(dir)?;
+            let lock = File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(".instance.lock"))?;
+            let title: Vec<u16> = format!("FlyPlayer activation {}\0", dir.display())
+                .encode_utf16()
+                .collect();
+            match lock.try_lock() {
+                Ok(()) => {
+                    return Ok(Some(Self {
+                        _lock: lock,
+                        title,
+                        hwnd: 0,
+                    }))
+                }
+                Err(TryLockError::Error(err)) => return Err(err),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let bytes = code.unwrap_or("show").as_bytes();
+            let data = CopyData {
+                tag: TAG,
+                len: bytes.len() as u32,
+                bytes: bytes.as_ptr(),
+            };
+            // Only a secondary launch can wait, while the first instance initializes Slint.
+            for _ in 0..60 {
+                let hwnd =
+                    unsafe { FindWindowExW(HWND_MESSAGE, 0, STATIC.as_ptr(), title.as_ptr()) };
+                if hwnd != 0 {
+                    let mut reply = 0;
+                    let sent = unsafe {
+                        SendMessageTimeoutW(
+                            hwnd,
+                            WM_COPYDATA,
+                            0,
+                            &data as *const _ as isize,
+                            SMTO_ABORTIFHUNG,
+                            2000,
+                            &mut reply,
+                        )
+                    };
+                    if sent == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if reply == 1 {
+                        return Ok(None);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(io::Error::other("FlyPlayer activation timed out"))
+        }
+
+        // The normal GUI thread dispatches messages for this invisible window too.
+        pub fn listen(&mut self, send: impl Fn(MediaCommand) + 'static) -> io::Result<()> {
+            DISPATCH.with(|slot| {
+                let _ = slot.set(Box::new(send));
+            });
+            self.hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    STATIC.as_ptr(),
+                    self.title.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if self.hwnd == 0 || unsafe { SetWindowSubclass(self.hwnd, receive, 1, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn forwards_jam_and_plain_activation_to_profile_owner() {
+        let dir = std::env::temp_dir().join(format!("fp-activation-{}", std::process::id()));
+        let mut owner = Instance::claim_in(&dir, None).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        owner.listen(move |cmd| { let _ = tx.send(cmd); }).unwrap();
+        let code = "FPJAM-ABCD1234";
+        assert!(Instance::claim_in(&dir, Some(code)).unwrap().is_none());
+        assert_eq!(rx.try_recv().unwrap(), MediaCommand::JoinJam(code.into()));
+        assert!(Instance::claim_in(&dir, None).unwrap().is_none());
+        assert_eq!(rx.try_recv().unwrap(), MediaCommand::Activate);
+        drop(owner);
+        assert!(Instance::claim_in(&dir, None).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    impl Drop for Instance {
+        fn drop(&mut self) {
+            if self.hwnd != 0 {
+                unsafe {
+                    DestroyWindow(self.hwnd);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::*;
 
+    #[cfg(not(windows))]
     pub fn try_send_join_jam(_code: &str) -> Result<(), String> {
         Err("CLI remote control is supported on Linux.".into())
     }
@@ -579,11 +820,24 @@ mod imp {
     }
 }
 
-pub use imp::{run_cli_remote, try_send_join_jam, RemoteServer};
+#[cfg(not(windows))]
+pub use imp::try_send_join_jam;
+pub use imp::{run_cli_remote, RemoteServer};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_accepts_only_canonical_jam_codes() {
+        assert_eq!(
+            activation_code(b"FPJAM-12345678").as_deref(),
+            Some("FPJAM-12345678")
+        );
+        for input in [&b"abcdefgh"[..], b"flyplayer://jam/abcdefgh", b"FPJAM-12345678\0", b"FPJAM-12345678\n", b"\xff"] {
+            assert!(activation_code(input).is_none());
+        }
+    }
 
     #[test]
     fn normalizes_jam_codes_and_links() {

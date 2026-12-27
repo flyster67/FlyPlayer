@@ -307,7 +307,7 @@ object SpotifyPort {
     private fun String.tokens() = split(' ').filter { it.isNotEmpty() }
 
     /** Lowercase alphanumerics, drop anything in () or [], collapse whitespace. */
-    private fun normalize(input: String): String {
+    internal fun normalize(input: String): String {
         val out = StringBuilder()
         var depth = 0
         for (ch in input) {

@@ -3,6 +3,7 @@ Type=Application
 Name=FlyPlayer
 GenericName=Music Player
 Comment=Minimalist ultra-low-RAM Wayland frosted-glass music player
+# Both installers replace this command with the escaped absolute binary path.
 Exec=flyplayer %u
 MimeType=x-scheme-handler/flyplayer;
 Icon=flyplayer

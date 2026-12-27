@@ -1,7 +1,7 @@
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::audio_ffmpeg::read_capped_and_drain;
@@ -58,19 +58,20 @@ impl Drop for BusyGuard {
     }
 }
 
-/// Returns the partial output path and the final MP3 path next to `input`.
-pub fn part_and_final_paths(input: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let dir = input
-        .parent()
-        .ok_or_else(|| "input path has no parent directory".to_string())?;
-    let stem = input
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or_else(|| "input path has no file stem".to_string())?;
-    Ok((
-        dir.join(format!(".{stem}.mp3.part")),
-        dir.join(format!("{stem}.mp3")),
-    ))
+fn reserve_part(dir: &Path) -> Result<PathBuf, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let path = dir.join(format!(
+            ".flyplayer-mp3-{}-{}.part",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match File::create_new(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot reserve MP3 output: {e}")),
+        }
+    }
 }
 
 fn extract_mp3(input: &Path) -> Result<PathBuf, String> {
@@ -79,7 +80,12 @@ fn extract_mp3(input: &Path) -> Result<PathBuf, String> {
 
 /// Extracts an MP3 next to `input` using `ffmpeg_bin`, exposing the final path.
 pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, String> {
-    let (part_path, final_path) = part_and_final_paths(input)?;
+    let dir = input.parent().ok_or("input path has no parent directory")?;
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("input path has no file stem")?;
+    let part_path = reserve_part(dir)?;
 
     let mut command = Command::new(ffmpeg_bin);
     hide_window(&mut command);
@@ -135,17 +141,18 @@ pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, S
         return Err(message);
     }
 
-    if !part_path.exists() {
+    if !part_path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
         let _ = fs::remove_file(&part_path);
         return Err("ffmpeg reported success but produced no output file".into());
     }
 
-    fs::rename(&part_path, &final_path).map_err(|err| {
+    crate::local::move_unique(&part_path, dir, stem, "mp3").map_err(|err| {
         let _ = fs::remove_file(&part_path);
         format!("failed to finalize MP3 output: {err}")
-    })?;
-
-    Ok(final_path)
+    })
 }
 
 #[cfg(test)]
@@ -167,17 +174,15 @@ mod tests {
     }
 
     #[test]
-    fn part_and_final_paths_are_adjacent_and_hidden() {
-        let input = Path::new("/tmp/Some Artist - Some Title.mp4");
-        let (part, final_path) = part_and_final_paths(input).unwrap();
-        assert_eq!(
-            part,
-            PathBuf::from("/tmp/.Some Artist - Some Title.mp3.part")
-        );
-        assert_eq!(
-            final_path,
-            PathBuf::from("/tmp/Some Artist - Some Title.mp3")
-        );
+    fn part_files_are_exclusive_and_adjacent() {
+        let dir = temp_dir("exclusive");
+        let first = reserve_part(&dir).unwrap();
+        fs::write(&first, b"still owned").unwrap();
+        let second = reserve_part(&dir).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second.parent(), Some(dir.as_path()));
+        assert_eq!(fs::read(first).unwrap(), b"still owned");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -185,13 +190,14 @@ mod tests {
         let dir = temp_dir("missing-bin");
         let input = dir.join("song.mp4");
         fs::write(&input, b"fake mp4 bytes").unwrap();
-        let (part, _) = part_and_final_paths(&input).unwrap();
+        let part = dir.join(".song.mp3.part");
         fs::write(&part, b"stale partial output").unwrap();
 
         let error =
             extract_mp3_with_bin("flyplayer-definitely-missing-ffmpeg", &input).unwrap_err();
         assert!(error.to_ascii_lowercase().contains("ffmpeg"));
-        assert!(!part.exists());
+        assert_eq!(fs::read(part).unwrap(), b"stale partial output");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -201,7 +207,8 @@ mod tests {
         let dir = temp_dir("non-zero-exit");
         let input = dir.join("song.mp4");
         fs::write(&input, b"fake mp4 bytes").unwrap();
-        let (part, final_path) = part_and_final_paths(&input).unwrap();
+        let part = dir.join(".song.mp3.part");
+        let final_path = dir.join("song.mp3");
         fs::write(&part, b"stale partial output").unwrap();
 
         #[cfg(unix)]
@@ -210,7 +217,8 @@ mod tests {
         let bin = "where.exe";
         let error = extract_mp3_with_bin(bin, &input).unwrap_err();
         assert!(error.contains("MP3 extraction failed"));
-        assert!(!part.exists());
+        assert_eq!(fs::read(part).unwrap(), b"stale partial output");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         assert!(!final_path.exists());
 
         let _ = fs::remove_dir_all(dir);
@@ -242,7 +250,11 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let existing = dir.join("song.mp3");
+        fs::write(&existing, b"my original").unwrap();
         let final_path = extract_mp3_with_bin(script.to_str().unwrap(), &input).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"my original");
+        assert_eq!(final_path, dir.join("song (2).mp3"));
         assert_eq!(fs::read(&final_path).unwrap(), b"ok");
         let _ = fs::remove_dir_all(dir);
     }

@@ -29850,18 +29850,17 @@ static ma_result ma_device_wait__alsa(ma_device* pDevice, ma_snd_pcm_t* pPCM, st
     for (;;) {
         unsigned short revents;
         int resultALSA;
+        int i;
         int resultPoll = poll(pPollDescriptors, pollDescriptorCount, -1);
         if (resultPoll < 0) {
-            ma_log_post(ma_device_get_log(pDevice), MA_LOG_LEVEL_WARNING, "[ALSA] poll() failed.\n");
-
-            /*
-            There have been reports that poll() is returning an error randomly and that instead of
-            returning an error, simply trying again will work. I'm experimenting with adopting this
-            advice.
-            */
-            continue;
-            /*return ma_result_from_errno(errno);*/
+            if (errno == EINTR) continue;
+            return ma_result_from_errno(errno);
         }
+        /* A disconnected PCM can signal forever without a required event. */
+        for (i = 0; i < pollDescriptorCount; ++i) {
+            if (pPollDescriptors[i].revents & (POLLHUP | POLLNVAL)) return MA_NO_DEVICE;
+        }
+        if (pPollDescriptors[0].revents & POLLERR) return MA_NO_DEVICE;
 
         /*
         Before checking the ALSA poll descriptor flag we need to check if the wakeup descriptor
@@ -29890,13 +29889,11 @@ static ma_result ma_device_wait__alsa(ma_device* pDevice, ma_snd_pcm_t* pPCM, st
             return ma_result_from_errno(-resultALSA);
         }
 
+        if (revents & (POLLHUP | POLLNVAL)) return MA_NO_DEVICE;
         if ((revents & POLLERR) != 0) {
             ma_snd_pcm_state_t state = ((ma_snd_pcm_state_proc)pDevice->pContext->alsa.snd_pcm_state)(pPCM);
-            if (state == MA_SND_PCM_STATE_XRUN) {
-                /* The PCM is in a xrun state. This will be recovered from at a higher level. We can disregard this. */
-            } else {
-                ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_WARNING, "[ALSA] POLLERR detected. status = %d\n", ((ma_snd_pcm_state_proc)pDevice->pContext->alsa.snd_pcm_state)(pPCM));
-            }
+            if (state == MA_SND_PCM_STATE_XRUN) break; /* readi/writei recover EPIPE. */
+            return MA_NO_DEVICE;
         }
 
         if ((revents & requiredEvent) == requiredEvent) {
@@ -30024,6 +30021,8 @@ static ma_result ma_device_write__alsa(ma_device* pDevice, const void* pFrames, 
                 }
 
                 continue;   /* Try writing again. */
+            } else {
+                return ma_result_from_errno((int)-resultALSA);
             }
         }
     }
@@ -44471,6 +44470,13 @@ MA_API ma_result ma_device_start(ma_device* pDevice)
 
     ma_mutex_lock(&pDevice->startStopLock);
     {
+#if defined(MA_HAS_WASAPI) && defined(MA_DEVICE_START_ALLOWED)
+        /* Serialize route-driven starts with the application's pause. */
+        if (!MA_DEVICE_START_ALLOWED()) {
+            ma_mutex_unlock(&pDevice->startStopLock);
+            return MA_INVALID_OPERATION;
+        }
+#endif
         /*
         We need to check again if the device is in a started state because it's possible for one thread to have started the device
         while another was waiting on the mutex.
@@ -44534,10 +44540,12 @@ MA_API ma_result ma_device_stop(ma_device* pDevice)
         return MA_INVALID_OPERATION;    /* Not initialized. */
     }
 
+#if !defined(MA_HAS_WASAPI) || !defined(MA_DEVICE_START_ALLOWED)
     if (ma_device_get_state(pDevice) == ma_device_state_stopped) {
         return MA_SUCCESS;  /* Already stopped. */
     }
 
+#endif
     ma_mutex_lock(&pDevice->startStopLock);
     {
         /*

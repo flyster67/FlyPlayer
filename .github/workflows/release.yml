@@ -14,6 +14,9 @@ env:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     defaults:
       run:
         shell: pwsh
@@ -37,10 +40,17 @@ jobs:
       - name: Build release
         run: cargo build --release --manifest-path linux_rust/Cargo.toml
 
+      - name: Verify static Windows CRT
+        run: |
+          $imports = dumpbin /nologo /dependents linux_rust/target/x86_64-pc-windows-msvc/release/flyplayer.exe
+          $imports
+          if ($LASTEXITCODE -ne 0 -or -not ($imports -match '\.dll\s*$')) { throw 'Cannot inspect PE imports.' }
+          if ($imports -match '(VCRUNTIME|MSVCP)[^\s]*\.dll\s*$') { throw 'Dynamic Visual C++ runtime dependency.' }
+
       - name: Windows Memory Benchmark
         shell: pwsh
         run: |
-          python measure_runs.py --clean linux_rust/target/release/flyplayer.exe
+          python measure_runs.py --clean linux_rust/target/x86_64-pc-windows-msvc/release/flyplayer.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows memory benchmark failed.' }
 
       - name: Download yt-dlp
@@ -71,7 +81,7 @@ jobs:
         run: |
           $packageDir = Join-Path $env:RUNNER_TEMP 'FlyPlayer-windows-x86_64'
           New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
-          Copy-Item 'linux_rust/target/release/flyplayer.exe' $packageDir
+          Copy-Item 'linux_rust/target/x86_64-pc-windows-msvc/release/flyplayer.exe' $packageDir
           Copy-Item "$env:RUNNER_TEMP/ffmpeg.exe" $packageDir
           Copy-Item "$env:RUNNER_TEMP/yt-dlp.exe" $packageDir
           Copy-Item 'linux/config.config' $packageDir
@@ -95,14 +105,14 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev pkg-config
+          sudo apt-get install -y libfontconfig1-dev pkg-config libglib2.0-bin desktop-file-utils
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -112,12 +122,18 @@ jobs:
       - name: Build release
         run: cargo build --release --manifest-path linux_rust/Cargo.toml
 
-      - name: Verify no libmpv/libplacebo/libglslang/libdbus/libsystemd/libpipewire/libasound linking
+      - name: Verify exact Linux dependencies and GLIBC_2.39 ceiling
+        shell: bash
         run: |
-          needed="$(readelf -d linux_rust/target/release/flyplayer | grep '(NEEDED)')"
-          echo "$needed"
-          if echo "$needed" | grep -qiE 'libmpv|libplacebo|libglslang|libdbus-1|libsystemd|libpipewire|libasound'; then
-            echo "ERROR: Direct libmpv, libplacebo, libglslang, libdbus-1, libsystemd, libpipewire, or libasound DT_NEEDED linkage detected!"
+          set -euo pipefail
+          export LC_ALL=C
+          binary=linux_rust/target/release/flyplayer
+          needed=$(readelf -dW "$binary" | awk -F '[][]' '/\(NEEDED\)/ {print $2}' | sort)
+          diff -u <(printf '%s\n' libm.so.6 libfontconfig.so.1 libgcc_s.so.1 libc.so.6 ld-linux-x86-64.so.2 | sort) <(echo "$needed")
+          highest=$(readelf -VW "$binary" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -n1)
+          echo "Highest required glibc symbol version is $highest"
+          if ! printf '%s\n' "$highest" GLIBC_2.39 | sort -VC; then
+            echo '::error::Linux binary requires glibc newer than 2.39.'
             exit 1
           fi
 
@@ -142,9 +158,34 @@ jobs:
           1. Run ./install.sh to install flyplayer to ~/.local/bin, desktop entry, and icon.
           2. Runtime dependencies: yt-dlp, wl-clipboard (wl-copy), and ffmpeg (for streams/.mp4/MP3 export). No libmpv required.
           3. CLI remote flags: --toggle, --play, --pause, --next, --prev, --stop, --status.
-          4. Your existing ~/.config/flyplayer/config.config is preserved.
+          4. Existing settings in $XDG_CONFIG_HOME/flyplayer (default ~/.config/flyplayer) are preserved.
           EOF
           tar -C "${RUNNER_TEMP}" -czf FlyPlayer-linux-x86_64.tar.gz FlyPlayer-linux-x86_64
+
+      - name: Test both Linux desktop installers without a user PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH=/usr/bin:/bin HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$HOME/config" LOG="$HOME/launches"
+          cp "$RUNNER_TEMP/FlyPlayer-linux-x86_64/"{install.sh,flyplayer.desktop,flyplayer_icon.png,config.config} "$HOME/"
+          echo '#!/bin/sh' > "$HOME/flyplayer"
+          echo 'echo "$# $*" >> "$LOG"' >> "$HOME/flyplayer"
+          ln -s "$HOME/flyplayer" linux/flyplayer
+          uri=flyplayer://jam/FPJAM-1234567890ABCDEF
+          for mode in package source; do
+            export PREFIX="$HOME/$mode 100%" XDG_DATA_HOME="$HOME/$mode 100%/share"
+            if [[ $mode == package ]]; then "$HOME/install.sh"; else make -C linux -o flyplayer install; fi
+            test -s "$XDG_CONFIG_HOME/flyplayer/config.config"
+            desktop="$XDG_DATA_HOME/applications/flyplayer.desktop"
+            desktop-file-validate "$desktop"
+            : > "$LOG"
+            gio launch "$desktop"
+            gio launch "$desktop" "$uri"
+            for i in {1..50}; do [[ $(wc -l < "$LOG") == 2 ]] && break; sleep 0.1; done
+            grep -Fx '0 ' "$LOG"
+            grep -Fx "1 $uri" "$LOG"
+          done
 
       - uses: actions/upload-artifact@v4
         with:

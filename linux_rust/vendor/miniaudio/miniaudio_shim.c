@@ -3,6 +3,9 @@
 #define MA_NO_ENGINE
 #define MA_NO_NODE_GRAPH
 #define MA_NO_RESOURCE_MANAGER
+#define MA_NO_NULL
+static int fp_wants_playback(void);
+#define MA_DEVICE_START_ALLOWED fp_wants_playback
 #define MINIAUDIO_IMPLEMENTATION
 /* Leave runtime linking and the WAV, FLAC and MP3 decoders enabled. */
 #include "miniaudio.h"
@@ -50,7 +53,13 @@ static ma_atomic_int32 fp_mode;
 static ma_atomic_uint64 fp_played_frames;
 static ma_atomic_bool32 fp_eof;
 static ma_atomic_bool32 fp_producer_eof;
+/* App intent survives a route change. Backend notifications never grant it. */
 static ma_atomic_bool32 fp_playing;
+static ma_atomic_bool32 fp_device_lost;
+static int fp_wants_playback(void)
+{
+    return ma_atomic_bool32_get(&fp_playing);
+}
 static ma_atomic_float fp_volume = { 1.0f };
 
 /* Publish the callback/userdata pair atomically, including its lifetime. */
@@ -118,7 +127,7 @@ static void fp_data_callback(ma_device* device, void* output, const void* input,
     if (output == NULL || frame_count == 0) return;
     memset(output, 0, (size_t)frame_count * FP_MA_CHANNELS * sizeof(float));
 
-    while (done < frame_count) {
+    while (done < frame_count && fp_wants_playback()) {
         float* out = samples + (size_t)done * FP_MA_CHANNELS;
         ma_uint32 remaining = frame_count - done;
         ma_int32 mode;
@@ -164,9 +173,15 @@ static void fp_data_callback(ma_device* device, void* output, const void* input,
 
 static void fp_notification_callback(const ma_device_notification* notification)
 {
-    if (notification->type == ma_device_notification_type_stopped) {
-        ma_atomic_bool32_set(&fp_playing, MA_FALSE);
+#ifdef MA_HAS_ALSA
+    /* Explicit stop clears intent first. Unexpected ALSA stops are fatal. */
+    if (notification->type == ma_device_notification_type_stopped && fp_wants_playback() &&
+        notification->pDevice->pContext->backend == ma_backend_alsa) {
+        ma_atomic_bool32_set(&fp_device_lost, MA_TRUE);
     }
+#else
+    (void)notification;
+#endif
 }
 
 /* The caller holds fp_control_lock for all lifecycle helpers. */
@@ -224,10 +239,10 @@ static ma_result fp_init_locked(void)
 static ma_result fp_stop_locked(void)
 {
     ma_result result = MA_SUCCESS;
+    ma_atomic_bool32_set(&fp_playing, MA_FALSE);
     if (fp_initialized) {
         result = ma_device_stop(&fp_device);
     }
-    ma_atomic_bool32_set(&fp_playing, MA_FALSE);
     return result;
 }
 
@@ -377,6 +392,7 @@ void fp_ma_uninit(void)
     }
     ma_atomic_int32_set(&fp_mode, FP_MA_MODE_NONE);
     ma_atomic_bool32_set(&fp_playing, MA_FALSE);
+    ma_atomic_bool32_set(&fp_device_lost, MA_FALSE);
     fp_clear_progress();
     fp_ma_set_eof_callback(NULL, NULL);
     ma_atomic_spinlock_unlock(&fp_control_lock);
@@ -480,7 +496,6 @@ int32_t fp_ma_seek_seconds(double seconds)
             fp_clear_progress();
             ma_atomic_uint64_set(&fp_played_frames, frame);
             ma_atomic_bool32_set(&fp_eof, MA_FALSE);
-            ma_atomic_bool32_set(&fp_playing, ma_device_is_started(&fp_device));
         }
         ma_mutex_unlock(&fp_decoder_mutex);
     }
@@ -575,6 +590,11 @@ int32_t fp_ma_is_eof(void)
     return (int32_t)ma_atomic_bool32_get(&fp_eof);
 }
 
+int32_t fp_ma_device_lost(void)
+{
+    return ma_atomic_bool32_get(&fp_device_lost);
+}
+
 int32_t fp_ma_is_playing(void)
 {
     return (int32_t)ma_atomic_bool32_get(&fp_playing);
@@ -584,6 +604,26 @@ int32_t fp_ma_mode(void)
 {
     return ma_atomic_int32_get(&fp_mode);
 }
+
+#ifdef MA_HAS_ALSA
+/* Exercise an invalid descriptor and the stopped notification without hardware. */
+int32_t fp_ma_test_disconnect(void)
+{
+    struct pollfd descriptors[2] = { { -1, POLLIN, 0 }, { INT32_MAX, POLLOUT, 0 } };
+    ma_device_notification stopped;
+    if (fp_initialized) return 0;
+    if (ma_device_wait__alsa(&fp_device, NULL, descriptors, 2, POLLOUT) != MA_NO_DEVICE) return 0;
+    fp_context.backend = ma_backend_alsa;
+    fp_device.pContext = &fp_context;
+    stopped = ma_device_notification_init(&fp_device, ma_device_notification_type_stopped);
+    fp_notification_callback(&stopped);
+    if (fp_ma_device_lost()) return 0;
+    ma_atomic_bool32_set(&fp_playing, MA_TRUE);
+    fp_notification_callback(&stopped);
+    ma_atomic_bool32_set(&fp_playing, MA_FALSE);
+    return 1;
+}
+#endif
 
 /* Device-free callback fixture used by the Rust tests. The caller holds the
    singleton and supplies complete stereo frames. */
@@ -603,9 +643,12 @@ int32_t fp_ma_test_render(float* output, uint32_t split, uint32_t first_frames, 
     fp_ma_pcm_mark_eof();
     fp_ma_prepare_prefix(next, 8);
     if (cancel) fp_ma_cancel_prefix();
+    ma_atomic_bool32_set(&fp_playing, cancel != 2);
     fp_data_callback(NULL, output, NULL, split);
     fp_data_callback(NULL, output + split * 2, NULL, 8 - split);
     transitioned = fp_ma_transitioned();
+    if (cancel == 2 && ma_atomic_uint64_get(&fp_played_frames)) transitioned = -1;
+    ma_atomic_bool32_set(&fp_playing, MA_FALSE);
     fp_free_ring_locked();
     ma_atomic_int32_set(&fp_mode, FP_MA_MODE_NONE);
     fp_clear_progress();

@@ -29,13 +29,16 @@ data class JamPayload(
     val hostName: String,
 ) {
     fun toCompactJson(): String {
-        val safePos = if (posSecs.isFinite()) posSecs.coerceAtLeast(0.0) else 0.0
+        val share = !source.trim().equals(Track.SOURCE_LOCAL, ignoreCase = true) &&
+            !source.trim().equals("TikTok", ignoreCase = true) && Jam.hasValidHttpAuthority(trackUrl) &&
+            trackUrl.none { it == '\\' || it == '\r' || it == '\n' }
+        val safePos = if (share && posSecs.isFinite()) posSecs.coerceAtLeast(0.0) else 0.0
         return JSONObject()
-            .put("track_url", trackUrl)
-            .put("title", title)
-            .put("artist", artist)
-            .put("source", source)
-            .put("paused", paused)
+            .put("track_url", if (share) trackUrl else "")
+            .put("title", if (share) title else "")
+            .put("artist", if (share) artist else "")
+            .put("source", if (share) source else "")
+            .put("paused", !share || paused)
             .put("pos_secs", safePos)
             .put("updated_at_ms", updatedAtMs.coerceAtLeast(0L))
             .put("host_name", hostName)
@@ -97,7 +100,7 @@ object Jam {
         return "flyplayer-jam-${suffix.lowercase()}"
     }
 
-    private fun hasValidHttpAuthority(url: String): Boolean {
+    internal fun hasValidHttpAuthority(url: String): Boolean {
         val sep = url.indexOf("://")
         if (sep <= 0) return false
         val scheme = url.substring(0, sep)
@@ -219,6 +222,26 @@ object Jam {
     }
 }
 
+/** A replay burst only needs one queued delivery, carrying the latest host state. */
+internal class JamInbox(
+    private val dispatch: (() -> Unit) -> Unit,
+    private val deliver: (JamInbox, JamEvent) -> Unit,
+) : (JamEvent) -> Unit {
+    private val pending = AtomicReference<JamEvent.State?>()
+
+    override fun invoke(event: JamEvent) {
+        if (event is JamEvent.State) {
+            // A slower host POST can reach the relay after a more recent update.
+            val previous = pending.getAndUpdate { queued ->
+                if (queued != null && queued.payload.updatedAtMs > event.payload.updatedAtMs) queued else event
+            }
+            if (previous == null) dispatch {
+                pending.getAndSet(null)?.let { deliver(this, it) }
+            }
+        } else dispatch { deliver(this, event) }
+    }
+}
+
 class JamClient {
     private val generation = AtomicLong(0L)
     private val roleRef = AtomicReference(JamRole.Idle)
@@ -228,6 +251,7 @@ class JamClient {
     @Volatile
     private var activeConn: HttpURLConnection? = null
 
+    internal fun isCurrent(inbox: JamInbox) = callbackRef.get() === inbox
     fun role(): JamRole = roleRef.get()
     fun roomCode(): String? = codeRef.get()
     fun isActive(): Boolean = roleRef.get() != JamRole.Idle
@@ -290,7 +314,7 @@ class JamClient {
         leave()
         val gen = generation.incrementAndGet()
         val normalizedRelay = Jam.normalizeRelayUrl(relayUrl)
-        val streamUrl = "$normalizedRelay/${Jam.jamTopic(code)}/json?since=1"
+        val streamUrl = "$normalizedRelay/${Jam.jamTopic(code)}/json?since=latest"
 
         relayRef.set(normalizedRelay)
         codeRef.set(code)

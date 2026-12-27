@@ -180,6 +180,12 @@ private sealed interface Modal {
 @Composable
 fun FlyApp(vm: PlayerViewModel) {
     val context = LocalContext.current
+    vm.saveError?.let { message ->
+        LaunchedEffect(message) {
+            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+            vm.dismissSaveError()
+        }
+    }
     var hasAudio by remember { mutableStateOf(context.has(audioPermission)) }
     var permanentlyDenied by rememberSaveable { mutableStateOf(false) }
     var askedOnce by rememberSaveable { mutableStateOf(false) }
@@ -1153,12 +1159,12 @@ private fun PlayButton(vm: PlayerViewModel, size: Int) {
             .clip(CircleShape)
             .background(theme.border.a(0.92f))
             .border(1.dp, Color.White, CircleShape)
-            .clickable(onClickLabel = if (vm.isPlaying) "Pause" else "Play") { vm.togglePlay() },
+            .clickable(onClickLabel = if (vm.showPause) "Pause" else "Play") { vm.togglePlay() },
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            if (vm.isPlaying) PauseIcon else PlayIcon,
-            contentDescription = if (vm.isPlaying) "Pause" else "Play",
+            if (vm.showPause) PauseIcon else PlayIcon,
+            contentDescription = if (vm.showPause) "Pause" else "Play",
             tint = theme.playIcon,
             modifier = Modifier.size((size * 0.41f).dp),
         )
@@ -1495,8 +1501,7 @@ private fun ModalHost(vm: PlayerViewModel, modal: Modal, settings: UiSettings, o
     val theme = LocalFlyTheme.current
     when (modal) {
         Modal.Settings -> SettingsModal(settings, onPreview, onClose) { draft ->
-            vm.updateUiSettings(draft)
-            onClose()
+            vm.updateUiSettings(draft, onClose)
         }
         is Modal.Picker -> {
             PlaylistPickerModal(vm, modal.track, onClearPlaylistFilter, onClose)
@@ -1931,7 +1936,7 @@ private fun PlaylistPickerModal(vm: PlayerViewModel, track: Track, onClearPlayli
         val trimmed = newName.trim()
         if (trimmed.isNotEmpty()) {
             onClearPlaylistFilter()
-            vm.createPlaylistAndAdd(trimmed, track)
+            vm.createPlaylist(trimmed, track)
             onClose()
         }
     }

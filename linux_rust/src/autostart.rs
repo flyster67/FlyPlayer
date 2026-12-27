@@ -14,7 +14,7 @@ fn autostart_desktop_path_from(
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| {
-            home.filter(|v| !v.is_empty())
+            home.filter(|v| std::path::Path::new(v).is_absolute())
                 .map(|h| PathBuf::from(h).join(".config"))
         })?;
     Some(base.join("autostart/flyplayer.desktop"))
@@ -196,7 +196,7 @@ mod platform {
 
     fn desktop_path() -> Option<PathBuf> {
         let xdg = env::var_os("XDG_CONFIG_HOME");
-        let home = env::var_os("HOME");
+        let home = env::home_dir().map(PathBuf::into_os_string);
         autostart_desktop_path_from(xdg.as_deref(), home.as_deref())
     }
 

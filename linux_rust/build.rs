@@ -9,7 +9,7 @@ fn main() {
     if target_os == "windows" && target_env == "msvc" {
         let object = out_dir.join("miniaudio_shim.obj");
         let status = std::process::Command::new("cl.exe")
-            .args(["/nologo", "/O2", "/MD", "/c"])
+            .args(["/nologo", "/O2", "/MT", "/c"])
             .arg(format!("/Fo{}", object.display()))
             .arg(source)
             .status()

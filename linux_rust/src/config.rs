@@ -249,26 +249,44 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Loads the first config found, creating a default one when necessary.
-    pub fn load_or_create() -> (AppConfig, PathBuf) {
-        let path = find_config_path();
-        match load_from(&path) {
-            Ok(config) => (config, path),
-            Err(_) => {
-                let config = AppConfig::default();
-                let _ = config.save(&path);
-                (config, path)
-            }
-        }
+    pub fn load_or_create(path: &Path) -> io::Result<AppConfig> {
+        #[cfg(windows)]
+        let legacy = Some(env::current_exe()?.with_file_name("config.config"));
+        #[cfg(unix)]
+        let legacy: Option<PathBuf> = None;
+        Self::load_or_migrate(path, legacy.as_deref())
     }
 
-    /// Writes a clean, commented INI file, replacing the previous contents.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    fn load_or_migrate(path: &Path, legacy: Option<&Path>) -> io::Result<AppConfig> {
+        match load_from(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
+        }
+        let bytes = match legacy.map(fs::read).transpose() {
+            Ok(Some(data)) => data,
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => Self::default().to_ini().into_bytes(),
+        };
+        let config = parse_config(&bytes)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Another process may have populated the user file since the initial read.
+        use std::io::Write;
+        match fs::File::create_new(path) {
+            Ok(mut file) => file.write_all(&bytes)?,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return load_from(path),
+            Err(err) => return Err(err),
+        }
+        Ok(config)
+    }
+
+    fn to_ini(&self) -> String {
         let mut config = self.clone();
         config.clamp();
 
-        let text = format!(
-            "# FlyPlayer Linux Configuration\n\
+        format!(
+            "# FlyPlayer Configuration\n\
              # Window glass background opacity (0.0 = fully transparent, 1.0 = opaque)\n\
              opacity = {}\n\
              \n\
@@ -347,15 +365,20 @@ impl AppConfig {
             config.loudness_norm,
             config.radio_autoplay,
             config.jam_relay_url,
-        );
+        )
+    }
 
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    /// Never overwrite a config that failed to load, even via a later settings change.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        match load_from(path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, text)?;
+        let tmp = path.with_extension(format!("config.{}.tmp", std::process::id()));
+        fs::write(&tmp, self.to_ini())?;
         fs::rename(&tmp, path)
     }
 
@@ -558,6 +581,10 @@ pub fn save_volume_to(path: &Path, scalar: f32) -> io::Result<()> {
 }
 
 fn volume_config_path() -> PathBuf {
+    user_config_dir().join("volume")
+}
+
+pub fn user_config_dir() -> PathBuf {
     #[cfg(windows)]
     let base = env::var_os("APPDATA")
         .filter(|path| !path.is_empty())
@@ -566,79 +593,52 @@ fn volume_config_path() -> PathBuf {
     #[cfg(unix)]
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_default();
-    base.join("flyplayer/volume")
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::home_dir()
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".config"))
+        })
+        // Fail closed if neither the environment nor the account provides a home.
+        .unwrap_or_else(|| PathBuf::from("/dev/null"));
+    base.join("flyplayer")
 }
 
-/// Finds an existing config file, or creates a default one.
-#[cfg(unix)]
 pub fn find_config_path() -> PathBuf {
-    let candidates = [
-        PathBuf::from("config.config"),
-        PathBuf::from("linux/config.config"),
-    ];
-    for candidate in candidates {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-
-    if let Some(exe_dir) = env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        let candidate = exe_dir.join("config.config");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-
-    let user_path = user_config_path();
-    if user_path.is_file() {
-        return user_path;
-    }
-
-    let local_path = PathBuf::from("config.config");
-    if write_default(&local_path).is_ok() {
-        local_path
-    } else {
-        let _ = write_default(&user_path);
-        user_path
-    }
-}
-
-#[cfg(windows)]
-pub fn find_config_path() -> PathBuf {
-    user_config_path()
-}
-
-#[cfg(windows)]
-fn user_config_path() -> PathBuf {
-    env::var_os("APPDATA")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("flyplayer")
-        .join("config.config")
-}
-
-#[cfg(unix)]
-fn user_config_path() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".config/flyplayer/config.config")
-}
-
-#[cfg(unix)]
-fn write_default(path: &Path) -> io::Result<()> {
-    AppConfig::default().save(path)
+    user_config_dir().join("config.config")
 }
 
 fn load_from(path: &Path) -> io::Result<AppConfig> {
-    let text = fs::read_to_string(path)?;
+    parse_config(&fs::read(path)?)
+}
+
+fn parse_config(bytes: &[u8]) -> io::Result<AppConfig> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid config text encoding");
+    let utf16;
+    let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        if bytes.len() % 2 != 0 {
+            return Err(invalid());
+        }
+        let decode = if bytes[0] == 0xff {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let words = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| decode([pair[0], pair[1]]));
+        utf16 = char::decode_utf16(words)
+            .collect::<Result<String, _>>()
+            .map_err(|_| invalid())?;
+        utf16.as_str()
+    } else {
+        std::str::from_utf8(bytes)
+            .map_err(|_| invalid())?
+            .trim_start_matches('\u{feff}')
+    };
+    if text.contains('\0') {
+        return Err(invalid());
+    }
     let mut config = AppConfig::default();
 
     for line in text.lines() {
@@ -758,13 +758,14 @@ impl ConfigWatcher {
     }
 
     /// Returns the new config only when the file changed since the previous poll.
-    pub fn poll_changed(&mut self) -> Option<AppConfig> {
-        let mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok()?;
+    pub fn poll_changed(&mut self) -> io::Result<Option<AppConfig>> {
+        let mtime = fs::metadata(&self.path)?.modified()?;
         if self.last_mtime == Some(mtime) {
-            return None;
+            return Ok(None);
         }
+        let config = load_from(&self.path)?;
         self.last_mtime = Some(mtime);
-        load_from(&self.path).ok()
+        Ok(Some(config))
     }
 }
 
@@ -780,6 +781,103 @@ mod tests {
         let dir = env::temp_dir().join(format!("flyplayer-config-{name}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_missing_configs_get_defaults_and_unreadable_files_survive_saves() {
+        let dir = temp_dir("invalid");
+        let path = dir.join("config.config");
+        AppConfig::load_or_migrate(&path, None).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("# FlyPlayer"));
+        for bytes in [
+            &[0x80][..],
+            &[0xff, 0xfe, 0],
+            &[0xfe, 0xff, 0xd8, 0],
+            b"x\0y",
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                AppConfig::load_or_migrate(&path, None).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(AppConfig::default().save(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(AppConfig::load_or_migrate(&path, None).is_err());
+        assert!(path.is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bom_configs_migrate_once_without_replacing_user_settings() {
+        let dir = temp_dir("migrate");
+        let user = dir.join("user/config.config");
+        let install = dir.join("config.config");
+        let text = "\u{feff}display_name = Zoë 🎧\r\n";
+        for bytes in [
+            text.as_bytes().to_vec(),
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        ] {
+            fs::write(&install, &bytes).unwrap();
+            let config = AppConfig::load_or_migrate(&user, Some(&install)).unwrap();
+            assert_eq!(config.display_name, "Zoë 🎧");
+            assert_eq!(fs::read(&user).unwrap(), bytes);
+            fs::write(&install, "display_name = Another").unwrap();
+            assert_eq!(
+                AppConfig::load_or_migrate(&user, Some(&install))
+                    .unwrap()
+                    .display_name,
+                "Zoë 🎧"
+            );
+            fs::remove_file(&user).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_and_library_share_xdg_and_never_use_cwd_config() {
+        const CHECK: &str = "FLYPLAYER_CONFIG_TEST_DIR";
+        if let Some(expected) = env::var_os(CHECK) {
+            let base = PathBuf::from(expected).join("flyplayer");
+            let path = find_config_path();
+            assert_eq!(path, base.join("config.config"));
+            assert_eq!(volume_config_path(), base.join("volume"));
+            assert_eq!(crate::stats::default_stats_path(), base.join("stats.json"));
+            assert_eq!(
+                crate::cache::default_session_path(),
+                base.join("session.json")
+            );
+            AppConfig::load_or_create(&path).unwrap();
+            crate::storage::Storage::new_default()
+                .create_playlist("Mix")
+                .unwrap();
+            assert!(base.join("playlists.json").exists());
+            assert!(path.exists());
+            assert!(!Path::new("config.config").exists());
+            return;
+        }
+        let dir = temp_dir("xdg");
+        for (xdg, base) in [
+            (dir.join("xdg"), dir.join("xdg")),
+            ("relative".into(), dir.join(".config")),
+        ] {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .current_dir(&dir)
+                .env(CHECK, base)
+                .env("HOME", &dir)
+                .env("XDG_CONFIG_HOME", xdg)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1054,7 +1152,7 @@ mod tests {
         watcher.mark_synced();
 
         assert!(
-            watcher.poll_changed().is_none(),
+            watcher.poll_changed().unwrap().is_none(),
             "saving from settings must not trigger a self-reload"
         );
 
@@ -1064,7 +1162,7 @@ mod tests {
         let mut reloaded = None;
         for _ in 0..100 {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            if let Some(config) = watcher.poll_changed() {
+            if let Some(config) = watcher.poll_changed().unwrap() {
                 reloaded = Some(config);
                 break;
             }

@@ -27,6 +27,9 @@ import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.flyster67.flyplayer.MainActivity
+import com.flyster67.flyplayer.ui.SleepTimerOption
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import com.flyster67.flyplayer.data.Online
 import com.flyster67.flyplayer.data.YouTubeRequests
 import com.google.common.util.concurrent.Futures
@@ -66,8 +69,7 @@ class PlaybackService : MediaSessionService() {
                     ResolvingMediaSource(mediaItem) { stream ->
                         // Keep headers with this child through cache expiry, eviction and concurrent lookups.
                         val http = ResolvingDataSource.Factory(
-                            DefaultHttpDataSource.Factory().setUserAgent(Online.WEB_USER_AGENT)
-                                .setAllowCrossProtocolRedirects(true),
+                            streamHttpFactory(),
                             YouTubeRequests(stream),
                         )
                         DefaultMediaSourceFactory(DefaultDataSource.Factory(this@PlaybackService, http))
@@ -92,6 +94,7 @@ class PlaybackService : MediaSessionService() {
             // Holds a Wi-Fi lock too, so online streams keep buffering with the screen off.
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+        timer = SleepTimer(player, sleep)
         player.addListener(playerListener(player))
         player.addAnalyticsListener(object : AnalyticsListener {
             override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
@@ -151,8 +154,8 @@ class PlaybackService : MediaSessionService() {
             val currentItem = player.currentMediaItem
             val attempt = (currentItem?.localConfiguration?.tag as? StreamTag)?.attempt
             if (currentItem != null && attempt != null && isHttp403(error)) {
-                val page = currentItem.requestMetadata.mediaUri ?: currentItem.localConfiguration?.uri
-                if (page != null) Online.invalidateStream(page.toString())
+                val page = attempt.resolvedPage ?: currentItem.requestMetadata.mediaUri?.toString()
+                page?.let(Online::invalidateStream)
                 if (attempt.reject()) {
                     val position = player.currentPosition.coerceAtLeast(0L)
                     val resume = player.playWhenReady
@@ -172,6 +175,9 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                timer?.onTrackEnd()
+            }
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                 consecutiveErrors = 0
             }
@@ -181,6 +187,14 @@ class PlaybackService : MediaSessionService() {
                 activeAttempt = next
             }
             scheduleNextPrewarm(player)
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED) timer?.onTrackEnd()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            timer?.onPlayWhenReadyChanged(playWhenReady)
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -231,6 +245,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        timer?.set(SleepTimerOption.Off)
+        timer = null
         releaseLoudnessEnhancer()
         prewarmGeneration.incrementAndGet()
         prewarmExecutor.shutdownNow()
@@ -283,6 +299,16 @@ class PlaybackService : MediaSessionService() {
     }
 
     companion object {
+        private val sleep = MutableStateFlow(SleepState())
+        internal val sleepState = sleep.asStateFlow()
+        internal var timer: SleepTimer? = null
+            private set
+
+        @OptIn(UnstableApi::class)
+        internal fun streamHttpFactory() = DefaultHttpDataSource.Factory()
+            .setDefaultRequestProperties(mapOf("User-Agent" to Online.WEB_USER_AGENT))
+            .setAllowCrossProtocolRedirects(true)
+
         const val ACTION_SET_LOUDNESS_NORM = "flyplayer.SET_LOUDNESS_NORM"
         const val EXTRA_LOUDNESS_ENABLED = "enabled"
         const val PREFS_NAME = "flyplayer"

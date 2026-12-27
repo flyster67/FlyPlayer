@@ -84,6 +84,18 @@ class ParityV160UnitTest {
     }
 
     @Test
+    fun nontransferableJamTracksPublishAnEmptyPause() {
+        for ((url, source) in listOf(
+            "/private.mp3" to "Web", "file:///private.mp3" to "Web", "content://private" to "Web",
+            "https://private" to "Local", "https://private" to "TikTok", "" to "",
+        )) {
+            val json = JamPayload(url, "private", "artist", source, false, 8.0, 1000L, "Host").toCompactJson()
+            assertFalse(json.contains("private"))
+            assertEquals(JamPayload("", "", "", "", true, 0.0, 1000L, "Host"), JamPayload.fromJson(json))
+        }
+    }
+
+    @Test
     fun jamPayloadJsonRoundTripAndNtfyLineParsing() {
         val payload = JamPayload(
             trackUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",

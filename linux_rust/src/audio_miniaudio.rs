@@ -58,6 +58,7 @@ mod ffi {
         pub fn fp_ma_pcm_played_frames() -> u64;
         pub fn fp_ma_is_eof() -> i32;
         pub fn fp_ma_is_playing() -> i32;
+        pub fn fp_ma_device_lost() -> i32;
         pub fn fp_ma_mode() -> i32;
     }
 }
@@ -163,26 +164,36 @@ impl AudioEngine {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "A miniaudio engine is already active".to_string())?;
 
-        let status = unsafe { ffi::fp_ma_init() };
-        if let Err(error) = check_status(status, "initialization") {
-            ENGINE_IN_USE.store(false, Ordering::Release);
-            return Err(error);
-        }
-
         let engine = Self {
             eof_pending: Box::new(AtomicBool::new(false)),
             volume: AtomicU32::new(1.0_f32.to_bits()),
         };
+        engine.initialize_device()?;
+        Ok(engine)
+    }
+
+    pub fn initialize_device(&self) -> Result<(), String> {
+        check_status(unsafe { ffi::fp_ma_init() }, "initialization")
+            .map_err(|e| format!("{e}. Check the audio output and press Play to retry."))?;
         unsafe {
-            ffi::fp_ma_set_volume(1.0);
+            ffi::fp_ma_set_volume(self.volume());
             ffi::fp_ma_set_eof_callback(
                 Some(eof_trampoline),
-                (&*engine.eof_pending as *const AtomicBool)
+                (&*self.eof_pending as *const AtomicBool)
                     .cast_mut()
                     .cast(),
             );
         }
-        Ok(engine)
+        Ok(())
+    }
+
+    pub fn device_lost(&self) -> bool {
+        unsafe { ffi::fp_ma_device_lost() != 0 }
+    }
+
+    pub fn release_device(&mut self) {
+        unsafe { ffi::fp_ma_uninit() };
+        self.eof_pending.store(false, Ordering::Release);
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -191,7 +202,10 @@ impl AudioEngine {
         if self.eof_pending.load(Ordering::Acquire) {
             return Ok(());
         }
-        check_status(unsafe { ffi::fp_ma_start() }, "start")
+        check_status(unsafe { ffi::fp_ma_start() }, "start").map_err(|e| {
+            self.release_device();
+            format!("{e}. Check the audio output and press Play to retry.")
+        })
     }
 
     /// Pauses the device without discarding the file cursor or buffered PCM.
@@ -259,7 +273,6 @@ impl AudioEngine {
         self.volume.store(volume.to_bits(), Ordering::Release);
     }
 
-    #[allow(dead_code)]
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Acquire))
     }
@@ -328,6 +341,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn null_backend_cannot_mask_missing_audio_output() {
+        extern "C" {
+            fn ma_get_backend_from_name(name: *const std::ffi::c_char, backend: *mut u32) -> i32;
+            fn ma_is_backend_enabled(backend: u32) -> u32;
+        }
+        let mut backend = 0;
+        unsafe {
+            assert_eq!(ma_get_backend_from_name(c"Null".as_ptr(), &mut backend), 0);
+            assert_eq!(ma_is_backend_enabled(backend), 0);
+        }
+    }
+
+    #[test]
     fn measured_callback_transition_has_zero_silent_frames() {
         extern "C" {
             fn fp_ma_test_render(
@@ -360,6 +386,20 @@ mod tests {
                     assert!(prefix.iter().all(|&x| x == expected));
                 }
             }
+        }
+        // An unsolicited callback after pause must leave the ring untouched.
+        let mut output = [f32::NAN; 16];
+        assert_eq!(unsafe { fp_ma_test_render(output.as_mut_ptr(), 4, 8, 2) }, 0);
+        assert_eq!(output, [0.0; 16]);
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn fp_ma_test_disconnect() -> i32;
+            }
+            assert_eq!(unsafe { fp_ma_test_disconnect() }, 1);
+            assert!(backend.device_lost());
+            backend.release_device();
+            assert!(!backend.device_lost());
         }
         drop(backend);
     }

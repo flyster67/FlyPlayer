@@ -75,22 +75,49 @@ pub fn check_latest() -> UpdateCheckResult {
 }
 
 #[cfg(windows)]
-pub fn launch_windows_updater() -> Result<(), String> {
+pub fn stage_windows_update() -> Result<std::process::ChildStdin, String> {
+    use std::process::Stdio;
+
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
     let script = exe.with_file_name("update.ps1");
-    if !script.is_file() {
-        return Err("update.ps1 is missing beside FlyPlayer".into());
+    let source =
+        std::fs::read_to_string(&script).map_err(|err| format!("Cannot read update.ps1: {err}"))?;
+    // Older scripts ignore unknown switches and force-stop the player after 15s.
+    if !source.contains("[switch]$NotifyReady") {
+        return Err("Older update.ps1. Run Update-FlyPlayer.bat instead.".into());
     }
     let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass"])
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"])
         .args(["-WindowStyle", "Hidden", "-File"])
         .arg(script)
         .arg("-WaitPid")
         .arg(std::process::id().to_string())
-        .arg("-Relaunch");
+        .args(["-Relaunch", "-NotifyReady"]);
     crate::types::hide_window(&mut cmd);
-    cmd.spawn().map_err(|err| format!("Failed to launch updater: {err}"))?;
-    Ok(())
+    let child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("Failed to launch updater: {err}"))?;
+    read_staging_reply(child.stdout.unwrap())?;
+    Ok(child.stdin.unwrap())
+}
+
+#[cfg(any(windows, test))]
+fn read_staging_reply(output: impl Read) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+
+    let mut line = Vec::new();
+    BufReader::new(output.take(2048))
+        .read_until(b'\n', &mut line)
+        .map_err(|err| format!("Cannot read update status: {err}"))?;
+    if matches!(line.as_slice(), b"FLYPLAYER_READY\r\n" | b"FLYPLAYER_READY\n") {
+        return Ok(());
+    }
+    match String::from_utf8_lossy(&line).trim() {
+        "" => Err("Updater exited before staging completed.".into()),
+        message => Err(message.to_owned()),
+    }
 }
 
 #[cfg(not(windows))]
@@ -128,6 +155,20 @@ pub fn open_linux_update_hint(release_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_requires_a_complete_ready_message() {
+        let script = include_str!("../../scripts/update.ps1");
+        assert!(script.contains("[switch]$NotifyReady"));
+        assert!(script.contains("'FLYPLAYER_READY'"));
+        assert_eq!(read_staging_reply(&b"FLYPLAYER_READY\r\n"[..]), Ok(()));
+        assert!(read_staging_reply(&b""[..]).is_err());
+        assert!(read_staging_reply(&b"FLYPLAYER_READY"[..]).is_err());
+        assert_eq!(
+            read_staging_reply(&b"Invalid archive\nFLYPLAYER_READY\n"[..]),
+            Err("Invalid archive".into())
+        );
+    }
 
     #[test]
     fn parses_strict_semver() {

@@ -12,7 +12,8 @@ use crate::types::hide_window;
 
 const LOCKED_FILE_ERROR: &str =
     "Cannot edit tags while file is playing or locked. Stop playback and try again.";
-const OGG_COVER_ERROR: &str = "Embedded cover art is not supported for .ogg/.opus files; save text tags without a cover image.";
+pub const OGG_EDIT_ERROR: &str =
+    "Editing Ogg/Opus tags is disabled to preserve embedded cover art.";
 const MP4_COVER_ERROR: &str = "Cannot safely replace .mp4 cover art without losing other streams. Save text tags without a cover image.";
 const STDERR_CAP: u64 = 4096;
 
@@ -33,8 +34,9 @@ fn tag_extension(path: &Path) -> Option<String> {
     .then_some(ext)
 }
 
-pub fn is_supported_tag_ext(path: &Path) -> bool {
-    tag_extension(path).is_some()
+#[cfg(test)]
+fn is_supported_tag_ext(path: &Path) -> bool {
+    check_edit_support(path, None).is_ok()
 }
 
 /// Reuses the bounded header scan; absent or unsupported tags stay empty.
@@ -77,15 +79,13 @@ fn reserve_tag_output(path: &Path, sequence: &AtomicU64) -> Result<PathBuf, Stri
     }
 }
 
-fn check_cover_support(path: &Path, cover: Option<&Path>) -> Result<(), String> {
-    if cover.is_some() {
-        match tag_extension(path).as_deref() {
-            Some("mp4") => return Err(MP4_COVER_ERROR.into()),
-            Some("ogg" | "opus") => return Err(OGG_COVER_ERROR.into()),
-            _ => {}
-        }
+pub fn check_edit_support(path: &Path, cover: Option<&Path>) -> Result<String, String> {
+    match tag_extension(path).as_deref() {
+        Some("ogg" | "opus") => Err(OGG_EDIT_ERROR.into()),
+        Some("mp4") if cover.is_some() => Err(MP4_COVER_ERROR.into()),
+        Some(ext) => Ok(ext.to_owned()),
+        None => Err("Unsupported audio extension. Use .mp3, .flac, .m4a, or .mp4.".into()),
     }
-    Ok(())
 }
 
 fn path_arg(path: &Path) -> Result<String, String> {
@@ -141,10 +141,7 @@ pub fn build_ffmpeg_tag_args(
     album: &str,
     cover_image_path: Option<&Path>,
 ) -> Result<Vec<String>, String> {
-    let ext = tag_extension(input).ok_or_else(|| {
-        "Unsupported audio extension. Use .mp3, .flac, .m4a, .mp4, .ogg, or .opus.".to_string()
-    })?;
-    check_cover_support(input, cover_image_path)?;
+    let ext = check_edit_support(input, cover_image_path)?;
     if let Some(cover) = cover_image_path {
         validate_cover(cover)?;
     }
@@ -193,7 +190,6 @@ pub fn build_ffmpeg_tag_args(
     } else {
         let mapping: &[&str] = match ext.as_str() {
             "mp3" => &["-map", "0", "-c", "copy", "-id3v2_version", "3"],
-            "ogg" | "opus" => &["-map", "0:a", "-c:a", "copy"],
             _ => &["-map", "0", "-c", "copy"],
         };
         args.extend(mapping.iter().map(|arg| (*arg).to_owned()));
@@ -241,7 +237,7 @@ pub fn write_local_metadata_with_bin(
     cover_image_path: Option<&Path>,
 ) -> Result<(), String> {
     static NEXT_OUTPUT: AtomicU64 = AtomicU64::new(0);
-    check_cover_support(path, cover_image_path)?;
+    check_edit_support(path, cover_image_path)?;
     if !path.is_file() {
         return Err(format!(
             "Cannot edit tags: '{}' is missing or is not a regular file",
@@ -351,7 +347,6 @@ mod tests {
             Self(path)
         }
 
-        #[cfg(unix)]
         fn assert_no_temp(&self) {
             assert!(!fs::read_dir(&self.0).unwrap().any(|item| item
                 .unwrap()
@@ -379,7 +374,7 @@ mod tests {
 
     #[test]
     fn supported_extensions_are_case_insensitive() {
-        for ext in ["mp3", "FLAC", "m4A", "Mp4", "OGG", "OpUs"] {
+        for ext in ["mp3", "FLAC", "m4A", "Mp4"] {
             assert!(is_supported_tag_ext(Path::new(&format!("song.{ext}"))));
         }
         for path in [
@@ -519,8 +514,6 @@ mod tests {
             ("flac", strings(&["-map", "0", "-c", "copy"])),
             ("m4a", strings(&["-map", "0", "-c", "copy"])),
             ("mp4", strings(&["-map", "0", "-c", "copy"])),
-            ("ogg", strings(&["-map", "0:a", "-c:a", "copy"])),
-            ("opus", strings(&["-map", "0:a", "-c:a", "copy"])),
         ] {
             let input = PathBuf::from(format!("Artist - Song.{ext}"));
             let output = temp_tag_path(&input, 0).unwrap();
@@ -604,7 +597,16 @@ mod tests {
         let valid = fixture.file("cover.jpg", b"image");
         let missing = fixture.0.join("missing.jpg");
         for ext in ["ogg", "OPUS"] {
-            let input = PathBuf::from(format!("song.{ext}"));
+            let bytes = b"OggS METADATA_BLOCK_PICTURE=art";
+            let input = fixture.file(&format!("song.{ext}"), bytes);
+            assert!(!is_supported_tag_ext(&input));
+            assert_eq!(
+                write_local_metadata_with_bin("unused-ffmpeg", &input, "new", "", "", None)
+                    .unwrap_err(),
+                OGG_EDIT_ERROR
+            );
+            assert_eq!(fs::read(&input).unwrap(), bytes);
+            fixture.assert_no_temp();
             for cover in [&valid, &missing] {
                 assert_eq!(
                     build_ffmpeg_tag_args(
@@ -616,7 +618,7 @@ mod tests {
                         Some(cover)
                     )
                     .unwrap_err(),
-                    OGG_COVER_ERROR,
+                    OGG_EDIT_ERROR,
                 );
             }
         }

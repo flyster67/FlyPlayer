@@ -23,6 +23,8 @@ internal class StreamTag(val attempt: PlaybackAttempt)
 
 // Attached to one playlist entry, including across ExoPlayer release/prepare after errors.
 internal class PlaybackAttempt {
+    @Volatile var resolvedPage: String? = null
+        private set
     private var alternateTried = false
     @Synchronized fun claimAlternate(): Boolean {
         if (alternateTried) return false
@@ -37,7 +39,8 @@ internal class PlaybackAttempt {
 
     @Synchronized fun options() = rejected to (retries > 0 && rejected.isEmpty())
 
-    @Synchronized fun resolved(index: Int?): StreamTag {
+    @Synchronized fun resolved(index: Int?, page: String? = null): StreamTag {
+        resolvedPage = page
         client = index
         return StreamTag(this).also { live = it }
     }
@@ -59,6 +62,7 @@ internal class PlaybackAttempt {
     }
 
     @Synchronized fun resetRetries() {
+        resolvedPage = null
         alternateTried = false
         retries = 0
         rejected = emptySet()
@@ -99,26 +103,26 @@ internal class ResolvingMediaSource(
         val (rejected, fallbackOnly) = attempt.options()
         try {
             future = resolvers.submit {
-                var resolvedPage = pageUrl
+                var resolvedPage = attempt.resolvedPage ?: pageUrl
                 val result = runCatching {
                     request.run {
                         try {
-                            Online.resolveStream(pageUrl, rejected, fallbackOnly)
+                            Online.resolveStream(resolvedPage, rejected, fallbackOnly)
                         } catch (failure: Exception) {
                             val unavailable = failure is org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException ||
                                 failure.message?.startsWith("No playable audio") == true
                             if (!unavailable || !attempt.claimAlternate()) throw failure
                             val metadata = mediaItem.mediaMetadata
                             resolvedPage = Online.alternateUpload(pageUrl, metadata.title?.toString().orEmpty(),
-                                metadata.artist?.toString().orEmpty()) ?: throw failure
-                            Online.resolveStream(resolvedPage)
+                                metadata.artist?.toString().orEmpty(), metadata.durationMs ?: 0L) ?: throw failure
+                            Online.resolveStream(resolvedPage, rejected, fallbackOnly)
                         }
                     }
                 }
                 handler.post {
                     if (gen != generation) return@post
                     result.onSuccess { stream ->
-                        val tag = attempt.resolved(stream.clientIndex)
+                        val tag = attempt.resolved(stream.clientIndex, resolvedPage)
                         val resolved = Online.buildResolvedMediaItem(mediaItem, stream).buildUpon().setTag(tag).build()
                         val source = factory(stream).createMediaSource(resolved)
                         Online.cacheStream(resolvedPage, stream)

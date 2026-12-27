@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -30,6 +31,7 @@ import com.flyster67.flyplayer.data.DEFAULT_JAM_RELAY_URL
 import com.flyster67.flyplayer.data.Jam
 import com.flyster67.flyplayer.data.JamClient
 import com.flyster67.flyplayer.data.JamEvent
+import com.flyster67.flyplayer.data.JamInbox
 import com.flyster67.flyplayer.data.JamPayload
 import com.flyster67.flyplayer.data.JamRole
 import com.flyster67.flyplayer.data.LibraryStore
@@ -64,6 +66,10 @@ import com.flyster67.flyplayer.playback.PlaybackService
 import com.flyster67.flyplayer.playback.FisherYatesShuffle
 import com.flyster67.flyplayer.playback.UpNextQueue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -73,6 +79,11 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+// Serialize edits including the snapshot and publication, so quick taps build on the last commit.
+// Short writes (including the final session snapshot) must finish after onCleared.
+private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+private val saveLock = Mutex()
 
 internal const val SPECULATIVE_PREWARM_LIMIT = 5
 internal const val SEARCH_SUGGESTION_LIMIT = 6
@@ -103,6 +114,9 @@ internal fun visiblePlaylistTracks(
     val playlist = resolvePlaylist(playlists, playlistId) ?: return emptyList()
     return sortTracks(playlist.tracks, sortMode)
 }
+
+internal fun Player.shouldPause() = currentMediaItem != null && playWhenReady &&
+    playbackState != Player.STATE_ENDED && playbackState != Player.STATE_IDLE
 
 enum class SleepTimerOption(val label: String, val durationMs: Long?) {
     Off("Off", null),
@@ -276,12 +290,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     var savedSession by mutableStateOf(sessionStore.load())
         private set
 
-    var sleepTimerOption by mutableStateOf(SleepTimerOption.Off)
-        private set
-    var sleepTimerRemainingSec by mutableIntStateOf(0)
-        private set
-    private var sleepTimerJob: Job? = null
-    private var preFadeVolume: Float? = null
+    private var sleep by mutableStateOf(PlaybackService.sleepState.value)
+    val sleepTimerOption get() = sleep.option
+    val sleepTimerRemainingSec get() = sleep.remainingSec
 
     private val playedYoutubeIds = mutableSetOf<String>()
     private var radioJob: Job? = null
@@ -302,12 +313,30 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val playbackGeneration = AtomicLong()
     private var pendingDeepLinkJamCode: String? = null
 
-    fun updateUiSettings(settings: UiSettings) {
+    var saveError by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissSaveError() { saveError = null }
+
+    private suspend fun commit(label: String, write: () -> Result<Unit>): Boolean {
+        val error = withContext(Dispatchers.IO) { write() }.exceptionOrNull() ?: return true
+        val message = "Couldn't save $label. " + (error.message ?: "Check free space and retry.")
+        saveError = message
+        setStatus(message, isError = true)
+        return false
+    }
+
+    fun updateUiSettings(settings: UiSettings, onSaved: () -> Unit) {
         val cleaned = settings.copy(jamRelayUrl = settings.jamRelayUrl.trim())
-        uiSettings = cleaned
-        uiSettingsStore.save(cleaned)
-        prefs.edit().putBoolean(PlaybackService.PREF_LOUDNESS_NORM, cleaned.loudnessNorm).apply()
-        sendLoudnessCommand(controller, cleaned.loudnessNorm)
+        saveScope.launch {
+            saveLock.withLock {
+                if (!commit("settings") { uiSettingsStore.save(cleaned) }) return@launch
+                uiSettings = cleaned
+                prefs.edit().putBoolean(PlaybackService.PREF_LOUDNESS_NORM, cleaned.loudnessNorm).apply()
+                sendLoudnessCommand(controller, cleaned.loudnessNorm)
+                if (viewModelScope.isActive) onSaved()
+            }
+        }
     }
 
     private fun sendLoudnessCommand(player: MediaController?, enabled: Boolean) {
@@ -319,6 +348,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private val localMetadata = LocalMetadataStore(app.filesDir)
+    private var overrides = localMetadata.loadAll()
     private val originalLocalTracks = mutableMapOf<String, Track>()
     private val prefs = app.getSharedPreferences("flyplayer", Context.MODE_PRIVATE)
 
@@ -435,6 +465,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var metadata by mutableStateOf(MediaMetadata.EMPTY)
         private set
+    var showPause by mutableStateOf(false)
+        private set
     var isPlaying by mutableStateOf(false)
         private set
     var isBuffering by mutableStateOf(false)
@@ -474,11 +506,6 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 playTracker.onFinished()
                 trackedId = null
             }
-            if (sleepTimerOption == SleepTimerOption.EndOfTrack &&
-                (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
-            ) {
-                pauseImmediatelyForEndOfTrack(player)
-            }
             sync(player)
             val queuedIndex = upNextTokens.indexOf(queueToken(mediaItem))
             if (queuedIndex >= 0) {
@@ -493,7 +520,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             val player = controller ?: return
-            if (!isPlaying && preFadeVolume == null && player.currentMediaItem != null) {
+            if (!isPlaying && player.currentMediaItem != null) {
                 persistSession(player)
             }
             if (jamRole == JamRole.Host && !applyingRemoteJam && !startingPlayback) {
@@ -515,8 +542,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 playTracker.onFinished()
                 trackedId = null
                 persistSession(player)
-                if (sleepTimerOption == SleepTimerOption.EndOfTrack) {
-                    pauseImmediatelyForEndOfTrack(player)
+                if (PlaybackService.sleepState.value.blocksRadio(SystemClock.elapsedRealtime())) {
+                    cancelRadioFetch()
                 } else if (uiSettings.radioAutoplay && repeatMode == Player.REPEAT_MODE_OFF) {
                     fetchAndPlayRadio(player)
                 } else {
@@ -530,6 +557,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch {
+            PlaybackService.sleepState.collect { next ->
+                if (sleep.expirations != next.expirations) {
+                    cancelRadioFetch()
+                    setStatus("Sleep timer paused playback")
+                }
+                sleep = next
+            }
+        }
         Online.initCacheDir(app.cacheDir)
         showRecents()
         if (uiSettings.startOnHome) setStatus("Home")
@@ -541,7 +577,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 return@addListener
             }
             connected.addListener(listener)
-            connected.volume = volume
+            PlaybackService.timer?.changeVolume(volume)
             controller = connected
             sendLoudnessCommand(connected, uiSettings.loudnessNorm)
             sync(connected)
@@ -557,6 +593,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         currentId = player.currentMediaItem?.mediaId
         metadata = player.mediaMetadata
         isPlaying = player.isPlaying
+        showPause = player.shouldPause()
         repeatMode = player.repeatMode
         durationMs = player.duration.coerceAtLeast(0L)
         val active = findTrack(currentId)
@@ -836,7 +873,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun applyLocalMetadata(tracks: List<Track>): List<Track> =
-        applyLocalMetadata(tracks, localMetadata.loadAll())
+        applyLocalMetadata(tracks, overrides)
 
     private fun applyLocalMetadata(
         tracks: List<Track>,
@@ -849,13 +886,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         } else track
     }
 
-    private fun saveFavorites() = store.saveFavorites(originalTracks(favorites))
-
-    private fun savePlaylists() = store.savePlaylists(playlists.map { it.copy(tracks = originalTracks(it.tracks)) })
+    private suspend fun savePlaylists(next: List<Playlist>): Boolean {
+        val snapshot = next.map { it.copy(tracks = originalTracks(it.tracks)) }
+        if (!commit("playlists") { store.savePlaylists(snapshot) }) return false
+        playlists.clear()
+        playlists.addAll(next)
+        return true
+    }
 
     @OptIn(UnstableApi::class)
     private fun refreshLocalMetadata() {
-        val overrides = localMetadata.loadAll()
         library = applyLocalMetadata(library, overrides).sortedBy { it.title.lowercase() }
         val updatedFavorites = applyLocalMetadata(favorites, overrides)
         favorites.clear()
@@ -894,24 +934,28 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         localMetadata.readLazyEditableTags(getApplication(), originalTracks(listOf(track)).first())
     }
 
-    suspend fun saveLocalMetadata(track: Track, title: String, artist: String, album: String, coverUri: Uri?) {
+    suspend fun saveLocalMetadata(track: Track, title: String, artist: String, album: String, coverUri: Uri?) = saveLock.withLock {
         require(track.isLocal)
         originalTracks(listOf(track))
-        withContext(Dispatchers.IO) {
+        overrides = withContext(Dispatchers.IO) {
             localMetadata.updateOverride(track.id) { previous ->
                 val cover = if (coverUri == null) previous?.coverPath.orEmpty() else {
                     localMetadata.importCoverImage(getApplication(), track.id, coverUri) ?: error("Unable to read cover image")
                 }
                 LocalMetadataOverride(title.trim(), artist.trim(), album.trim(), cover)
             }
+            localMetadata.loadAll()
         }
         refreshLocalMetadata()
         setStatus("Local metadata saved")
     }
 
-    suspend fun clearLocalMetadata(track: Track) {
+    suspend fun clearLocalMetadata(track: Track) = saveLock.withLock {
         require(track.isLocal)
-        withContext(Dispatchers.IO) { localMetadata.clearOverride(track.id) }
+        overrides = withContext(Dispatchers.IO) {
+            localMetadata.clearOverride(track.id)
+            localMetadata.loadAll()
+        }
         refreshLocalMetadata()
         setStatus("Local metadata reset")
     }
@@ -988,6 +1032,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         } finally {
             startingPlayback = false
         }
+        showPause = player.shouldPause()
         if (player.playbackState != Player.STATE_IDLE) {
             sync(player)
         }
@@ -1009,8 +1054,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (track.id.isBlank() && track.url.isBlank()) return
         val posSec = explicitPosSec ?: ((player?.currentPosition ?: 0L).coerceAtLeast(0L) / 1000.0)
         val safePos = if (posSec.isFinite()) posSec.coerceAtLeast(0.0) else 0.0
-        savedSession = SavedSession(track, safePos)
-        runCatching { sessionStore.save(track, safePos) }
+        saveScope.launch {
+            saveLock.withLock {
+                if (commit("session") { sessionStore.save(track, safePos) }) {
+                    savedSession = SavedSession(track, safePos)
+                }
+            }
+        }
     }
 
     fun resumeSavedSession() {
@@ -1034,6 +1084,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (radioJob?.isActive == true) return
+        val expiration = PlaybackService.sleepState.value.expirations
         val gen = ++radioGeneration
         setStatus("Loading radio...")
         val playedSnapshot = playedYoutubeIds.toSet() + videoId
@@ -1048,7 +1099,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (!uiSettings.radioAutoplay ||
                 repeatMode != Player.REPEAT_MODE_OFF ||
                 jamClient.role() == JamRole.Guest ||
-                sleepTimerOption == SleepTimerOption.EndOfTrack ||
+                expiration != PlaybackService.sleepState.value.expirations ||
+                PlaybackService.sleepState.value.blocksRadio(SystemClock.elapsedRealtime()) ||
                 player.isPlaying ||
                 player.playbackState != Player.STATE_ENDED ||
                 currentTrack()?.id != expectedTrackId
@@ -1067,81 +1119,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setSleepTimer(option: SleepTimerOption) {
-        sleepTimerJob?.cancel()
-        sleepTimerJob = null
-        restorePreFadeVolume()
-        sleepTimerOption = option
-        val duration = option.durationMs
-        if (duration == null) {
-            sleepTimerRemainingSec = 0
-            setStatus("Sleep timer off")
-            return
-        }
-        if (duration < 0L) {
-            sleepTimerRemainingSec = 0
-            setStatus("Sleep timer: end of track")
-            return
-        }
-        sleepTimerRemainingSec = (duration / 1000L).toInt()
-        setStatus("Sleep timer: ${option.label}")
-        sleepTimerJob = viewModelScope.launch {
-            var remainingMs = duration
-            while (remainingMs > SLEEP_FADE_MS && isActive) {
-                sleepTimerRemainingSec = ((remainingMs + 999L) / 1000L).toInt()
-                delay(1_000L)
-                remainingMs -= 1_000L
-            }
-            if (isActive) {
-                controller?.let { runSleepFadeAndPause(it) } ?: run {
-                    sleepTimerOption = SleepTimerOption.Off
-                    sleepTimerRemainingSec = 0
-                }
-            }
-        }
-    }
-
-    private fun pauseImmediatelyForEndOfTrack(player: Player) {
-        sleepTimerJob?.cancel()
-        sleepTimerJob = null
-        player.pause()
-        restorePreFadeVolume()
-        sleepTimerOption = SleepTimerOption.Off
-        sleepTimerRemainingSec = 0
-        persistSession(player)
-        setStatus("Sleep timer paused playback")
-    }
-
-    private fun cancelSleepFadeOnManualPause() {
-        if (preFadeVolume == null) return
-        sleepTimerJob?.cancel()
-        sleepTimerJob = null
-        restorePreFadeVolume()
-        sleepTimerOption = SleepTimerOption.Off
-        sleepTimerRemainingSec = 0
-    }
-
-    private suspend fun runSleepFadeAndPause(player: Player) {
-        preFadeVolume = preFadeVolume ?: volume
-        val stepDelayMs = SLEEP_FADE_MS / SLEEP_FADE_STEPS
-        for (step in 1..SLEEP_FADE_STEPS) {
-            val remaining = SLEEP_FADE_MS - step * stepDelayMs
-            sleepTimerRemainingSec = ((remaining + 999L) / 1000L).toInt().coerceAtLeast(0)
-            val baseVol = preFadeVolume ?: volume
-            player.volume = computeSleepFadeVolume(baseVol, step, SLEEP_FADE_STEPS)
-            delay(stepDelayMs)
-        }
-        player.pause()
-        restorePreFadeVolume()
-        sleepTimerOption = SleepTimerOption.Off
-        sleepTimerRemainingSec = 0
-        persistSession(player)
-        setStatus("Sleep timer paused playback")
-    }
-
-    private fun restorePreFadeVolume() {
-        val saved = preFadeVolume ?: return
-        preFadeVolume = null
-        controller?.volume = saved
+        val timer = PlaybackService.timer ?: return setStatus("Player not connected", isError = true)
+        timer.set(option)
+        if (option == SleepTimerOption.EndOfTrack) cancelRadioFetch()
+        setStatus("Sleep timer: " + option.label)
     }
 
     fun consumeJamOpenRequest() {
@@ -1162,7 +1143,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun hostJam(): String {
         jamError = null
         val relay = uiSettings.jamRelayUrl.ifBlank { DEFAULT_JAM_RELAY_URL }
-        val code = jamClient.host(relay, ::handleJamEvent)
+        val code = jamClient.host(relay, jamInbox())
         jamRole = JamRole.Host
         jamRoomCode = code
         publishJamState()
@@ -1173,7 +1154,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         cancelRadioFetch()
         jamError = null
         val relay = uiSettings.jamRelayUrl.ifBlank { DEFAULT_JAM_RELAY_URL }
-        val result = jamClient.join(input, relay, ::handleJamEvent)
+        val result = jamClient.join(input, relay, jamInbox())
         return result.fold(
             onSuccess = { true },
             onFailure = { err ->
@@ -1199,15 +1180,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         posSecs: Double? = null,
     ) {
         if (jamClient.role() != JamRole.Host) return
-        val track = explicitTrack ?: currentTrack() ?: return
-        if (track.url.isBlank() || track.isLocal) return
-        val isPaused = paused ?: !(player?.playWhenReady == true && player.isPlaying)
+        val track = explicitTrack ?: currentTrack()
+        val isPaused = paused ?: (player?.shouldPause() != true)
         val pos = posSecs ?: ((player?.currentPosition ?: 0L).coerceAtLeast(0L) / 1000.0)
         val payload = JamPayload(
-            trackUrl = track.url,
-            title = track.title,
-            artist = track.artist,
-            source = track.source,
+            trackUrl = track?.url.orEmpty(),
+            title = track?.title.orEmpty(),
+            artist = track?.artist.orEmpty(),
+            source = track?.source.orEmpty(),
             paused = isPaused,
             posSecs = pos,
             updatedAtMs = Jam.nowUnixMs(),
@@ -1216,35 +1196,22 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         jamClient.publish(payload)
     }
 
-    private fun handleJamEvent(event: JamEvent) {
-        val expectedGeneration = playbackGeneration.get()
-        viewModelScope.launch(Dispatchers.Main) {
-            when (event) {
+    private fun jamInbox() = JamInbox(
+        dispatch = { deliver -> viewModelScope.launch(Dispatchers.Main) { deliver() } },
+        deliver = { inbox, event ->
+            if (jamClient.isCurrent(inbox)) when (event) {
                 is JamEvent.Connected -> {
                     jamRole = event.role
                     jamRoomCode = event.code
                     jamError = null
                 }
-                is JamEvent.Status -> {
-                    jamStatus = event.message
-                }
-                is JamEvent.Error -> {
-                    jamError = event.message
-                }
-                is JamEvent.Left -> {
-                    jamRole = JamRole.Idle
-                    jamRoomCode = null
-                    jamStatus = ""
-                    playbackGeneration.incrementAndGet()
-                }
-                is JamEvent.State -> {
-                    if (jamRole == JamRole.Guest && expectedGeneration == playbackGeneration.get()) {
-                        applyRemoteJamState(event.payload)
-                    }
-                }
+                is JamEvent.Status -> jamStatus = event.message
+                is JamEvent.Error -> jamError = event.message
+                is JamEvent.Left -> Unit // leaveJam already cleared the room synchronously.
+                is JamEvent.State -> if (jamClient.role() == JamRole.Guest) applyRemoteJamState(event.payload)
             }
-        }
-    }
+        },
+    )
 
     private fun applyRemoteJamState(payload: JamPayload) {
         val player = controller ?: return
@@ -1449,19 +1416,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun recordRecent(track: Track) {
-        recents.removeAll { it.id == track.id }
-        recents.add(0, track)
-        // Desktop keeps 200 cached entries; 50 per source is plenty on a phone.
-        while (recents.size > MAX_RECENTS * OnlineSource.entries.size) {
-            recents.removeAt(recents.lastIndex)
+        saveScope.launch {
+            saveLock.withLock {
+                val next = (listOf(track) + recents.filterNot { it.id == track.id })
+                    .take(MAX_RECENTS * OnlineSource.entries.size)
+                if (commit("recents") { store.saveRecents(next) }) {
+                    recents.clear()
+                    recents.addAll(next)
+                }
+            }
         }
-        store.saveRecents(recents)
     }
 
     fun togglePlay() {
         val player = controller ?: return
-        if (player.isPlaying) {
-            cancelSleepFadeOnManualPause()
+        if (player.shouldPause()) {
             player.pause()
             persistSession(player)
             if (jamClient.role() == JamRole.Host && !applyingRemoteJam) {
@@ -1494,11 +1463,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun changeVolume(value: Float) {
         volume = value.coerceIn(0f, 1f)
-        if (preFadeVolume != null) {
-            preFadeVolume = volume
-        } else {
-            controller?.volume = volume
-        }
+        PlaybackService.timer?.changeVolume(volume)
         prefs.edit().putFloat("volume", volume).apply()
     }
 
@@ -1542,37 +1507,33 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun isFavorite(track: Track) = favorites.any { it.id == track.id }
 
     fun toggleFavorite(track: Track) {
-        if (!favorites.removeAll { it.id == track.id }) {
-            favorites += applyLocalMetadata(listOf(track)).first()
+        saveScope.launch {
+            saveLock.withLock {
+                val next = if (isFavorite(track)) {
+                    favorites.filterNot { it.id == track.id }
+                } else favorites + applyLocalMetadata(listOf(track))
+                val snapshot = originalTracks(next)
+                if (commit("favorites") { store.saveFavorites(snapshot) }) {
+                    favorites.clear()
+                    favorites.addAll(next)
+                }
+            }
         }
-        saveFavorites()
     }
 
     private fun nextPlaylistId(prefix: String): String =
         "$prefix-${System.currentTimeMillis()}-${playlistIdSeq.getAndIncrement()}"
 
-    fun createPlaylist(name: String): Playlist {
-        val created = Playlist(
-            id = nextPlaylistId("android"),
-            name = name.trim().ifEmpty { "New Playlist" },
-            tracks = emptyList(),
-        )
-        playlists += created
-        savePlaylists()
-        return created
-    }
-
-    fun createPlaylistAndAdd(name: String, track: Track): Playlist {
-        val resolvedTrack = applyLocalMetadata(listOf(track)).first()
-        val created = Playlist(
-            id = nextPlaylistId("android"),
-            name = name.trim().ifEmpty { "New Playlist" },
-            tracks = listOf(resolvedTrack),
-        )
-        playlists += created
-        savePlaylists()
-        setStatus("Created '${created.name}' & added track")
-        return created
+    fun createPlaylist(name: String, track: Track? = null) {
+        saveScope.launch {
+            saveLock.withLock {
+                val created = Playlist(nextPlaylistId("android"), name.trim().ifEmpty { "New Playlist" },
+                    if (track == null) emptyList() else applyLocalMetadata(listOf(track)))
+                if (savePlaylists(playlists + created) && track != null) {
+                    setStatus("Created '" + created.name + "' & added track")
+                }
+            }
+        }
     }
 
     fun renamePlaylist(playlist: Playlist, name: String) {
@@ -1580,9 +1541,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deletePlaylist(playlist: Playlist) {
-        playlists.removeAll { it.id == playlist.id }
-        playlistSortModes.remove(playlist.id)
-        savePlaylists()
+        saveScope.launch {
+            saveLock.withLock {
+                if (savePlaylists(playlists.filterNot { it.id == playlist.id })) playlistSortModes.remove(playlist.id)
+            }
+        }
     }
 
     fun addToPlaylist(playlist: Playlist, track: Track) {
@@ -1590,17 +1553,19 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addToPlaylist(playlistId: String, track: Track) {
-        val index = playlists.indexOfFirst { it.id == playlistId }
-        if (index < 0) return
-        val current = playlists[index]
-        if (current.tracks.any { it.id == track.id }) {
-            setStatus("Already in '${current.name}'")
-            return
+        saveScope.launch {
+            saveLock.withLock {
+                val current = playlists.firstOrNull { it.id == playlistId } ?: return@launch
+                if (current.tracks.any { it.id == track.id }) {
+                    setStatus("Already in '" + current.name + "'")
+                    return@launch
+                }
+                val updated = current.copy(tracks = current.tracks + applyLocalMetadata(listOf(track)))
+                if (savePlaylists(playlists.map { if (it.id == playlistId) updated else it })) {
+                    setStatus("Added to '" + current.name + "'")
+                }
+            }
         }
-        val resolvedTrack = applyLocalMetadata(listOf(track)).first()
-        playlists[index] = current.copy(tracks = current.tracks + resolvedTrack)
-        savePlaylists()
-        setStatus("Added to '${current.name}'")
     }
 
     fun removeFromPlaylist(playlist: Playlist, track: Track) {
@@ -1622,12 +1587,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun updatePlaylist(playlist: Playlist, change: (Playlist) -> Playlist) {
-        val index = playlists.indexOfFirst { it.id == playlist.id }
-        if (index < 0) {
-            return
+        saveScope.launch {
+            saveLock.withLock {
+                savePlaylists(playlists.map { if (it.id == playlist.id) change(it) else it })
+            }
         }
-        playlists[index] = change(playlists[index])
-        savePlaylists()
     }
 
     /** GP1 code for the share sheet; local songs are fingerprinted, so this reads files. */
@@ -1723,9 +1687,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (unique.isEmpty()) {
             return "Could not import any of the $total links."
         }
-        val finalName = SpotifyPort.uniqueName("Imported Links", playlists.map { it.name })
-        playlists += Playlist(nextPlaylistId("shared"), finalName, applyLocalMetadata(unique))
-        savePlaylists()
+        val finalName = importPlaylist("Imported Links", applyLocalMetadata(unique)) ?: return "Could not save playlist."
         setStatus("Imported ${unique.size} tracks into '$finalName'")
         return if (skipped.isEmpty()) {
             ""
@@ -1734,10 +1696,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun finishImport(name: String, tracks: List<Track>, skipped: List<String>): String {
+    private suspend fun importPlaylist(name: String, tracks: List<Track>): String? = saveLock.withLock {
         val finalName = SpotifyPort.uniqueName(name, playlists.map { it.name })
-        playlists += Playlist(nextPlaylistId("shared"), finalName, applyLocalMetadata(tracks))
-        savePlaylists()
+        val next = Playlist(nextPlaylistId("shared"), finalName, tracks)
+        finalName.takeIf { savePlaylists(playlists + next) }
+    }
+
+    private suspend fun finishImport(name: String, tracks: List<Track>, skipped: List<String>): String {
+        val finalName = importPlaylist(name, applyLocalMetadata(tracks)) ?: return "Could not save playlist."
         setStatus("Imported playlist '$finalName'")
         return skipped.joinToString("\n") { "Did not transfer song: ($it)---- because it was local" }
     }
@@ -1761,9 +1727,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             setStatus("Spotify import cancelled")
             return ""
         }
-        val finalName = SpotifyPort.uniqueName(result.name, playlists.map { it.name })
-        playlists += Playlist(nextPlaylistId("shared"), finalName, result.tracks)
-        savePlaylists()
+        val finalName = importPlaylist(result.name, result.tracks) ?: return "Could not save playlist."
         setStatus("Imported playlist '$finalName'")
         portSummary = PortSummary(
             summary = "Ported ${result.tracks.size}/${result.total} songs into \"$finalName\"",
@@ -1889,9 +1853,6 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         persistSession()
         jamClient.leave()
-        sleepTimerJob?.cancel()
-        sleepTimerJob = null
-        restorePreFadeVolume()
         radioJob?.cancel()
         radioJob = null
         cancelSpeculativePrewarm()

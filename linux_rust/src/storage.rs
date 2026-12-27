@@ -1,9 +1,11 @@
 //! Local persistence for favorites and playlists.
 
 use std::collections::HashSet;
+#[cfg(test)]
 use std::env;
 use std::fs;
-use std::io;
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,30 +24,46 @@ pub enum AddTrackStatus {
     InvalidPlaylist,
 }
 
+struct LibraryLock(fs::File);
+
+impl LibraryLock {
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".library.lock"))?;
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LibraryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can hold a duplicate descriptor until exec. Release
+        // the lock explicitly on every return, including failed transactions.
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Debug)]
+struct Collection<T> {
+    items: Vec<T>,
+    revision: Option<u64>,
+}
+
 #[derive(Debug)]
 pub struct Storage {
     dir: PathBuf,
-    favorites: io::Result<Vec<Track>>,
+    favorites: io::Result<Collection<Track>>,
     favorite_keys: HashSet<String>,
-    playlists: io::Result<Vec<Playlist>>,
+    playlists: io::Result<Collection<Playlist>>,
 }
 
 impl Storage {
     /// Uses the platform configuration directory for favorites and playlists.
     pub fn new_default() -> Self {
-        #[cfg(windows)]
-        let base = env::var_os("APPDATA")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        #[cfg(unix)]
-        let base = match env::var_os("XDG_CONFIG_HOME") {
-            Some(path) if !path.is_empty() => PathBuf::from(path),
-            _ => env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".config"))
-                .unwrap_or_else(|| PathBuf::from(".config")),
-        };
-        Self::new_in_dir(base.join("flyplayer"))
+        Self::new_in_dir(crate::config::user_config_dir())
     }
 
     pub fn new_in_dir(dir: PathBuf) -> Self {
@@ -79,8 +97,7 @@ impl Storage {
             self.remove_favorite(track)?;
             Ok(false)
         } else {
-            self.add_favorite(track)?;
-            Ok(true)
+            self.add_favorite(track)
         }
     }
 
@@ -90,20 +107,15 @@ impl Storage {
             return Ok(false);
         }
 
-        loaded_mut(&mut self.favorites)?.push(track.clone());
-        if !track.id.is_empty() {
-            self.favorite_keys.insert(track.id.clone());
-        }
-        if !track.url.is_empty() {
-            self.favorite_keys.insert(track.url.clone());
-        }
-        self.save_favorites()?;
+        let mut favorites = candidate(&self.favorites)?;
+        favorites.push(track.clone());
+        self.commit(Some(favorites), None)?;
         Ok(true)
     }
 
     /// Removes every favorite matching the track's ID or URL.
     pub fn remove_favorite(&mut self, track: &Track) -> io::Result<bool> {
-        let favorites = loaded_mut(&mut self.favorites)?;
+        let mut favorites = candidate(&self.favorites)?;
         let before = favorites.len();
         favorites.retain(|favorite| {
             !((!track.id.is_empty() && favorite.id == track.id)
@@ -113,32 +125,43 @@ impl Storage {
         if favorites.len() == before {
             return Ok(false);
         }
-        self.rebuild_favorite_keys();
-        self.save_favorites()?;
+        self.commit(Some(favorites), None)?;
         Ok(true)
     }
 
     pub fn favorites(&self) -> &[Track] {
-        self.favorites.as_deref().unwrap_or_default()
+        self.favorites
+            .as_ref()
+            .map(|c| c.items.as_slice())
+            .unwrap_or_default()
     }
 
     pub fn playlists(&self) -> &[Playlist] {
-        self.playlists.as_deref().unwrap_or_default()
+        self.playlists
+            .as_ref()
+            .map(|c| c.items.as_slice())
+            .unwrap_or_default()
     }
 
     pub fn create_playlist(&mut self, name: &str) -> io::Result<usize> {
+        self.create_playlist_with_tracks(name, Vec::new())
+    }
+
+    pub fn create_playlist_with_tracks(
+        &mut self,
+        name: &str,
+        tracks: Vec<Track>,
+    ) -> io::Result<usize> {
         let name = name.trim();
-        loaded_mut(&mut self.playlists)?.push(Playlist {
+        self.add_playlist(Playlist {
             id: new_id(),
             name: if name.is_empty() {
                 "New Playlist".into()
             } else {
                 name.into()
             },
-            tracks: Vec::new(),
-        });
-        self.save_playlists()?;
-        Ok(self.playlists().len() - 1)
+            tracks,
+        })
     }
 
     pub fn add_playlist(&mut self, mut playlist: Playlist) -> io::Result<usize> {
@@ -148,13 +171,15 @@ impl Storage {
         if playlist.name.trim().is_empty() {
             playlist.name = "Imported Playlist".into();
         }
-        loaded_mut(&mut self.playlists)?.push(playlist);
-        self.save_playlists()?;
+        let mut playlists = candidate(&self.playlists)?;
+        playlists.push(playlist);
+        self.commit(None, Some(playlists))?;
         Ok(self.playlists().len() - 1)
     }
 
     pub fn rename_playlist(&mut self, index: usize, new_name: &str) -> io::Result<bool> {
-        let Some(playlist) = loaded_mut(&mut self.playlists)?.get_mut(index) else {
+        let mut playlists = candidate(&self.playlists)?;
+        let Some(playlist) = playlists.get_mut(index) else {
             return Ok(false);
         };
         let new_name = new_name.trim();
@@ -163,17 +188,17 @@ impl Storage {
         } else {
             new_name.into()
         };
-        self.save_playlists()?;
+        self.commit(None, Some(playlists))?;
         Ok(true)
     }
 
     pub fn delete_playlist(&mut self, index: usize) -> io::Result<bool> {
-        let playlists = loaded_mut(&mut self.playlists)?;
+        let mut playlists = candidate(&self.playlists)?;
         if index >= playlists.len() {
             return Ok(false);
         }
         playlists.remove(index);
-        self.save_playlists()?;
+        self.commit(None, Some(playlists))?;
         Ok(true)
     }
 
@@ -191,7 +216,8 @@ impl Storage {
         playlist_index: usize,
         track: &Track,
     ) -> io::Result<AddTrackStatus> {
-        let Some(playlist) = loaded_mut(&mut self.playlists)?.get_mut(playlist_index) else {
+        let mut playlists = candidate(&self.playlists)?;
+        let Some(playlist) = playlists.get_mut(playlist_index) else {
             return Ok(AddTrackStatus::InvalidPlaylist);
         };
         if playlist
@@ -202,7 +228,7 @@ impl Storage {
             return Ok(AddTrackStatus::Duplicate);
         }
         playlist.tracks.push(track.clone());
-        self.save_playlists()?;
+        self.commit(None, Some(playlists))?;
         Ok(AddTrackStatus::Added)
     }
 
@@ -212,7 +238,8 @@ impl Storage {
         from_index: usize,
         to_index: usize,
     ) -> io::Result<bool> {
-        let Some(playlist) = loaded_mut(&mut self.playlists)?.get_mut(playlist_index) else {
+        let mut playlists = candidate(&self.playlists)?;
+        let Some(playlist) = playlists.get_mut(playlist_index) else {
             return Ok(false);
         };
         let len = playlist.tracks.len();
@@ -221,7 +248,7 @@ impl Storage {
         }
         let track = playlist.tracks.remove(from_index);
         playlist.tracks.insert(to_index, track);
-        self.save_playlists()?;
+        self.commit(None, Some(playlists))?;
         Ok(true)
     }
 
@@ -230,23 +257,34 @@ impl Storage {
         playlist_index: usize,
         track_index: usize,
     ) -> io::Result<bool> {
-        let Some(playlist) = loaded_mut(&mut self.playlists)?.get_mut(playlist_index) else {
+        let mut playlists = candidate(&self.playlists)?;
+        let Some(playlist) = playlists.get_mut(playlist_index) else {
             return Ok(false);
         };
         if track_index >= playlist.tracks.len() {
             return Ok(false);
         }
         playlist.tracks.remove(track_index);
-        self.save_playlists()?;
+        self.commit(None, Some(playlists))?;
         Ok(true)
     }
 
-    // Check both loads before applying any cross-collection edits.
-    fn collections_mut(&mut self) -> io::Result<(&mut Vec<Track>, &mut Vec<Playlist>)> {
-        Ok((
-            loaded_mut(&mut self.favorites)?,
-            loaded_mut(&mut self.playlists)?,
-        ))
+    fn edit_local_tracks(&mut self, edit: impl Fn(&mut Vec<Track>) -> bool) -> io::Result<bool> {
+        let mut favorites = candidate(&self.favorites)?;
+        let mut playlists = candidate(&self.playlists)?;
+        let favorites_changed = edit(&mut favorites);
+        let mut playlists_changed = false;
+        for playlist in &mut playlists {
+            playlists_changed |= edit(&mut playlist.tracks);
+        }
+        if !favorites_changed && !playlists_changed {
+            return Ok(false);
+        }
+        self.commit(
+            favorites_changed.then_some(favorites),
+            playlists_changed.then_some(playlists),
+        )?;
+        Ok(true)
     }
 
     /// Rewrites every favorite and playlist entry that pointed at `old_path`.
@@ -259,23 +297,9 @@ impl Storage {
     ) -> io::Result<bool> {
         let old_art = format!("local-art://{old_path}");
         let new_art = format!("local-art://{new_path}");
-        let (favorites, playlists) = self.collections_mut()?;
-        let mut favorites_changed = false;
-        for track in favorites {
-            if track.url == old_path || track.id == old_path {
-                track.id = new_path.into();
-                track.url = new_path.into();
-                track.title = new_title.into();
-                if track.art_url == old_art {
-                    track.art_url = new_art.clone();
-                }
-                favorites_changed = true;
-            }
-        }
-
-        let mut playlists_changed = false;
-        for playlist in playlists {
-            for track in &mut playlist.tracks {
+        self.edit_local_tracks(|tracks| {
+            let mut changed = false;
+            for track in tracks {
                 if track.url == old_path || track.id == old_path {
                     track.id = new_path.into();
                     track.url = new_path.into();
@@ -283,19 +307,11 @@ impl Storage {
                     if track.art_url == old_art {
                         track.art_url = new_art.clone();
                     }
-                    playlists_changed = true;
+                    changed = true;
                 }
             }
-        }
-
-        if favorites_changed {
-            self.rebuild_favorite_keys();
-            self.save_favorites()?;
-        }
-        if playlists_changed {
-            self.save_playlists()?;
-        }
-        Ok(favorites_changed || playlists_changed)
+            changed
+        })
     }
 
     /// Updates cached title, artist, and art_url for every favorite and playlist entry matching `path`.
@@ -306,70 +322,38 @@ impl Storage {
         artist: &str,
         art_url: &str,
     ) -> io::Result<bool> {
-        let (favorites, playlists) = self.collections_mut()?;
-        let mut favorites_changed = false;
-        for track in favorites {
-            if track.url == path || track.id == path {
-                track.title = title.into();
-                track.artist = artist.into();
-                track.art_url = art_url.into();
-                favorites_changed = true;
-            }
-        }
-
-        let mut playlists_changed = false;
-        for playlist in playlists {
-            for track in &mut playlist.tracks {
+        self.edit_local_tracks(|tracks| {
+            let mut changed = false;
+            for track in tracks {
                 if track.url == path || track.id == path {
                     track.title = title.into();
                     track.artist = artist.into();
                     track.art_url = art_url.into();
-                    playlists_changed = true;
+                    changed = true;
                 }
             }
-        }
-
-        if favorites_changed {
-            self.save_favorites()?;
-        }
-        if playlists_changed {
-            self.save_playlists()?;
-        }
-        Ok(favorites_changed || playlists_changed)
+            changed
+        })
     }
 
     /// Removes every local favorite and playlist entry matching `path`.
     #[allow(dead_code)]
     pub fn remove_local_track_path(&mut self, path: &str) -> io::Result<bool> {
-        let (favorites, playlists) = self.collections_mut()?;
-        let before = favorites.len();
-        favorites.retain(|track| !(track.url == path || track.id == path));
-        let favorites_changed = favorites.len() != before;
-
-        let mut playlists_changed = false;
-        for playlist in playlists {
-            let before = playlist.tracks.len();
-            playlist
-                .tracks
-                .retain(|track| !(track.url == path || track.id == path));
-            if playlist.tracks.len() != before {
-                playlists_changed = true;
-            }
-        }
-
-        if favorites_changed {
-            self.rebuild_favorite_keys();
-            self.save_favorites()?;
-        }
-        if playlists_changed {
-            self.save_playlists()?;
-        }
-        Ok(favorites_changed || playlists_changed)
+        self.edit_local_tracks(|tracks| {
+            let before = tracks.len();
+            tracks.retain(|track| !(track.url == path || track.id == path));
+            tracks.len() != before
+        })
     }
 
     fn rebuild_favorite_keys(&mut self) {
         self.favorite_keys.clear();
-        for track in self.favorites.as_deref().unwrap_or_default() {
+        for track in self
+            .favorites
+            .as_ref()
+            .map(|c| c.items.as_slice())
+            .unwrap_or_default()
+        {
             if !track.id.is_empty() {
                 self.favorite_keys.insert(track.id.clone());
             }
@@ -379,18 +363,50 @@ impl Storage {
         }
     }
 
-    fn save_favorites(&self) -> io::Result<()> {
-        write_json(
-            &self.dir.join("favorites.json"),
-            self.favorites.as_ref().map_err(load_error)?,
-        )
-    }
-
-    fn save_playlists(&self) -> io::Result<()> {
-        write_json(
-            &self.dir.join("playlists.json"),
-            self.playlists.as_ref().map_err(load_error)?,
-        )
+    // Serialize writers, check both snapshots and stage every change before replacing either file.
+    fn commit(
+        &mut self,
+        favorites: Option<Vec<Track>>,
+        playlists: Option<Vec<Playlist>>,
+    ) -> io::Result<()> {
+        let _lock = LibraryLock::acquire(&self.dir)?;
+        let fav_path = self.dir.join("favorites.json");
+        let list_path = self.dir.join("playlists.json");
+        let mut undo = None;
+        let fav = if let Some(items) = favorites {
+            let original = check_revision(&fav_path, &self.favorites)?;
+            // Cross-collection edits only modify existing entries. Preserve even wrapped JSON verbatim.
+            if playlists.is_some() {
+                undo = Some((fav_path.as_path(), Staged::write(&fav_path, &original)?));
+            }
+            Some((Staged::json(&fav_path, &items)?, items))
+        } else {
+            None
+        };
+        let list = if let Some(items) = playlists {
+            check_revision(&list_path, &self.playlists)?;
+            Some((Staged::json(&list_path, &items)?, items))
+        } else {
+            None
+        };
+        if let Some((file, _)) = &fav {
+            file.install(&fav_path, None)?;
+        }
+        if let Some((file, items)) = list {
+            file.install(&list_path, undo)?;
+            self.playlists = Ok(Collection {
+                items,
+                revision: Some(file.revision),
+            });
+        }
+        if let Some((file, items)) = fav {
+            self.favorites = Ok(Collection {
+                items,
+                revision: Some(file.revision),
+            });
+            self.rebuild_favorite_keys();
+        }
+        Ok(())
     }
 }
 
@@ -403,15 +419,15 @@ fn new_id() -> String {
     format!("{:x}-{:x}-{:x}", std::process::id(), nanos, counter)
 }
 
-fn loaded_mut<T>(collection: &mut io::Result<Vec<T>>) -> io::Result<&mut Vec<T>> {
-    collection.as_mut().map_err(|err| load_error(err))
+fn candidate<T: Clone>(collection: &io::Result<Collection<T>>) -> io::Result<Vec<T>> {
+    Ok(collection.as_ref().map_err(load_error)?.items.clone())
 }
 
 fn load_error(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), error.to_string())
 }
 
-fn load_favorites(path: &Path) -> io::Result<Vec<Track>> {
+fn load_favorites(path: &Path) -> io::Result<Collection<Track>> {
     load_collection(path, &["favorites", "tracks"], valid_track)
 }
 
@@ -419,7 +435,7 @@ fn valid_track(track: &Track) -> bool {
     !track.id.is_empty() || !track.url.is_empty()
 }
 
-fn load_playlists(path: &Path) -> io::Result<Vec<Playlist>> {
+fn load_playlists(path: &Path) -> io::Result<Collection<Playlist>> {
     load_collection(path, &["playlists"], |playlist: &Playlist| {
         (!playlist.id.is_empty() || !playlist.name.is_empty())
             && playlist.tracks.iter().all(valid_track)
@@ -430,7 +446,7 @@ fn load_collection<T: serde::de::DeserializeOwned>(
     path: &Path,
     keys: &[&str],
     valid: fn(&T) -> bool,
-) -> io::Result<Vec<T>> {
+) -> io::Result<Collection<T>> {
     let failure = |kind, message: String| {
         io::Error::new(
             kind,
@@ -442,7 +458,12 @@ fn load_collection<T: serde::de::DeserializeOwned>(
     };
     let data = match fs::read(path) {
         Ok(data) => data,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(Collection {
+                items: Vec::new(),
+                revision: None,
+            })
+        }
         Err(err) => return Err(failure(err.kind(), err.to_string())),
     };
     let invalid = |err: serde_json::Error| failure(io::ErrorKind::InvalidData, err.to_string());
@@ -460,23 +481,75 @@ fn load_collection<T: serde::de::DeserializeOwned>(
             "invalid collection entry".into(),
         ));
     }
-    Ok(entries)
+    Ok(Collection {
+        items: entries,
+        revision: Some(revision(&data)),
+    })
 }
 
-fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+// Process-local comparison only. Do not retain a second copy of the library while idle.
+fn revision(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+fn check_revision<T>(path: &Path, collection: &io::Result<Collection<T>>) -> io::Result<Vec<u8>> {
+    let expected = collection.as_ref().map_err(load_error)?.revision;
+    match fs::read(path) {
+        Ok(bytes) if Some(revision(&bytes)) == expected => return Ok(bytes),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Err(_) if expected.is_none() => return Ok(Vec::new()),
+        _ => {}
+    }
+    Err(io::Error::other(format!(
+        "{} changed on disk. Restart FlyPlayer to reload it.",
+        path.display()
+    )))
+}
+
+struct Staged {
+    path: PathBuf,
+    revision: u64,
+}
+
+impl Staged {
+    fn json<T: Serialize>(path: &Path, items: &[T]) -> io::Result<Self> {
+        Self::write(path, &serde_json::to_vec_pretty(items)?)
     }
 
-    let data = serde_json::to_string_pretty(value)
-        .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+    fn install(&self, target: &Path, undo: Option<(&Path, Self)>) -> io::Result<()> {
+        let Err(error) = fs::rename(&self.path, target) else {
+            return Ok(());
+        };
+        if let Some((original, mut backup)) = undo {
+            if let Err(rollback) = fs::rename(&backup.path, original) {
+                let recovery = std::mem::take(&mut backup.path);
+                return Err(io::Error::other(format!(
+                    "Playlist save failed: {error}. Could not restore favorites: {rollback}. Backup: {}",
+                    recovery.display()
+                )));
+            }
+        }
+        Err(error)
+    }
 
-    let mut temp = path.as_os_str().to_os_string();
-    temp.push(".tmp");
-    let temp = PathBuf::from(temp);
+    fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let path = path.with_extension(format!("json.{}.tmp", new_id()));
+        let mut file = fs::File::create_new(&path)?;
+        let staged = Self {
+            path,
+            revision: revision(bytes),
+        };
+        file.write_all(bytes)?;
+        Ok(staged)
+    }
+}
 
-    fs::write(&temp, data)?;
-    fs::rename(temp, path)
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +576,110 @@ mod tests {
     }
 
     #[test]
+    fn failed_writes_leave_collections_and_favorite_keys_untouched() {
+        let dir = temp_dir("rollback");
+        let a = track("a", "/a.mp3");
+        let b = track("b", "/b.mp3");
+        let mut storage = Storage::new_in_dir(dir.clone());
+        storage.add_favorite(&a).unwrap();
+        storage
+            .create_playlist_with_tracks("Mix", vec![a.clone(), b.clone()])
+            .unwrap();
+        let lock = LibraryLock::acquire(&dir).unwrap();
+        assert_eq!(
+            storage.remove_favorite(&a).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(storage.add_favorite(&b).is_err());
+        assert!(storage.create_playlist("New").is_err());
+        assert!(storage.delete_playlist(0).is_err());
+        assert!(storage.rename_playlist(0, "Renamed").is_err());
+        assert!(storage.remove_track_from_playlist(0, 0).is_err());
+        assert!(storage.move_track_in_playlist(0, 0, 1).is_err());
+        assert!(storage.add_track_to_playlist(0, &track("c", "")).is_err());
+        assert!(storage.is_favorite(&track("a", "")));
+        assert!(storage.is_favorite(&track("", "/a.mp3")));
+        assert!(!storage.is_favorite(&b));
+        assert_eq!(storage.favorites().len(), 1);
+        assert_eq!(storage.playlists().len(), 1);
+        assert_eq!(storage.playlists()[0].name, "Mix");
+        assert_eq!(storage.playlists()[0].tracks.len(), 2);
+        assert_eq!(storage.playlists()[0].tracks[0].id, "a");
+        // Simulate another process retaining the same file description after fork.
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        storage.rename_playlist(0, "Retry").unwrap();
+        drop(inherited);
+        storage.add_favorite(&b).unwrap();
+        let saved = Storage::new_in_dir(dir.clone());
+        assert_eq!(saved.favorites().len(), 2);
+        assert_eq!(saved.playlists()[0].tracks[0].id, "a");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn second_replace_failure_restores_the_original_or_retains_a_recovery_copy() {
+        let dir = temp_dir("restore");
+        let favorites = dir.join("favorites.json");
+        let playlists = dir.join("playlists.json");
+        let original = br#"{"favorites":[{"id":"original"}]}"#;
+        let backup = Staged::write(&favorites, original).unwrap();
+        let list = Staged::write(&playlists, b"[]").unwrap();
+        fs::create_dir(&playlists).unwrap(); // A file cannot replace a directory.
+        fs::write(&favorites, "[]").unwrap();
+        assert!(list
+            .install(&playlists, Some((&favorites, backup)))
+            .is_err());
+        assert_eq!(fs::read(&favorites).unwrap(), original);
+
+        let backup = Staged::write(&favorites, original).unwrap();
+        let recovery = backup.path.clone();
+        fs::remove_file(&favorites).unwrap();
+        fs::create_dir(&favorites).unwrap();
+        let error = list
+            .install(&playlists, Some((&favorites, backup)))
+            .unwrap_err();
+        assert!(error.to_string().contains(&recovery.display().to_string()));
+        assert_eq!(fs::read(recovery).unwrap(), original);
+        drop(list);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_snapshots_block_both_halves_of_local_edits_and_leave_no_temp_files() {
+        let dir = temp_dir("stale");
+        let mut active = Storage::new_in_dir(dir.clone());
+        let mut empty = Storage::new_in_dir(dir.clone());
+        let a = track("a", "/a.mp3");
+        active.add_favorite(&a).unwrap();
+        assert!(empty.add_favorite(&track("b", "")).is_err());
+        active
+            .create_playlist_with_tracks("Mix", vec![a.clone()])
+            .unwrap();
+        let mut stale = Storage::new_in_dir(dir.clone());
+        let favorites = dir.join("favorites.json");
+        let original = fs::read(&favorites).unwrap();
+        active.rename_playlist(0, "New").unwrap();
+        assert!(stale
+            .update_local_track_path("/a.mp3", "/moved.mp3", "Moved")
+            .is_err());
+        assert!(stale.remove_local_track_path("/a.mp3").is_err());
+        assert!(stale.is_favorite(&a));
+        assert_eq!(stale.playlists()[0].tracks[0].url, "/a.mp3");
+        assert_eq!(fs::read(&favorites).unwrap(), original);
+        assert_eq!(Storage::new_in_dir(dir.clone()).playlists()[0].name, "New");
+        assert!(!fs::read_dir(&dir).unwrap().any(|f| f
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+        fs::remove_file(&favorites).unwrap();
+        assert!(active.remove_favorite(&a).is_err());
+        assert!(!favorites.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn malformed_or_partial_collections_cannot_be_overwritten() {
         let dir = temp_dir("partial");
         let favorites = dir.join("favorites.json");
@@ -526,8 +703,8 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
             assert!(storage.create_playlist("new").is_err());
-            assert!(storage.save_favorites().is_err());
-            assert!(storage.save_playlists().is_err());
+            assert!(storage.commit(Some(Vec::new()), None).is_err());
+            assert!(storage.commit(None, Some(Vec::new())).is_err());
             assert_eq!(fs::read_to_string(&favorites).unwrap(), f);
             assert_eq!(fs::read_to_string(&playlists).unwrap(), p);
         }
@@ -563,7 +740,7 @@ mod tests {
         fs::write(&file, r#"{"favorites":[{"id":"old"}]}"#).unwrap();
         assert!(storage.add_favorite(&track("new", "")).is_err());
         storage.create_playlist("available").unwrap();
-        assert_eq!(load_favorites(&file).unwrap()[0].id, "old");
+        assert_eq!(load_favorites(&file).unwrap().items[0].id, "old");
         fs::remove_dir_all(dir).unwrap();
     }
 

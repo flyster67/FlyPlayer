@@ -3,10 +3,16 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (26.39 MiB normalized clean-XDG RSS, 3.19 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
+  A minimalist, ultra-low-RAM (27.41 MiB raw clean-XDG RSS, 3.18 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
 </p>
 
 ## Key Features
+
+- **Playback and library fixes in v1.6.7**
+  - Desktop plays finite HTTP tracks from the opening samples through the end. Long piped seeks can keep downloading while they make progress. Live streams retain low-latency playback and reconnect at EOF.
+  - A Windows audio device change respects Pause. On Linux, reconnect a missing audio device and press Play to retry the selected track.
+  - Android keeps the sleep timer in the playback service when you dismiss the app. Pause works while buffering, and a failed save leaves the last saved library visible.
+  - Both platforms check the artist and duration before substituting an upload, prefer full SoundCloud streams over previews, and discard pending Radio results when the sleep timer expires.
 
 - **Playback and library fixes in v1.6.4**
   - Prepared audio starts on the next frame when a track ends. Seeking from the end of a local file respects pause, and duration scans run in the background.
@@ -46,7 +52,7 @@
 - Fast direct YouTube InnerTube search (~400–650 ms) with automatic `ytInitialData` HTML and `yt-dlp` fallbacks, normalized query caching, and optimized `yt-dlp` flags.
 - Automatic Hebrew/RTL detection and right-to-left alignment in the search bar, track rows, and lyrics.
 - **Shuffle** for Favorites & Playlists: transport bar toggle, `S` keyboard shortcut, and one-click Shuffle buttons on Favorites and every Playlist card, using a zero-crate Fisher-Yates index order that preserves visible list order and works with Repeat One / Repeat All.
-- Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), multiple Local folders, zero-crate ID3v2/FLAC/MP4 tag & lazy cover art parsing, live client-side filtering (Local/Favorites/Playlists), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, **Local Metadata & Cover Art Editor** (`ffmpeg`-backed atomic tag/cover editing for MP3/FLAC/M4A/MP4/OGG/OPUS), and file deletion.
+- Local audio and native `.mp4` audio playback (`vid=no`, no pre-conversion), multiple Local folders, zero-crate ID3v2/FLAC/MP4 tag & lazy cover art parsing, live client-side filtering (Local/Favorites/Playlists), on-demand `ffmpeg` MP3 export, byte-preserving inline rename, **Local Metadata & Cover Art Editor** (MP3, FLAC and M4A support text and artwork, MP4 supports text only, and Ogg/Opus editing is disabled to preserve embedded artwork), and file deletion.
 - **Local Listening Stats (Mini-Wrapped):** Zero-timer playback tracking with atomic `stats.json` persistence, Top 10 Artists & Top 10 Songs with RTL alignment, and 2-click reset.
 - Automatic TikTok sound import to persistent MP3 storage, inline rename, and a fallback resolver for download-disabled links.
 - Stackable, collapsible playlists with manual track reordering, sort modes (`Order`/`Title`/`Artist`/`Time`), and duplicate prevention; `GP1:` sharing with built-in QR code generation (`<= 1,500` chars) and path-free local fingerprint matching; zero-auth Spotify playlist and album porting.
@@ -103,7 +109,7 @@ Also supports `--play`, `--pause`, and `--stop`. The active implementation is in
 
 ## Configuration & Discord RPC Setup
 
-Edit [linux/config.config](linux/config.config) for opacity, background mode, wallpaper, theme colors, frosted grain, startup prefetch count, `local_folders` / `local_folder`, `slider_center_out`, TikTok storage/resolver, and Discord settings. Settings provides live theme previews. Set `discord_rpc = false` to disable presence or `discord_rpc_show_song = false` to hide track details.
+Use **Settings** or edit `~/.config/flyplayer/config.config` on Linux (`$XDG_CONFIG_HOME/flyplayer/config.config` if configured) or `%APPDATA%\flyplayer\config.config` on Windows. The [default configuration](linux/config.config) lists options for opacity, background mode, wallpaper, theme colors, frosted grain, startup prefetch count, `local_folders` / `local_folder`, `slider_center_out`, TikTok storage/resolver, and Discord settings. Settings provides live theme previews. Set `discord_rpc = false` to disable presence or `discord_rpc_show_song = false` to hide track details.
 
 Discord Rich Presence works out of the box with FlyPlayer's built-in Application ID (`1578586205388284147`); keep desktop Discord running. Creating a custom Discord Developer Portal application and overriding the ID is optional:
 
@@ -116,6 +122,7 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | `Private_Dirty` or `Anonymous` as marked | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
+| **FlyPlayer v1.6.7 (clean XDG)** | **27.41 MiB (24.84 MiB norm)** | **3.18 MiB (Anonymous)** | **0.00%** | **501 passed** | **2026-12-27** |
 | **FlyPlayer v1.6.4 (clean XDG)** | **28.96 MiB (26.39 MiB norm)** | **3.19 MiB (Anonymous)** | **0.00%** | **469 passed** | **2026-12-26** |
 | FlyPlayer v1.6.3 (clean XDG) | 28.95 MiB (26.38 MiB norm) | 3.21 MiB (Anonymous) | 0.00% | 449 passed | 2026-12-26 |
 | **FlyPlayer v1.6.2 (clean XDG, double-buf / norm)** | **28.34 MiB (25.77 MiB norm)** | **3.10 MiB (`Anonymous`)** | **0.00%** | **447 passed** | **2026-12-25** |
@@ -129,9 +136,9 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | FlyPlayer v1.0.6 (Rust + Slint, clean XDG, Dec 9) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
 | FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% | — | — |
 
-The v1.6.4 desktop suite passed all 469 tests without warnings. The Linux release binary is 18,748,584 bytes.
+All 501 v1.6.7 desktop tests passed without warnings. On Android, 73 tests passed and four opt-in live tests were skipped. The local Linux release binary is 18,789,576 bytes.
 
-Clean-XDG headless Sway at 1020×660 and 1× scale gave median S3 29,656 kB, S10 29,656 kB (28.96 MiB) and VmHWM 29,656 kB across three launches. Subtracting one 2,632 kB buffer gives 27,024 kB (26.39 MiB) normalized RSS. Pss was 18,469 kB and Anonymous was 3,268 kB. Only Cantarell-VF.otf was mapped. Idle CPU was 0.00% in both 5-second windows.
+Three clean-XDG launches on headless Sway at 1020×660 and 1× scale gave identical medians for RSS at 3 and 10 seconds and peak RSS (28,072 KiB or 27.41 MiB). Subtracting one 2,632 KiB Wayland buffer gives 25,440 KiB (24.84 MiB) normalized RSS. A separate idle run measured 18,606 KiB PSS, 3,256 KiB anonymous memory, one mapped font (Cantarell-VF.otf) and 0.00% CPU in both 5-second windows.
 
 FlyPlayer v1.1.0 clean-XDG RSS (26,336 kB / 25.72 MiB — down 54.4% from v1.0.8 after dropping `libmpv`, `Private_Dirty` 3,508 kB, `Pss` 10,360 kB, 0.00% idle CPU) and 264 passing unit tests (`cargo test --manifest-path linux_rust/Cargo.toml`) are verified as of 2026-12-12; see [PROJECT_MAP.md](PROJECT_MAP.md). Memory use varies with playback, system libraries, and cache state.
 

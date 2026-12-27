@@ -511,6 +511,14 @@ impl UpNextQueue {
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
     }
+
+    pub fn tracks_mut(&mut self) -> &mut [Track] {
+        &mut self.tracks
+    }
+
+    pub fn remove_local_path(&mut self, path: &str) {
+        self.tracks.retain(|t| t.url != path && t.id != path);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

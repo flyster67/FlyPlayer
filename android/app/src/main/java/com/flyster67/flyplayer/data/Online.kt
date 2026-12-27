@@ -450,18 +450,28 @@ object Online {
         return resolveViaNewPipe(pageUrl)
     }
 
-    internal fun alternateUpload(pageUrl: String, title: String, artist: String): String? {
+    internal fun alternateUpload(pageUrl: String, title: String, artist: String, durationMs: Long): String? {
         val failed = extractYoutubeVideoId(pageUrl) ?: return null
         if (title.isBlank()) return null
-        val target = SpotifyPort.SpotifyTrack(title, artist, 0)
+        val target = SpotifyPort.SpotifyTrack(title, artist, durationMs)
         return searchInnertube("$title $artist".trim())?.tracks
-            ?.filter { track ->
-                track.title.contains(title, ignoreCase = true) &&
-                    extractYoutubeVideoId(track.url)?.let { it != failed } == true
-            }
-            ?.map { it to SpotifyPort.score(target, it) }
-            ?.filter { it.second >= 35 }
-            ?.maxByOrNull { it.second }?.first?.url
+            ?.filter { extractYoutubeVideoId(it.url)?.let { id -> id != failed } == true }
+            ?.mapNotNull { track -> alternateScore(target, track)?.let { track.url to it } }
+            ?.maxByOrNull { it.second }?.first
+    }
+
+    internal fun alternateScore(target: SpotifyPort.SpotifyTrack, track: Track): Int? {
+        if (!track.title.contains(target.title, ignoreCase = true)) return null
+        if (target.durationMs > 0) {
+            if (track.durationSec <= 0 || kotlin.math.abs(target.durationMs - track.durationSec * 1000L) > 15_000L) return null
+        }
+        val artist = SpotifyPort.normalize(target.artist).removeSuffix(" topic")
+        if (artist.isNotBlank() && artist !in setOf("unknown", "unknown artist")) {
+            val uploader = SpotifyPort.normalize(track.artist)
+            val title = SpotifyPort.normalize(track.title.replace(target.title, " ", ignoreCase = true))
+            if (" $artist " !in " $uploader " && " $artist " !in " $title ") return null
+        }
+        return SpotifyPort.score(target, track).takeIf { it >= 35 }
     }
 
     fun invalidateStream(pageUrl: String) {
@@ -570,7 +580,7 @@ object Online {
             val isPreview = url.contains("/preview/") || obj.optBoolean("snipped", false)
             val score = (if (isProgressive) 100 else 0) +
                 (if (isMpeg) 20 else 0) +
-                (if (!isPreview) 10 else 0)
+                (if (!isPreview) 200 else 0)
             if (score > bestScore) {
                 bestScore = score
                 best = SoundCloudTranscoding(

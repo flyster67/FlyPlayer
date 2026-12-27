@@ -12,10 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::audio_ffmpeg::read_capped_and_drain;
-use crate::local::{sanitize_track_title, track_from_local_path, unique_rename_target};
+use crate::local::{move_unique, sanitize_track_title, track_from_local_path, StagingDir};
 use crate::types::{hide_window, trim_allocator, Track};
 
-const STAGING_DIR_NAME: &str = ".flyplayer-dl-staging";
 const STDERR_CAP: usize = 16 * 1024;
 const AUDIO_EXTS: &[&str] = &[
     "mp3", "m4a", "mp4", "opus", "ogg", "webm", "flac", "wav", "aac", "mkv", "mka",
@@ -93,7 +92,6 @@ impl SaveToLocalManager {
                 if let Ok(mut guard) = active_pid.lock() {
                     *guard = None;
                 }
-                clean_staging(&target_dir);
                 busy.store(false, Ordering::SeqCst);
                 on_done(result);
                 trim_allocator();
@@ -118,10 +116,6 @@ fn has_ffmpeg() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn clean_staging(dir: &Path) {
-    let _ = fs::remove_dir_all(dir.join(STAGING_DIR_NAME));
-}
-
 fn build_stem(track: &Track) -> String {
     let raw = if !track.artist.trim().is_empty()
         && !track.artist.eq_ignore_ascii_case("Unknown Artist")
@@ -141,10 +135,9 @@ fn run_download(
     active_pid: &Arc<Mutex<Option<u32>>>,
     on_status: &(dyn Fn(String) + Send + Sync),
 ) -> Result<Track, String> {
-    fs::create_dir_all(target_dir).map_err(|e| format!("Failed to create folder: {e}"))?;
-    let staging = target_dir.join(STAGING_DIR_NAME);
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|e| format!("Failed to create staging dir: {e}"))?;
+    let job = StagingDir::reserve(target_dir, "download")
+        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
+    let staging = &job.0;
 
     if canceled.load(Ordering::SeqCst) {
         return Err("Download cancelled".to_string());
@@ -156,6 +149,7 @@ fn run_download(
     let mut cmd = Command::new("yt-dlp");
     hide_window(&mut cmd);
     cmd.args([
+        "--ignore-config",
         "--no-playlist",
         "--no-part",
         "--newline",
@@ -180,12 +174,11 @@ fn run_download(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let (status, stderr_bytes) =
-        run_cancellable_command(&mut cmd, canceled, active_pid, |line| {
-            if let Some(pct) = parse_progress_line(line) {
-                on_status(format!("Saving: {pct}"));
-            }
-        })?;
+    let (status, stderr_bytes) = run_cancellable_command(&mut cmd, canceled, active_pid, |line| {
+        if let Some(pct) = parse_progress_line(line) {
+            on_status(format!("Saving: {pct}"));
+        }
+    })?;
 
     if canceled.load(Ordering::SeqCst) {
         return Err("Download cancelled".to_string());
@@ -200,15 +193,14 @@ fn run_download(
         });
     }
 
-    let staged_file = find_staged_audio(&staging)
+    let staged_file = find_staged_audio(staging)
         .ok_or_else(|| "Download completed without an audio file".to_string())?;
     let ext = staged_file
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("mp3");
     let stem = build_stem(track);
-    let final_path = unique_rename_target(target_dir, &stem, ext, Path::new(""));
-    fs::rename(&staged_file, &final_path)
+    let final_path = move_unique(&staged_file, target_dir, &stem, ext)
         .map_err(|e| format!("Failed to move downloaded file: {e}"))?;
 
     Ok(track_from_local_path(&final_path))
@@ -331,9 +323,7 @@ fn parse_progress_line(line: &str) -> Option<&str> {
     if !trimmed.starts_with("[download]") {
         return None;
     }
-    trimmed
-        .split_whitespace()
-        .find(|tok| tok.ends_with('%'))
+    trimmed.split_whitespace().find(|tok| tok.ends_with('%'))
 }
 
 #[cfg(unix)]
@@ -385,6 +375,21 @@ mod tests {
             ..Track::default()
         };
         assert_eq!(build_stem(&t2), "Artist - Song");
+        assert_eq!(
+            build_stem(&Track {
+                title: "nul. ..".into(),
+                ..Track::default()
+            }),
+            "_nul"
+        );
+        assert_eq!(
+            build_stem(&Track {
+                title: "演奏?*".into(),
+                artist: "שיר:".into(),
+                ..Track::default()
+            }),
+            "שיר - 演奏"
+        );
     }
 
     #[test]
@@ -393,15 +398,19 @@ mod tests {
             parse_progress_line("[download]  42.3% of ~3.50MiB at 1.20MiB/s"),
             Some("42.3%")
         );
-        assert_eq!(parse_progress_line("[ExtractAudio] Destination: a.mp3"), None);
+        assert_eq!(
+            parse_progress_line("[ExtractAudio] Destination: a.mp3"),
+            None
+        );
     }
 
     #[test]
     fn rejects_non_http_and_cleans_staging() {
         let dir = temp_dir("staging");
-        fs::create_dir_all(dir.join(STAGING_DIR_NAME)).unwrap();
-        clean_staging(&dir);
-        assert!(!dir.join(STAGING_DIR_NAME).exists());
+        let job = StagingDir::reserve(&dir, "download").unwrap();
+        let staging = job.0.clone();
+        drop(job);
+        assert!(!staging.exists());
 
         let mgr = SaveToLocalManager::new();
         let err = mgr
@@ -453,11 +462,10 @@ mod tests {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         let mut lines = Vec::new();
-        let (status, stderr) =
-            run_cancellable_command(&mut cmd, &canceled, &active_pid, |line| {
-                lines.push(line.to_string());
-            })
-            .unwrap();
+        let (status, stderr) = run_cancellable_command(&mut cmd, &canceled, &active_pid, |line| {
+            lines.push(line.to_string());
+        })
+        .unwrap();
         assert!(status.success());
         assert_eq!(stderr.len(), STDERR_CAP);
         assert_eq!(lines, vec!["[download]  50.0% of 1MiB"]);

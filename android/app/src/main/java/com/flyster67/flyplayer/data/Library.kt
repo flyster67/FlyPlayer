@@ -38,6 +38,7 @@ data class Track(
 ) {
     val isLocal get() = source.equals(SOURCE_LOCAL, ignoreCase = true)
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun toMediaItem(): MediaItem = MediaItem.Builder()
         .setMediaId(id)
         .setUri(url)
@@ -47,6 +48,7 @@ data class Track(
             MediaMetadata.Builder()
                 .setTitle(title)
                 .setArtist(artist)
+                .setDurationMs(durationSec.takeIf { it > 0 }?.times(1000L))
                 .setArtworkUri(artUrl.takeIf { it.isNotEmpty() }?.let(Uri::parse))
                 .build()
         )
@@ -192,10 +194,32 @@ private fun storedTrack(json: JSONObject): Track {
     return Track.fromJson(json)
 }
 
+// Android AtomicFile can log a failed rename without throwing. Check the committed bytes too.
+private fun writeJson(file: File, json: String) {
+    if (file.exists() && !file.isFile) throw IOException("Invalid file: " + file.name)
+    val bytes = json.toByteArray()
+    val atomic = AtomicFile(file)
+    val output = atomic.startWrite()
+    try {
+        output.write(bytes)
+        output.fd.sync()
+        atomic.finishWrite(output)
+    } catch (e: Exception) {
+        atomic.failWrite(output)
+        throw e
+    }
+    if (!file.readBytes().contentEquals(bytes)) throw IOException("Couldn't commit " + file.name)
+}
+
+private fun checkWritable(file: File, loadFailed: Boolean) {
+    if (loadFailed) throw IOException("Unreadable " + file.name + ". Repair the file and reopen FlyPlayer.")
+}
+
 class LibraryStore(private val dir: File) {
     private val failedLoads = mutableSetOf<File>()
     private val favoritesFile = File(dir, "favorites.json")
     private val playlistsFile = File(dir, "playlists.json")
+    private var playlistsLoaded = false
     private val recentsFile = File(dir, "recent_soundcloud.json")
 
     // Dedupe on load: desktop files may repeat a track, and list keys / id-based edits need unique ids.
@@ -206,7 +230,7 @@ class LibraryStore(private val dir: File) {
     /** Desktop "recent mix": shown on the SoundCloud tab while the search box is empty. */
     fun loadRecents(): List<Track> = readArray(recentsFile, "tracks") { storedTrack(it) }.distinctBy { it.id }
 
-    fun saveRecents(tracks: List<Track>) {
+    fun saveRecents(tracks: List<Track>): Result<Unit> = runCatching {
         write(recentsFile, JSONArray(tracks.map { it.toJson() }))
     }
 
@@ -226,13 +250,14 @@ class LibraryStore(private val dir: File) {
         } else {
             playlist
         }
-    }.distinctBy { it.id }
+    }.distinctBy { it.id }.also { playlistsLoaded = true }
 
-    fun saveFavorites(tracks: List<Track>) {
+    fun saveFavorites(tracks: List<Track>): Result<Unit> = runCatching {
         write(favoritesFile, JSONArray(tracks.map { it.toJson() }))
     }
 
-    fun savePlaylists(playlists: List<Playlist>) {
+    fun savePlaylists(playlists: List<Playlist>): Result<Unit> = runCatching {
+        if (!playlistsLoaded) loadPlaylists()
         write(playlistsFile, JSONArray(playlists.map { playlist ->
             JSONObject()
                 .put("id", playlist.id)
@@ -244,7 +269,7 @@ class LibraryStore(private val dir: File) {
     /** Root array, or the older desktop shape `{"<wrapperKey>": [...]}`. */
     private fun <T> readArray(file: File, wrapperKey: String, parse: (JSONObject) -> T): List<T> {
         return try {
-            val text = readStoredJson(file) ?: return emptyList()
+            val text = readStoredJson(file) ?: return emptyList<T>().also { failedLoads.remove(file) }
             val array = if (text.startsWith("{")) {
                 val root = JSONObject(text)
                 val key = if (wrapperKey == "favorites" && !root.has(wrapperKey)) "tracks" else wrapperKey
@@ -259,18 +284,9 @@ class LibraryStore(private val dir: File) {
         }
     }
 
-    /** AtomicFile fsyncs before the rename, so a power cut can't leave a truncated file. */
     private fun write(file: File, json: JSONArray) {
-        if (file in failedLoads) return
-        val atomic = AtomicFile(file)
-        val out = atomic.startWrite()
-        try {
-            out.write(json.toString(2).toByteArray())
-            atomic.finishWrite(out)
-        } catch (e: Exception) {
-            atomic.failWrite(out)
-            throw e
-        }
+        checkWritable(file, file in failedLoads)
+        writeJson(file, json.toString(2))
     }
 }
 
@@ -498,15 +514,7 @@ class LocalMetadataStore(private val dir: File) {
                 )
             }
         }
-        val atomic = AtomicFile(overridesFile)
-        val output = atomic.startWrite()
-        try {
-            output.write(json.toString(2).toByteArray(Charsets.UTF_8))
-            atomic.finishWrite(output)
-        } catch (e: Exception) {
-            atomic.failWrite(output)
-            throw e
-        }
+        writeJson(overridesFile, json.toString(2))
     }
 }
 
@@ -551,7 +559,7 @@ class SessionStore(private val file: File) {
     private var loadFailed = false
     fun load(): SavedSession? {
         return try {
-            val text = readStoredJson(file) ?: return null
+            val text = readStoredJson(file) ?: run { loadFailed = false; return null }
             val json = JSONObject(text)
             val track = storedTrack(json.getJSONObject("track"))
             if (track.id.isBlank() && track.url.isBlank()) return null
@@ -569,22 +577,13 @@ class SessionStore(private val file: File) {
         }
     }
 
-    fun save(track: Track, positionSec: Double) {
-        if (loadFailed) return
+    fun save(track: Track, positionSec: Double): Result<Unit> = runCatching {
+        checkWritable(file, loadFailed)
         val safePos = if (positionSec.isFinite()) positionSec.coerceAtLeast(0.0) else 0.0
         val json = JSONObject()
             .put("track", track.toJson())
             .put("position_secs", safePos)
-        file.parentFile?.mkdirs()
-        val atomic = AtomicFile(file)
-        val output = atomic.startWrite()
-        try {
-            output.write(json.toString(2).toByteArray(Charsets.UTF_8))
-            atomic.finishWrite(output)
-        } catch (e: Exception) {
-            atomic.failWrite(output)
-            throw e
-        }
+        writeJson(file, json.toString(2))
     }
 
     fun clear() {
@@ -633,8 +632,8 @@ class UiSettingsStore(private val file: File) {
         UiSettings()
     }
 
-    fun save(settings: UiSettings) {
-        if (loadFailed) return
+    fun save(settings: UiSettings): Result<Unit> = runCatching {
+        checkWritable(file, loadFailed)
         val json = JSONObject()
             .put("fontChoice", settings.fontChoice.name)
             .put("fontScale", settings.fontScale.name)
@@ -646,16 +645,7 @@ class UiSettingsStore(private val file: File) {
             .put("loudnessNorm", settings.loudnessNorm)
             .put("radioAutoplay", settings.radioAutoplay)
             .put("jamRelayUrl", settings.jamRelayUrl.trim())
-        file.parentFile?.mkdirs()
-        val atomic = AtomicFile(file)
-        val output = atomic.startWrite()
-        try {
-            output.write(json.toString(2).toByteArray(Charsets.UTF_8))
-            atomic.finishWrite(output)
-        } catch (e: Exception) {
-            atomic.failWrite(output)
-            throw e
-        }
+        writeJson(file, json.toString(2))
     }
 }
 

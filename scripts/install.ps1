@@ -37,6 +37,12 @@ try {
             Copy-Item -LiteralPath $_.FullName -Destination $installDir -Recurse -Force
         }
     }
+    $userConfigDir = Join-Path $env:APPDATA 'flyplayer'
+    $userConfig = Join-Path $userConfigDir 'config.config'
+    if ((Test-Path -LiteralPath $configPath -PathType Leaf) -and -not (Test-Path -LiteralPath $userConfig)) {
+        New-Item -ItemType Directory -Path $userConfigDir -Force | Out-Null
+        [System.IO.File]::Copy($configPath, $userConfig, $false)
+    }
     Remove-Item -LiteralPath (Join-Path $installDir 'libmpv-2.dll') -Force -ErrorAction SilentlyContinue
     if (-not (Test-Path -LiteralPath (Join-Path $stagingDir 'version.txt'))) {
         $release.tag_name | Set-Content -LiteralPath (Join-Path $installDir 'version.txt') -Encoding utf8
