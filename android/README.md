@@ -19,6 +19,7 @@ The release certificate SHA-256 fingerprint starting with v1.6.4 is `3950de2bee2
 - Search and play YouTube and SoundCloud tracks, or paste a track link directly into the search box.
 - Browse local music, add folders with **Choose Folder**, and edit local track Title/Artist/Album/Cover metadata.
 - Save Favorites and manage playlists: reorder tracks, sort (`Order`/`Title`/`Artist`/`Time`), prevent duplicates, and live-filter Local, Favorites, and Playlists.
+- **Offline Playlist Downloads:** Use **Download Offline** on a playlist to cache remote tracks sequentially, with progress and cancellation. Cached tracks play without resolving a network stream. Shared tracks use one file; **Remove Offline**, deleting a playlist, or removing a track only frees files no other playlist needs. Manage storage in **Settings → Offline Cache**. Local tracks are skipped; **Resume Download** retries incomplete playlists. Segmented-only streams cannot be cached.
 - Import Spotify, YouTube, or SoundCloud playlist links, desktop `GP1:` share codes, QR codes (via CameraX **Scan QR**), or playlist JSON; share playlists via `GP1:` text or QR code.
 - **Fisher-Yates Shuffle** in Now Playing and one-tap Shuffle on Favorites and Playlist cards, plus an ephemeral **Up-Next Queue** (`Queue` action & sheet).
 - **Synced Lyrics** powered by LRCLIB with live `[mm:ss.xx]` highlighting, auto-scroll, and per-line RTL alignment.
@@ -46,6 +47,7 @@ These steps follow [INSTALL.txt](INSTALL.txt).
 - [ ] Paste a YouTube or SoundCloud link into the search box and confirm it plays.
 - [ ] **Playlists → Import:** Try a Spotify playlist link, a YouTube/SoundCloud playlist link, a desktop `GP1:` share code, or playlist JSON.
 - [ ] **Local:** Confirm your phone's songs appear and **Choose Folder** adds another folder.
+- [ ] **Offline:** Download two playlists sharing a track, enable airplane mode, and play cached tracks. Remove one playlist's offline copy and verify the shared track still plays. Cancel a download, resume it, then clear **Settings → Offline Cache** and verify the count and size reset.
 - [ ] Heart a song and confirm it appears in **Favorites**.
 - [ ] Lock the screen and confirm controls and album art appear.
 - [ ] Pull down the **Quick Panel** and check the media controls.

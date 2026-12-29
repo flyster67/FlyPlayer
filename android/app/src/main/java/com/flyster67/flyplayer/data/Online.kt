@@ -36,6 +36,25 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.CancellationException
+
+const val MAX_PLAYLIST_IMPORT_TRACKS = 500
+
+data class PlaylistImportResult(val title: String, val tracks: List<Track>, val skippedCount: Int)
+
+data class InnertubePlaylistPage(
+    val title: String?,
+    val tracks: List<Track>,
+    val skippedCount: Int,
+    val continuationToken: String?,
+)
+
+data class SoundCloudSetPage(
+    val title: String,
+    val tracks: List<Track>,
+    val skippedCount: Int,
+    val stubIds: List<String>,
+)
 
 /** The two streaming tabs, matching desktop SourceMode YouTube / SoundCloud. */
 enum class OnlineSource(val label: String) {
@@ -51,6 +70,7 @@ data class ResolvedStream(
     val mimeType: String? = null,
     val durationSec: Int? = null,
     val clientIndex: Int? = null,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 data class InnertubeClient(
@@ -72,6 +92,214 @@ data class SoundCloudTranscoding(
  * the Android stand-in for the desktop's yt-dlp calls. Every network call blocks; run off main thread.
  */
 object Online {
+    private fun visitPlaylistJson(node: Any?, depth: Int = 0, visit: (JSONObject) -> Boolean) {
+        if (depth > 40) return
+        when (node) {
+            is JSONObject -> if (visit(node)) {
+                node.keys().forEach { key -> visitPlaylistJson(node.opt(key), depth + 1, visit) }
+            }
+            is JSONArray -> for (index in 0 until node.length()) visitPlaylistJson(node.opt(index), depth + 1, visit)
+        }
+    }
+
+    fun parseInnertubePlaylistPage(json: String, maxTracks: Int = MAX_PLAYLIST_IMPORT_TRACKS): InnertubePlaylistPage {
+        val root = runCatching { JSONObject(json) }.getOrElse { throw IllegalArgumentException("Invalid YouTube playlist response", it) }
+        require(!root.has("error")) { "YouTube playlist is private, invalid or unavailable" }
+        var title: String? = null
+        var token: String? = null
+        var skipped = 0
+        val tracks = mutableListOf<Track>()
+        val limit = maxTracks.coerceIn(0, MAX_PLAYLIST_IMPORT_TRACKS)
+        visitPlaylistJson(root) { node ->
+            val alert = node.optJSONObject("alertRenderer")
+            val error = node.optString("errorMessage").takeIf { it.isNotBlank() }
+            require(error == null && alert?.optString("type") != "ERROR") {
+                "YouTube playlist is private, invalid or unavailable"
+            }
+            for (key in listOf("playlistHeaderRenderer", "playlistMetadataRenderer", "microformatDataRenderer", "pageHeaderViewModel")) {
+                node.optJSONObject(key)?.let { header ->
+                    if (title == null) {
+                        val value = header.opt("title")
+                        title = (value as? String)?.takeIf { it.isNotBlank() }
+                            ?: readInnertubeText(value as? JSONObject)
+                        if (title == null && key == "pageHeaderViewModel") {
+                            visitPlaylistJson(header) { nested ->
+                                val heading = nested.optJSONObject("dynamicTextViewModel")?.optJSONObject("text")?.optString("content")
+                                    ?: nested.optJSONObject("pageHeaderViewModel")?.optString("title")
+                                if (title == null) title = heading?.takeIf { it.isNotBlank() }
+                                true
+                            }
+                        }
+                    }
+                }
+            }
+            node.optJSONObject("continuationItemRenderer")?.optJSONObject("continuationEndpoint")
+                ?.optJSONObject("continuationCommand")?.optString("token")?.takeIf { it.isNotBlank() }
+                ?.let { if (token == null) token = it }
+            val video = node.optJSONObject("playlistVideoRenderer")
+            val music = node.optJSONObject("musicResponsiveListItemRenderer")
+            if (video != null || music != null) {
+                if (tracks.size < limit) {
+                    val item = video ?: music!!
+                    val normalized = if (video != null) video else {
+                        val columns = item.optJSONArray("flexColumns")
+                        val name = columns?.optJSONObject(0)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text")
+                        val artist = columns?.optJSONObject(1)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text")
+                        JSONObject().put("videoId", item.optJSONObject("playlistItemData")?.optString("videoId")
+                            ?.takeIf { it.isNotBlank() } ?: item.optJSONObject("navigationEndpoint")?.optJSONObject("watchEndpoint")?.optString("videoId"))
+                            .put("title", name).put("ownerText", artist)
+                            .put("thumbnail", item.optJSONObject("thumbnail")?.optJSONObject("musicThumbnailRenderer")?.optJSONObject("thumbnail"))
+                    }
+                    val name = readInnertubeText(normalized.optJSONObject("title")).orEmpty()
+                    val unavailable = name.lowercase().trim('[', ']', ' ') in setOf("private video", "deleted video", "unavailable video", "video unavailable")
+                    val videoId = normalized.opt("videoId") as? String
+                    val track = if (!item.optBoolean("isPlayable", true) || unavailable || videoId.isNullOrBlank()) null else parseVideoRenderer(normalized)
+                    if (track == null) skipped++ else tracks += track
+                }
+                false
+            } else true
+        }
+        return InnertubePlaylistPage(title, tracks, skipped, token)
+    }
+
+    fun collectInnertubePlaylist(
+        playlistId: String,
+        cancelled: () -> Boolean = { false },
+        onProgress: (Int) -> Unit = {},
+        fetchPage: (String?) -> String,
+    ): PlaylistImportResult {
+        require(playlistId.matches(Regex("[A-Za-z0-9_-]+"))) { "Invalid YouTube playlist ID" }
+        var title = "YouTube Playlist"
+        var token: String? = null
+        var skipped = 0
+        val seenTokens = mutableSetOf<String>()
+        val tracks = mutableListOf<Track>()
+        repeat(10) {
+            if (cancelled()) throw CancellationException("Playlist import cancelled")
+            val page = parseInnertubePlaylistPage(fetchPage(token), MAX_PLAYLIST_IMPORT_TRACKS - tracks.size)
+            if (cancelled()) throw CancellationException("Playlist import cancelled")
+            page.title?.let { title = it }
+            tracks += page.tracks
+            skipped += page.skippedCount
+            onProgress(tracks.size)
+            val next = page.continuationToken
+            if (tracks.size >= MAX_PLAYLIST_IMPORT_TRACKS || next == null || !seenTokens.add(next)) {
+                require(tracks.isNotEmpty()) { "YouTube playlist is empty, private or unavailable" }
+                return PlaylistImportResult(title, tracks, skipped)
+            }
+            token = next
+        }
+        require(tracks.isNotEmpty()) { "YouTube playlist is empty, private or unavailable" }
+        return PlaylistImportResult(title, tracks, skipped)
+    }
+
+    fun importYouTubePlaylist(
+        playlistId: String,
+        cancelled: () -> Boolean = { false },
+        onProgress: (Int) -> Unit = {},
+    ): PlaylistImportResult = collectInnertubePlaylist(playlistId, cancelled, onProgress) { continuation ->
+        val body = JSONObject().put("context", JSONObject().put("client", JSONObject()
+            .put("clientName", "WEB").put("clientVersion", INNERTUBE_WEB_CLIENT_VERSION)))
+        if (continuation == null) body.put("browseId", if (playlistId.startsWith("VL")) playlistId else "VL$playlistId")
+        else body.put("continuation", continuation)
+        postInnertube(INNERTUBE_BROWSE_URL, body.toString(), WEB_USER_AGENT)
+            ?: throw IOException("Could not fetch YouTube playlist; it may be private or unavailable")
+    }
+
+    fun parseSoundCloudSetJson(json: String, hydrated: Map<String, JSONObject> = emptyMap()): SoundCloudSetPage {
+        val root = runCatching { JSONObject(json) }.getOrElse { throw IllegalArgumentException("Invalid SoundCloud set response", it) }
+        require(root.optString("kind") == "playlist" && root.optJSONArray("tracks") != null && root.optString("sharing") != "private") {
+            "SoundCloud set is private, invalid or unavailable"
+        }
+        val title = root.optString("title").takeIf { it.isNotBlank() && it != "null" }
+            ?: throw IllegalArgumentException("Invalid SoundCloud set: missing title")
+        val items = root.getJSONArray("tracks")
+        val tracks = mutableListOf<Track>()
+        val stubs = mutableListOf<String>()
+        var skipped = 0
+        for (index in 0 until minOf(items.length(), MAX_PLAYLIST_IMPORT_TRACKS)) {
+            val original = items.optJSONObject(index)
+            val id = original?.optString("id")?.takeIf { it.matches(Regex("[0-9]+")) }
+            val stub = original != null && (original.isNull("title") || original.optString("title").isBlank() ||
+                original.isNull("permalink_url") || original.optString("permalink_url").isBlank())
+            val item = if (stub && id != null) hydrated[id] else original
+            if (stub && id != null && !hydrated.containsKey(id)) stubs += id
+            val blocked = item == null || item.isNull("title") || item.isNull("permalink_url") ||
+                item.optString("policy").equals("BLOCK", true) || original?.optString("policy").equals("BLOCK", true) ||
+                !item.optBoolean("streamable", true) ||
+                (item.optString("sharing") == "private" && item.optJSONObject("media")?.optJSONArray("transcodings")?.length().let { it == null || it == 0 })
+            val track = if (blocked) null else parseSoundCloudTrackObject(item!!)
+            if (track == null) skipped++ else tracks += track
+        }
+        return SoundCloudSetPage(title, tracks, skipped, stubs)
+    }
+
+    private fun canonicalSoundCloudUrl(input: String, cancelled: () -> Boolean): String {
+        var url = URL(input)
+        repeat(6) {
+            if (cancelled()) throw CancellationException("Playlist import cancelled")
+            val host = url.host.lowercase()
+            require(url.protocol in setOf("http", "https") && url.userInfo == null && url.port in setOf(-1, 80, 443)) { "Invalid SoundCloud link" }
+            if (host in setOf("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com")) return url.toString()
+            require(host == "on.soundcloud.com") { "SoundCloud short link points to an unsupported host" }
+            val connection = url.openConnection() as HttpURLConnection
+            try {
+                ResolutionJob.attach(connection)
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = SOUNDCLOUD_CONNECT_TIMEOUT_MS
+                connection.readTimeout = SOUNDCLOUD_READ_TIMEOUT_MS
+                connection.setRequestProperty("User-Agent", WEB_USER_AGENT)
+                require(connection.responseCode in setOf(301, 302, 303, 307, 308)) { "SoundCloud short link is invalid or unavailable" }
+                url = URL(url, connection.getHeaderField("Location") ?: throw IOException("Invalid SoundCloud redirect"))
+            } finally {
+                ResolutionJob.detach(connection)
+            }
+        }
+        throw IOException("Too many SoundCloud redirects")
+    }
+
+    fun importSoundCloudSet(
+        input: String,
+        cancelled: () -> Boolean = { false },
+        onProgress: (Int) -> Unit = {},
+    ): PlaylistImportResult {
+        val canonical = canonicalSoundCloudUrl(input, cancelled)
+        fun request(url: (String) -> String): String {
+            if (cancelled()) throw CancellationException("Playlist import cancelled")
+            val response = getSoundCloudJsonWithRefresh(PLAYLIST_MAX_BYTES, url)
+                ?: throw IOException("Could not fetch SoundCloud set; it may be private or unavailable")
+            if (cancelled()) throw CancellationException("Playlist import cancelled")
+            when (response.first) {
+                401, 403 -> throw IOException("SoundCloud set is private or access is denied")
+                404 -> throw IOException("SoundCloud set was not found")
+            }
+            require(response.first in 200..299) { "SoundCloud set is invalid or unavailable (HTTP ${response.first})" }
+            return response.second
+        }
+        val json = request { id -> "$SOUNDCLOUD_RESOLVE_URL?url=${URLEncoder.encode(canonical, "UTF-8")}&client_id=$id" }
+        val root = JSONObject(json)
+        if (root.optString("kind") == "track") {
+            val wrapped = JSONObject().put("kind", "playlist").put("title", root.optString("title"))
+                .put("tracks", JSONArray().put(root))
+            val page = parseSoundCloudSetJson(wrapped.toString())
+            require(page.tracks.isNotEmpty()) { "SoundCloud track is private or unavailable" }
+            return PlaylistImportResult(page.title, page.tracks, page.skippedCount)
+        }
+        val initial = parseSoundCloudSetJson(json)
+        val hydrated = mutableMapOf<String, JSONObject>()
+        onProgress(initial.tracks.size)
+        for (batch in initial.stubIds.distinct().chunked(50)) {
+            val response = JSONArray(request { id -> "https://api-v2.soundcloud.com/tracks?ids=${batch.joinToString(",")}&client_id=$id" })
+            for (index in 0 until response.length()) {
+                response.optJSONObject(index)?.let { hydrated[it.optString("id")] = it }
+            }
+            onProgress(parseSoundCloudSetJson(json, hydrated).tracks.size)
+        }
+        val page = parseSoundCloudSetJson(json, hydrated)
+        require(page.tracks.isNotEmpty()) { "SoundCloud set is empty, private or unavailable" }
+        return PlaylistImportResult(page.title, page.tracks, page.skippedCount)
+    }
+
     const val WEB_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
     private const val INNERTUBE_WEB_CLIENT_VERSION = "2.20250101.00.00"
     private const val ANDROID_VR_CLIENT_VERSION = "1.60.19"
@@ -127,6 +355,7 @@ object Online {
     private const val CACHE_TTL_MS = 2L * 60 * 60 * 1000
     private const val CACHE_MAX_ENTRIES = 64
     private const val MAX_PLAYLIST_TRACKS = 500
+    private const val PLAYLIST_MAX_BYTES = 16 * 1024 * 1024
 
     init {
         NewPipe.init(HttpDownloader)
@@ -1295,18 +1524,19 @@ object Online {
         return root.optString("id").trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
     }
 
-    private fun getSoundCloudJsonWithRefresh(urlForClientId: (String) -> String): Pair<Int, String>? {
-        val usedCachedId = synchronized(soundCloudClientIdLock) { cachedSoundCloudClientId != null }
+    private fun getSoundCloudJsonWithRefresh(
+        maxBytes: Int = SOUNDCLOUD_MAX_BYTES,
+        urlForClientId: (String) -> String,
+    ): Pair<Int, String>? {
         var clientId = getOrDiscoverSoundCloudClientId() ?: return null
-        var resp = getHttp(urlForClientId(clientId), WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: return null
+        var resp = getHttp(urlForClientId(clientId), WEB_USER_AGENT, maxBytes) ?: return null
         if (resp.first == 401 || resp.first == 403) {
             clearSoundCloudClientId()
-            if (!usedCachedId) return null
             clientId = getOrDiscoverSoundCloudClientId() ?: return null
-            resp = getHttp(urlForClientId(clientId), WEB_USER_AGENT, SOUNDCLOUD_MAX_BYTES) ?: return null
+            resp = getHttp(urlForClientId(clientId), WEB_USER_AGENT, maxBytes) ?: return null
             if (resp.first == 401 || resp.first == 403) {
                 clearSoundCloudClientId()
-                return null
+                return resp
             }
         }
         return resp

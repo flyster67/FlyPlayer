@@ -59,6 +59,8 @@ pub enum ExtractedPlaylist {
     UrlList(Vec<String>),
     /// A playlist/album URI or short URL to resolve on the Spotify worker thread.
     SpotifyUrl(String),
+    YouTubePlaylist(String),
+    SoundCloudSet(String),
     Tracks(Vec<Track>),
 }
 
@@ -204,12 +206,104 @@ pub fn extract_from_text(raw: &str) -> Result<ExtractedPlaylist, String> {
 
     let json_values = json_candidates(raw);
     if let Some(url) = find_url(raw, &json_values) {
+        if let Some(id) = youtube_playlist_id(&url) {
+            return Ok(ExtractedPlaylist::YouTubePlaylist(id));
+        }
+        if is_soundcloud_set_url(&url) {
+            return Ok(ExtractedPlaylist::SoundCloudSet(url));
+        }
         return Ok(ExtractedPlaylist::Url(url));
     }
     if let Some(extracted) = find_json(json_values) {
         return Ok(extracted);
     }
     Err("no share code, URL, or playlist JSON found".into())
+}
+
+pub fn import_url_parts(url: &str) -> Option<(&str, &str)> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.contains('@') {
+        return None;
+    }
+    let host = if let Some((host, port)) = authority.rsplit_once(':') {
+        port.parse::<u16>().ok()?;
+        host
+    } else {
+        authority
+    };
+    Some((host, &rest[end..]))
+}
+
+pub fn youtube_playlist_id(url: &str) -> Option<String> {
+    let (host, path) = import_url_parts(url)?;
+    let host = host.to_ascii_lowercase();
+    let host = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .unwrap_or(&host);
+    let route = path.split(['?', '#']).next()?;
+    if !((matches!(host, "youtube.com" | "music.youtube.com")
+        && matches!(route, "/playlist" | "/watch"))
+        || host == "youtu.be")
+    {
+        return None;
+    }
+    let query = path.split('#').next()?.split_once('?')?.1;
+    query.split('&').find_map(|part| {
+        let (key, id) = part.split_once('=')?;
+        let id = decode_query_component(id)?;
+        (key == "list"
+            && !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+        .then_some(id)
+    })
+}
+
+fn decode_query_component(value: &str) -> Option<String> {
+    let mut bytes = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(match byte {
+            b'%' => {
+                let high = (bytes.next()? as char).to_digit(16)?;
+                let low = (bytes.next()? as char).to_digit(16)?;
+                (high * 16 + low) as u8
+            }
+            b'+' => b' ',
+            other => other,
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+pub fn is_soundcloud_set_url(url: &str) -> bool {
+    let Some((host, path)) = import_url_parts(url) else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let parts: Vec<_> = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/')
+        .split('/')
+        .collect();
+    if host == "on.soundcloud.com" {
+        return parts.len() == 1 && !parts[0].is_empty();
+    }
+    matches!(
+        host.as_str(),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
+    ) && parts.len() == 3
+        && !parts[0].is_empty()
+        && parts[1] == "sets"
+        && !parts[2].is_empty()
 }
 
 /// Resolves decoded entries against the recipient's local library.
@@ -624,6 +718,76 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn playlist_url_detection_preserves_single_tracks_and_lists() {
+        assert_eq!(
+            youtube_playlist_id("https://youtube.com:443/playlist?list=PL%5Fabc%2D123"),
+            Some("PL_abc-123".into())
+        );
+        assert_eq!(
+            youtube_playlist_id("https://youtube.com:443/watch?v=abc&list=PL%ZZ"),
+            None
+        );
+        assert!(is_soundcloud_set_url("https://on.soundcloud.com:443/token"));
+        for url in [
+            "https://youtube.com/playlist?list=PL_abc-123",
+            "https://music.youtube.com/playlist?list=PL_abc-123",
+            "https://youtu.be/abcdefghijk?list=PL_abc-123",
+            "https://youtube.com/watch?v=abcdefghijk&list=PL_abc-123",
+            "https://www.youtube.com/playlist?list=PL_abc-123&index=2",
+            "https://m.youtube.com/watch?list=PL_abc-123&v=abcdefghijk#fragment",
+        ] {
+            assert!(
+                matches!(extract_from_text(url).unwrap(), ExtractedPlaylist::YouTubePlaylist(id) if id == "PL_abc-123"),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://soundcloud.com/artist/sets/mix",
+            "https://m.soundcloud.com/artist/sets/mix",
+            "https://www.soundcloud.com/artist/sets/mix?si=123",
+            "https://on.soundcloud.com/token",
+        ] {
+            assert!(
+                matches!(extract_from_text(url).unwrap(), ExtractedPlaylist::SoundCloudSet(found) if found == url)
+            );
+        }
+        for url in [
+            "https://youtube.com/watch?v=abcdefghijk",
+            "https://soundcloud.com/artist/song",
+            "https://youtube.com/playlist?list=bad%20id",
+            "https://youtube.com/playlist?list=",
+            "https://youtube.com.evil.test/playlist?list=PLabc",
+            "https://soundcloud.com.evil.test/user/sets/mix",
+        ] {
+            assert!(
+                matches!(extract_from_text(url).unwrap(), ExtractedPlaylist::Url(found) if found == url)
+            );
+        }
+        assert!(
+            matches!(extract_from_text("https://youtube.com/playlist?list=PLabc\nhttps://soundcloud.com/user/sets/mix").unwrap(), ExtractedPlaylist::UrlList(urls) if urls.len() == 2)
+        );
+        for url in [
+            "https://open.spotify.com/playlist/1234567890123456789012",
+            "https://open.spotify.com/album/1234567890123456789012",
+            "https://spotify.link/abc",
+        ] {
+            assert!(matches!(
+                extract_from_text(url).unwrap(),
+                ExtractedPlaylist::SpotifyUrl(_)
+            ));
+        }
+        let code = encode_playlist(&Playlist {
+            id: String::new(),
+            name: "Shared".into(),
+            tracks: vec![],
+        });
+        assert!(matches!(
+            extract_from_text(&format!("{code}\nhttps://youtube.com/playlist?list=PLabc")).unwrap(),
+            ExtractedPlaylist::ShareCode(_)
+        ));
+    }
+
     use super::*;
     use std::fs;
     use std::path::PathBuf;
@@ -724,18 +888,18 @@ mod tests {
     fn extracts_url_from_text() {
         let text = "check https://www.youtube.com/watch?v=abc&list=PL123, thanks!";
         match extract_from_text(text).unwrap() {
-            ExtractedPlaylist::Url(url) => {
-                assert_eq!(url, "https://www.youtube.com/watch?v=abc&list=PL123");
+            ExtractedPlaylist::YouTubePlaylist(id) => {
+                assert_eq!(id, "PL123");
             }
-            other => panic!("expected URL, got {other:?}"),
+            other => panic!("expected YouTube playlist, got {other:?}"),
         }
 
         let text = "listen: https://soundcloud.com/artist/sets/mix).";
         match extract_from_text(text).unwrap() {
-            ExtractedPlaylist::Url(url) => {
+            ExtractedPlaylist::SoundCloudSet(url) => {
                 assert_eq!(url, "https://soundcloud.com/artist/sets/mix");
             }
-            other => panic!("expected URL, got {other:?}"),
+            other => panic!("expected SoundCloud set, got {other:?}"),
         }
     }
 
@@ -1234,10 +1398,7 @@ mod tests {
         let nested = "[".repeat(2000) + &"]".repeat(2000);
         assert!(json_candidates(&nested).is_empty());
 
-        let mixed = format!(
-            "{} https://example.com/ok",
-            "{\"k\":\"v\"}".repeat(100)
-        );
+        let mixed = format!("{} https://example.com/ok", "{\"k\":\"v\"}".repeat(100));
         match extract_from_text(&mixed).unwrap() {
             ExtractedPlaylist::Url(url) => assert_eq!(url, "https://example.com/ok"),
             other => panic!("expected URL, got {other:?}"),
@@ -1283,7 +1444,8 @@ mod tests {
         }
 
         // Non-URL line disqualifies UrlList detection.
-        let mixed_text = "check these out:\nhttps://youtu.be/dQw4w9WgXcQ\nhttps://youtu.be/9bZkp7q19f0\n";
+        let mixed_text =
+            "check these out:\nhttps://youtu.be/dQw4w9WgXcQ\nhttps://youtu.be/9bZkp7q19f0\n";
         assert!(extract_url_list_checked(mixed_text).unwrap().is_none());
     }
 

@@ -51,7 +51,7 @@ impl Drop for MprisHandle {
 
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-mod imp {
+pub(crate) mod imp {
     use super::MprisSnapshot;
     use crate::remote::MediaCommand;
     use std::collections::VecDeque;
@@ -78,16 +78,26 @@ mod imp {
     const ERROR: u8 = 3;
     const SIGNAL: u8 = 4;
 
-    struct Shared {
+    pub(crate) struct Shared {
         pending: Mutex<Option<MprisSnapshot>>,
         position: Arc<AtomicI64>,
-        stopped: AtomicBool,
+        pub(crate) stopped: AtomicBool,
     }
 
     pub struct MprisHandle {
         shared: Arc<Shared>,
         wake: Option<Arc<WakePipe>>,
         worker: Option<JoinHandle<()>>,
+    }
+
+    impl Shared {
+        pub(crate) fn for_tray() -> Self {
+            Self {
+                pending: Mutex::new(None),
+                position: Arc::new(AtomicI64::new(0)),
+                stopped: AtomicBool::new(false),
+            }
+        }
     }
 
     impl MprisHandle {
@@ -181,13 +191,13 @@ mod imp {
         }
     }
 
-    struct WakePipe {
+    pub(crate) struct WakePipe {
         read: OwnedFd,
         write: OwnedFd,
     }
 
     impl WakePipe {
-        fn new() -> io::Result<Self> {
+        pub(crate) fn new() -> io::Result<Self> {
             let mut fds = [-1; 2];
             // SAFETY: pipe2 initializes exactly these two descriptors on success.
             if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
@@ -202,7 +212,7 @@ mod imp {
             })
         }
 
-        fn signal(&self) {
+        pub(crate) fn signal(&self) {
             loop {
                 // Both ends live in this object, so the reader cannot disappear
                 // underneath a write even after the worker exits (no SIGPIPE).
@@ -321,7 +331,7 @@ mod imp {
         }
     }
 
-    fn connect_session_bus() -> io::Result<UnixStream> {
+    pub(crate) fn connect_session_bus() -> io::Result<UnixStream> {
         for address in bus_addresses(
             std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
             std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
@@ -407,7 +417,7 @@ mod imp {
     }
 
     #[derive(Clone, Debug, PartialEq)]
-    enum Value {
+    pub(crate) enum Value {
         Byte(u8),
         Bool(bool),
         I16(i16),
@@ -686,16 +696,16 @@ mod imp {
     }
 
     #[derive(Debug)]
-    struct Message {
-        kind: u8,
+    pub(crate) struct Message {
+        pub(crate) kind: u8,
         flags: u8,
-        serial: u32,
+        pub(crate) serial: u32,
         headers: Vec<(u8, Value)>,
-        body: Vec<Value>,
+        pub(crate) body: Vec<Value>,
     }
 
     impl Message {
-        fn text(&self, code: u8) -> Option<&str> {
+        pub(crate) fn text(&self, code: u8) -> Option<&str> {
             self.headers.iter().find_map(|(key, value)| {
                 if *key != code {
                     return None;
@@ -709,7 +719,7 @@ mod imp {
             })
         }
 
-        fn reply_serial(&self) -> Option<u32> {
+        pub(crate) fn reply_serial(&self) -> Option<u32> {
             self.headers
                 .iter()
                 .find_map(|(key, value)| match (key, value) {
@@ -719,7 +729,7 @@ mod imp {
         }
     }
 
-    fn encode_message(
+    pub(crate) fn encode_message(
         kind: u8,
         flags: u8,
         serial: u32,
@@ -756,7 +766,7 @@ mod imp {
         Ok(writer.0)
     }
 
-    fn frame_length(bytes: &[u8]) -> io::Result<Option<usize>> {
+    pub(crate) fn frame_length(bytes: &[u8]) -> io::Result<Option<usize>> {
         if bytes.len() < 16 {
             return Ok(None);
         }
@@ -777,7 +787,7 @@ mod imp {
         Ok(Some(length))
     }
 
-    fn decode_message(bytes: &[u8]) -> io::Result<Message> {
+    pub(crate) fn decode_message(bytes: &[u8]) -> io::Result<Message> {
         if frame_length(bytes)? != Some(bytes.len()) {
             return Err(invalid());
         }
@@ -831,22 +841,22 @@ mod imp {
         Ok(message)
     }
 
-    enum Ready {
+    pub(crate) enum Ready {
         Socket,
         Wake,
     }
 
-    struct Bus<'a> {
+    pub(crate) struct Bus<'a> {
         stream: UnixStream,
         input: Vec<u8>,
         serial: u32,
-        pending_calls: VecDeque<Message>,
+        pub(crate) pending_calls: VecDeque<Message>,
         wake: &'a WakePipe,
         shared: &'a Shared,
     }
 
     impl<'a> Bus<'a> {
-        fn new(stream: UnixStream, wake: &'a WakePipe, shared: &'a Shared) -> io::Result<Self> {
+        pub(crate) fn new(stream: UnixStream, wake: &'a WakePipe, shared: &'a Shared) -> io::Result<Self> {
             stream.set_nonblocking(true)?;
             Ok(Self {
                 stream,
@@ -858,7 +868,7 @@ mod imp {
             })
         }
 
-        fn poll(&self, events: libc::c_short) -> io::Result<Ready> {
+        pub(crate) fn poll(&self, events: libc::c_short) -> io::Result<Ready> {
             loop {
                 if self.shared.stopped.load(Ordering::Acquire) {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "MPRIS stopped"));
@@ -921,7 +931,7 @@ mod imp {
             Ok(())
         }
 
-        fn authenticate(&mut self) -> io::Result<()> {
+        pub(crate) fn authenticate(&mut self) -> io::Result<()> {
             // SAFETY: getuid has no arguments or memory preconditions.
             let uid = unsafe { libc::getuid() }.to_string();
             let hex: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
@@ -957,14 +967,14 @@ mod imp {
             self.write(b"BEGIN\r\n")
         }
 
-        fn send(&mut self, kind: u8, headers: &[(u8, Value)], body: &[Value]) -> io::Result<u32> {
+        pub(crate) fn send(&mut self, kind: u8, headers: &[(u8, Value)], body: &[Value]) -> io::Result<u32> {
             let serial = self.serial;
             self.serial = serial.wrapping_add(1).max(1);
             self.write(&encode_message(kind, 0, serial, headers, body)?)?;
             Ok(serial)
         }
 
-        fn read_input(&mut self) -> io::Result<()> {
+        pub(crate) fn read_input(&mut self) -> io::Result<()> {
             let mut bytes = [0u8; 4096];
             match self.stream.read(&mut bytes) {
                 Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
@@ -987,7 +997,7 @@ mod imp {
             }
         }
 
-        fn buffered_message(&mut self) -> io::Result<Option<Message>> {
+        pub(crate) fn buffered_message(&mut self) -> io::Result<Option<Message>> {
             if let Some(length) = frame_length(&self.input)? {
                 if self.input.len() >= length {
                     let message = decode_message(&self.input[..length])?;
@@ -998,7 +1008,7 @@ mod imp {
             Ok(None)
         }
 
-        fn receive(&mut self) -> io::Result<Message> {
+        pub(crate) fn receive(&mut self) -> io::Result<Message> {
             loop {
                 if let Some(message) = self.buffered_message()? {
                     return Ok(message);
@@ -1008,34 +1018,22 @@ mod imp {
             }
         }
 
-        fn call_bus(&mut self, member: &str, body: &[Value]) -> io::Result<Message> {
-            let serial = self.send(
-                CALL,
-                &[
-                    (1, Value::Path("/org/freedesktop/DBus".into())),
-                    (2, Value::String(DBUS.into())),
-                    (3, Value::String(member.into())),
-                    (6, Value::String(DBUS.into())),
-                ],
-                body,
-            )?;
+        pub(crate) fn call(&mut self, destination: &str, path: &str, interface: &str, member: &str, body: &[Value]) -> io::Result<Message> {
+            let serial = self.send(CALL, &[(1, Value::Path(path.into())), (2, text(interface)), (3, text(member)), (6, text(destination))], body)?;
             loop {
                 let message = self.receive()?;
                 if message.reply_serial() == Some(serial) {
-                    return if message.kind == RETURN {
-                        Ok(message)
-                    } else {
-                        Err(invalid())
-                    };
+                    return if message.kind == RETURN { Ok(message) } else { Err(invalid()) };
                 }
                 if message.kind == CALL {
-                    // A caller can arrive as soon as RequestName acquires the name.
-                    if self.pending_calls.len() >= 256 {
-                        return Err(invalid());
-                    }
+                    if self.pending_calls.len() >= 256 { return Err(invalid()); }
                     self.pending_calls.push_back(message);
                 }
             }
+        }
+
+        pub(crate) fn call_bus(&mut self, member: &str, body: &[Value]) -> io::Result<Message> {
+            self.call(DBUS, "/org/freedesktop/DBus", DBUS, member, body)
         }
 
         fn register(&mut self) -> io::Result<()> {
@@ -1058,7 +1056,7 @@ mod imp {
             Err(io::Error::new(io::ErrorKind::AddrInUse, "MPRIS name taken"))
         }
 
-        fn reply(
+        pub(crate) fn reply(
             &mut self,
             call: &Message,
             result: Result<Vec<Value>, (&str, &str)>,
@@ -1128,11 +1126,11 @@ mod imp {
         }
     }
 
-    fn text(value: &str) -> Value {
+    pub(crate) fn text(value: &str) -> Value {
         Value::String(value.replace('\0', ""))
     }
 
-    fn dictionary(properties: Vec<(&str, Value)>) -> Value {
+    pub(crate) fn dictionary(properties: Vec<(&str, Value)>) -> Value {
         Value::Array(
             "{sv}".into(),
             properties

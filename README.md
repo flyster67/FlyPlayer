@@ -3,10 +3,16 @@
 </p>
 <h1 align="center">FlyPlayer</h1>
 <p align="center">
-  A minimalist, ultra-low-RAM (27.41 MiB raw clean-XDG RSS, 3.18 MiB Anonymous, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
+  A minimalist, ultra-low-RAM (31.35 MiB raw clean-XDG Wayland RSS, 3.62 MiB RssAnon, 0.00% idle CPU) open-source Linux/Wayland, Windows & Android frosted-glass music player built with Rust, Slint, vendored miniaudio, and on-demand ffmpeg.
 </p>
 
 ## Key Features
+
+- **New in v1.7.0 (Desktop & Android)**
+  - Perceptual `-50 dB` volume, 12ms gain ramp and exact percentage readout; Auto Light Sleep (30s Desktop / 60s Android); lazy 5-band Equalizer + Bass Boost with cascaded frequency-response headroom.
+  - Opt-in desktop tray (Windows native menu / Linux StatusNotifierItem), watcher-loss recovery, `--show` and profile-scoped single-instance activation; `minimize_to_tray = false` by default.
+  - Offline playlist downloads with deduplicated, ref-counted storage, a cancellable sequential worker, local-first playback/gapless lookup, and Settings cache size / Clear Offline Cache.
+  - YouTube and SoundCloud playlist URL import with pagination (YouTube: 500-track cap), SoundCloud short links and ordered stub hydration; existing `GP1:`, URL-list and Spotify imports remain supported.
 
 - **Playback and library fixes in v1.6.7**
   - Desktop plays finite HTTP tracks from the opening samples through the end. Long piped seeks can keep downloading while they make progress. Live streams retain low-latency playback and reconnect at EOF.
@@ -122,6 +128,7 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | Implementation | RSS | `Private_Dirty` or `Anonymous` as marked | Idle CPU | Unit tests | Verified |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Original C++/Qt6 baseline | 85.80 MB (reported) | — | — | — | — |
+| **FlyPlayer v1.7.0 (clean XDG, Wayland)** | **31.35 MiB** | **3.62 MiB (`RssAnon`)** | **0.00%** | **552 passed** | **2026-12-29** |
 | **FlyPlayer v1.6.7 (clean XDG)** | **27.41 MiB (24.84 MiB norm)** | **3.18 MiB (Anonymous)** | **0.00%** | **501 passed** | **2026-12-27** |
 | **FlyPlayer v1.6.4 (clean XDG)** | **28.96 MiB (26.39 MiB norm)** | **3.19 MiB (Anonymous)** | **0.00%** | **469 passed** | **2026-12-26** |
 | FlyPlayer v1.6.3 (clean XDG) | 28.95 MiB (26.38 MiB norm) | 3.21 MiB (Anonymous) | 0.00% | 449 passed | 2026-12-26 |
@@ -136,7 +143,9 @@ Discord Rich Presence works out of the box with FlyPlayer's built-in Application
 | FlyPlayer v1.0.6 (Rust + Slint, clean XDG, Dec 9) | 55,036 kB (53.75 MB) | — | 0.00% | 139 passed | 2026-12-09 |
 | FlyPlayer v1.0.4 (Rust + Slint, populated cache) | 68,104 kB (66.51 MB) | 19,608 kB (19.15 MB) | 0.00% | — | — |
 
-All 501 v1.6.7 desktop tests passed without warnings. On Android, 73 tests passed and four opt-in live tests were skipped. The local Linux release binary is 18,789,576 bytes.
+v1.7.0 verification: **552 desktop tests, 0 warnings**; **113 Android tests (0 failures, 4 skipped), 0 lint errors**. Same-session v1.6.7 comparison: Wayland **30.14 MiB** RSS / **3.61 MiB** `RssAnon`; X11 **31.98 MiB** for v1.7.0 vs **32.37 MiB** for v1.6.7. v1.7.0 retains **0.00% steady-state idle CPU**, **1 mapped font**, and exactly **5 `DT_NEEDED`** libraries. The historical v1.6.7 row uses a separate 2026-12-27 session.
+
+Historical v1.6.7 verification: 501 desktop tests passed without warnings; Android had 73 tests passed and four opt-in live tests skipped. That Linux release binary was 18,789,576 bytes.
 
 Three clean-XDG launches on headless Sway at 1020×660 and 1× scale gave identical medians for RSS at 3 and 10 seconds and peak RSS (28,072 KiB or 27.41 MiB). Subtracting one 2,632 KiB Wayland buffer gives 25,440 KiB (24.84 MiB) normalized RSS. A separate idle run measured 18,606 KiB PSS, 3,256 KiB anonymous memory, one mapped font (Cantarell-VF.otf) and 0.00% CPU in both 5-second windows.
 

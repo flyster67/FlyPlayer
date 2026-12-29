@@ -105,6 +105,13 @@ impl SaveToLocalManager {
     }
 }
 
+impl Drop for SaveToLocalManager {
+    fn drop(&mut self) {
+        self.cancel();
+        finish_cancellations();
+    }
+}
+
 fn has_ffmpeg() -> bool {
     let mut cmd = Command::new("ffmpeg");
     hide_window(&mut cmd);
@@ -236,10 +243,12 @@ impl Drop for ChildGuard {
             .active_pid
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        if self.child.try_wait().ok().flatten().is_none() {
+            kill_pid(self.child.id());
+        }
         if *active == Some(self.child.id()) {
             *active = None;
         }
-        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -254,6 +263,7 @@ fn run_cancellable_command(
     if canceled.load(Ordering::SeqCst) {
         return Err("Download cancelled".to_string());
     }
+    own_process_group(cmd);
     let child = cmd
         .spawn()
         .map_err(|e| format!("yt-dlp unavailable: {e}"))?;
@@ -327,14 +337,79 @@ fn parse_progress_line(line: &str) -> Option<&str> {
 }
 
 #[cfg(unix)]
-fn kill_pid(pid: u32) {
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+static TERMINATING_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub(crate) fn finish_cancellations() {
+    #[cfg(unix)]
+    {
+        let mut groups = TERMINATING_GROUPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for pid in groups.drain(..) {
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn kill_pid(pid: u32) {
+    let mut groups = TERMINATING_GROUPS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if groups.contains(&pid) {
+        return;
+    }
+    unsafe {
+        if libc::kill(-(pid as libc::pid_t), libc::SIGTERM) == -1 {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            return;
+        }
+    }
+    groups.push(pid);
+    drop(groups);
+    if thread::Builder::new()
+        .name("child-kill".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let mut groups = TERMINATING_GROUPS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(position) = groups.iter().position(|group| *group == pid) {
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+                groups.swap_remove(position);
+            }
+        })
+        .is_err()
+    {
+        finish_cancellations();
+    }
+}
+
+pub(crate) fn own_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
 #[cfg(windows)]
-fn kill_pid(pid: u32) {
+pub(crate) fn kill_pid(pid: u32) {
     let mut cmd = Command::new("taskkill");
     hide_window(&mut cmd);
     let _ = cmd
@@ -470,5 +545,70 @@ mod tests {
         assert_eq!(stderr.len(), STDERR_CAP);
         assert_eq!(lines, vec!["[download]  50.0% of 1MiB"]);
         assert!(active_pid.lock().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_terminates_helpers_even_when_sigterm_is_ignored() {
+        use std::io::Read;
+        use std::sync::mpsc;
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "trap '' TERM; sh -c 'trap \"\" TERM; echo ready; sleep 30' & wait",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        own_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        assert_eq!(
+            unsafe { libc::getpgid(child.id() as libc::pid_t) },
+            child.id() as libc::pid_t
+        );
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut remaining = Vec::new();
+            output.read_to_end(&mut remaining).unwrap();
+            send.send(()).unwrap();
+        });
+        let start = std::time::Instant::now();
+        kill_pid(child.id());
+        assert!(start.elapsed() < Duration::from_millis(100));
+        let result = receive.recv_timeout(Duration::from_secs(3));
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+        assert!(result.is_ok(), "helper still holds output pipe open");
+        assert!(!child.wait().unwrap().success());
+        reader.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_finishes_pending_escalation_without_waiting() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "trap '' TERM; echo ready; while :; do sleep 30; done"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        own_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        kill_pid(child.id());
+        let start = std::time::Instant::now();
+        finish_cancellations();
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(!child.wait().unwrap().success());
     }
 }

@@ -1,6 +1,6 @@
 # FlyPlayer — Project Map
 
-> **FlyPlayer v1.6.7** · Desktop/Android 1.6.7 (`versionCode 15`) · v1.7.0 (Part 1) changes, not a release · Updated 2026-12-29
+> **FlyPlayer v1.7.0** · Desktop/Android 1.7.0 (`versionCode 16`) · Updated 2026-12-29
 
 ---
 
@@ -18,24 +18,28 @@
 | **Legacy backup** | `linux_baseline/` | **DO NOT EDIT.** Qt6/C++ reference. No build targets. |
 | **Benchmark script** | `measure_runs.py` | Python 3. 3 runs × 10 samples at 1s intervals, reports S3/S10/VmHWM medians. |
 
-### v1.6.7 Desktop and Android
+### v1.7.0 Desktop and Android
 
-- Desktop keeps pauses across Windows audio route changes. On Linux a missing output or disconnected ALSA device reports an error and Play retries the selected track. Both platforms prefer full SoundCloud streams and check the artist and duration before playing an alternate upload. Sleep expiry invalidates pending Radio results.
-- Verified 501 desktop and 73 Android tests passed with four opt-in live tests skipped. Clean-XDG Sway median raw RSS was 28,072 KiB (27.41 MiB) with 0.00% idle CPU and one mapped font.
+- **Audio & Power:** Perceptual `-50 dB` volume curve, 12ms gain ramp, exact `%` readout; Auto Light Sleep (`auto_sleep = true`, 30s Desktop / 60s Android); lazy 5-band Equalizer + Bass Boost with cascaded frequency-response headroom (`eq.rs`, `AudioDsp.kt`).
+- **Desktop Tray:** `tray.rs`, opt-in `minimize_to_tray = false`; zero-crate Win32 `Shell_NotifyIconW` popup menu and Linux D-Bus `StatusNotifierItem`/`com.canonical.dbusmenu` reusing `mpris.rs`; watcher-loss window recovery, `--show`, profile-scoped atomic single-instance activation.
+- **Offline Playlist Downloads:** `offline.rs`, `OfflineStore.kt`/`OfflineDownloader.kt`; ref-counted deduplicated `<data_dir>/offline/<hash>.<ext>`, atomic `offline_index.json` + orphan reconciliation, lazy single sequential cancellable worker, O(1) local-first playback/gapless interception; Settings cache size + Clear Offline Cache.
+- **YouTube & SoundCloud Playlist URL Import:** `playlist_share.rs`, `search.rs`, `ImportText.kt`, `Online.kt`; direct InnerTube `/browse` (`VL<id>`) with continuation pagination + 500-track cap; direct SoundCloud `/resolve` (`sc_client_id`), `on.soundcloud.com` redirects + ordered stub hydration; preserves `GP1:`, plain URL lists and Spotify imports.
+- **Verified:** 552 desktop tests (0 warnings); 113 Android tests (4 skipped, 0 lint errors). Wayland clean-XDG **31.35 MiB**, `RssAnon` **3.62 MiB** vs same-session v1.6.7 **30.14 MiB** / `RssAnon` **3.61 MiB**; X11 **31.98 MiB** vs v1.6.7 **32.37 MiB**. **0.00% steady-state idle CPU**, **1 mapped font**, exact **5 `DT_NEEDED`**.
 
-### Previous measurements (historical, not Part 1 validation)
+### Previous releases and measurements (historical)
 
+- v1.6.7: route-change Pause preservation, Linux device retry, full SoundCloud streams with artist/duration matching, sleep invalidation of Radio; 501 desktop / 73 Android tests (4 skipped), clean-XDG Sway 27.41 MiB raw RSS, 0.00% idle CPU, one font (2026-12-27; distinct from same-session comparison above).
 - v1.6.6: 28.96 MiB raw RSS, one font, 0.00% idle CPU; 474 desktop / 63 Android tests. See README.md for v1.6.2–v1.6.4 benchmarks.
 - v1.6.1 / v1.6.0: 28.57 / 28.84 MiB raw RSS; 427 / 417 desktop and 56 / 49 Android tests (4 / 3 skipped); one font, 0.00% idle CPU.
 - v1.5.0 / v1.4.0 / v1.3.2 / v1.3.0 / v1.1.2 raw RSS: 28.47 / 26.62 / 26.59 / ~25.18 / 25.99 MiB; desktop tests: 384 / 373 / 360 / 336 / —.
-
----
 
 ## 2. Directory & Module Map
 
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
-| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.6.7`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` softbuffer. `[profile.dev] debug = 0`; Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
+| `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.7.0`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` softbuffer. `[profile.dev] debug = 0`; Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
+| `linux_rust/src/tray.rs` | Opt-in native tray; Win32 popup menu or Linux StatusNotifierItem/dbusmenu using `mpris.rs`; watcher-loss recovery. | `TrayHandle`, `TrayCommand`, `should_hide()` | Lazy platform worker; no added crates; default disabled. |
+| `linux_rust/src/offline.rs` | Deduplicated, playlist-ref-counted store; atomic index, orphan reconciliation, local-first playback/gapless lookup. | `OfflineStore`, `OfflineDownloadManager`, `DownloadProgress` | Lazy single sequential cancellable worker; Settings cache accounting/clear. |
 | `linux_rust/build.rs` | Compiles `vendor/miniaudio/miniaudio_shim.c` into static `miniaudio_shim` (`cc`/`ar` on Unix, `cl.exe`/`lib.exe` on Windows MSVC; zero Cargo crates) and `ui/app.slint`. On Windows only, runs MSVC `rc.exe` on `assets/flyplayer.rc` into `OUT_DIR/flyplayer.res`. | — | Build time only; zero external audio daemon linkage. |
 | `linux_rust/src/main.rs` | App entry point. Wires Slint callbacks, event loop, Up Next (tracks local file renames and deletes, preserves the main queue index and refreshes prepared audio after edits), 30s pre-warm & hover prewarm, Artist View, Search Suggestions, Jam modal & guest drift sync, Sleep Timer (3s fade-out + volume restore), Home Session Resume card, YouTube Radio Autoplay, Save to Local, Synced Lyrics drawer, GP1 QR modal, and Mini glass mode. | `fn main()`, `AppState`, `GLOBAL_STATE`, `make_search_callback()`, `effective_queue_index()`, `refresh_next_track()` | Single-threaded Slint event loop. Spawns worker threads via `std::thread` for search/local-scan/prefetch/prewarm/radio/download/lyrics. `slint::invoke_from_event_loop` marshals results back. |
 | `linux_rust/src/jam.rs` | Multi-listener HTTPS Jam 1-to-many Host/Guest sync over `ntfy.sh` pub/sub (room codes `FPJAM-<16_UPPER_ALNUM>`, topic `flyplayer-jam-<lower>`, `1.5s` drift threshold). | `DEFAULT_JAM_RELAY_URL`, `JAM_DRIFT_THRESHOLD_SECS`, `JamPayload`, `JamRole`, `JamEvent`, `JamClient`, `parse_jam_code()`, `jam_topic()`, `jam_invite_link()`, `normalize_relay_url()`, `compute_target_position()`, `should_nudge_seek()` | Desktop and Android publish an empty paused state for local or non-transferable tracks. Zero threads/RAM when Idle. Host posts on short-lived 128 KiB thread; Guest runs one 128 KiB streaming NDJSON thread (64 KiB line cap) with reconnect backoff; calls `trim_allocator()`. |
@@ -80,7 +84,7 @@
 | `scripts/update.ps1` | Windows updater for an existing installation. | `-NotifyReady`, `-WaitPid`, `-InstallDir`, `-Relaunch` | Validates staged files, backs up replaced files, preserves settings, commits `version.txt` last and rolls back failed installs. Relaunches on request after success or completed rollback. |
 | `scripts/Update-FlyPlayer.bat` | Windows manual update entry point. | Double-click from the installation folder | Runs adjacent `update.ps1` with `-Relaunch`. |
 | `scripts/update.sh` | Linux source-checkout updater. | `./scripts/update.sh` | Runs `git pull --ff-only` and `make -B -C linux` from the repository root. |
-| `android/` | Kotlin + Jetpack Compose + Media3 1.5.1 + NewPipeExtractor v0.27.1 + ZXing + CameraX Android port (`versionCode 15`, `versionName 1.6.7`; originally contributed by [@idanknafo](https://github.com/idanknafo)). | `data/` (`Jam.kt`, `Online.kt`, `ResolutionJob.kt`, `RtlText.kt`, `ShareCode.kt`, `ImportText.kt`, `QrCodec.kt`, `Lyrics.kt`, `Stats.kt`, `Library.kt`, `SpotifyPort.kt`), `playback/` (`PlaybackService.kt`, `SleepTimer.kt`, `PlaybackQueue.kt`, `ResolvingMediaSource.kt`), `ui/` (`FlyApp.kt`, `Glass.kt`, `PlayerViewModel.kt`, `QrScannerModal.kt`), `test/` (`ParityUnitTest.kt`, `ParityV140UnitTest.kt`, `ParityV150UnitTest.kt`, `ParityV160UnitTest.kt`, `ParityV161UnitTest.kt`, `HomeAndSettingsTest.kt`, `ScreenshotTest.kt`, `OnlineLiveTest.kt`, `HardeningTest.kt`) | v1.6.1 parity: LTR-locked seek/volume sliders, reactive `playlistId` selection, YouTube/SoundCloud Load More pagination & page cache, `+PL` + inline Create & Add, plain URL-per-line import/`Copy Links`, Spotify album embed + NBSP fix, 0 `produceState` in `FlyApp.kt`. Part 1: `playback/AudioDsp.kt`, `playback/LightSleepController.kt`, `V170Part1UnitTest.kt`; perceptual `-50 dB` ExoPlayer volume + exact `%` readout; 60s `PlaybackService` Light Sleep (Jam-aware, exact position restore); lazy `Equalizer`/`BassBoost` AudioFX + `EqualizerModal`; `autoSleep`/EQ settings in `UiSettingsStore`. |
+| `android/` | Kotlin + Jetpack Compose + Media3 1.5.1 + NewPipeExtractor v0.27.1 + ZXing + CameraX Android port (`versionCode 16`, `versionName 1.7.0`; originally contributed by [@idanknafo](https://github.com/idanknafo)). | `data/` (`Jam.kt`, `Online.kt`, `ResolutionJob.kt`, `RtlText.kt`, `ShareCode.kt`, `ImportText.kt`, `QrCodec.kt`, `Lyrics.kt`, `Stats.kt`, `Library.kt`, `SpotifyPort.kt`, `OfflineStore.kt`, `OfflineDownloader.kt`), `playback/` (`PlaybackService.kt`, `SleepTimer.kt`, `PlaybackQueue.kt`, `ResolvingMediaSource.kt`), `ui/` (`FlyApp.kt`, `Glass.kt`, `PlayerViewModel.kt`, `QrScannerModal.kt`), `test/` (`ParityUnitTest.kt`, `ParityV140UnitTest.kt`, `ParityV150UnitTest.kt`, `ParityV160UnitTest.kt`, `ParityV161UnitTest.kt`, `HomeAndSettingsTest.kt`, `ScreenshotTest.kt`, `OnlineLiveTest.kt`, `HardeningTest.kt`) | v1.6.1 parity: LTR-locked seek/volume sliders, reactive `playlistId` selection, YouTube/SoundCloud Load More pagination & page cache, `+PL` + inline Create & Add, plain URL-per-line import/`Copy Links`, Spotify album embed + NBSP fix, 0 `produceState` in `FlyApp.kt`. v1.7.0: `playback/AudioDsp.kt`, `playback/LightSleepController.kt`, `V170Part1UnitTest.kt`; perceptual `-50 dB` ExoPlayer volume + exact `%` readout; 60s `PlaybackService` Light Sleep (Jam-aware, exact position restore); lazy `Equalizer`/`BassBoost` AudioFX + `EqualizerModal`; `autoSleep`/EQ settings in `UiSettingsStore`. |
 | `measure_runs.py` | RAM benchmark harness. | `run_single()`, `main()` | Spawns binary, samples `/proc/{pid}/status` (VmRSS/VmHWM) every 1s for 10s, 3 runs, reports medians. |
 
 ---
@@ -250,6 +254,7 @@
 | File | Path | Format | Notes |
 |---|---|---|---|
 | **Config** | `$XDG_CONFIG_HOME/flyplayer/config.config` or `%APPDATA%/flyplayer/config.config` | Plain-text INI (`key = value`). `#`/`;` comments. | Linux uses absolute `XDG_CONFIG_HOME` for all `~/.config` paths below, defaulting to `~/.config`. Windows imports the file beside the executable only when user settings are missing. `display_name` stores the trimmed **Welcome Name** override for the Home greeting. If missing or blank, use the first nonblank value from `USER` then `LOGNAME` on Unix, or `USERNAME` on Windows. If none is available, show a plain greeting. Keys include `local_folder` / `local_folders` (pipe-delimited) and `slider_center_out` (`false` = classic, `true` = center-out). `opacity` 0.0–1.0, `frosted_grain` 0.0–0.25, `startup_prefetch_count` 0–10. |
+| **Offline index** | `<data_dir>/offline/offline_index.json` | JSON: `{version, entries}`; entries track hash, filename, extension, bytes and playlist references. | Atomic replacement + orphan reconciliation; shared `<hash>.<ext>` files; Android app-private offline directory. |
 | **Volume** | `~/.config/flyplayer/volume` | Single float `0.0..=1.0` (`0%–100%`) + newline. | Atomic tmp+rename. Missing/malformed → `1.0`; perceptual gain applied at playback, not persisted. |
 | **Favorites** | `~/.config/flyplayer/favorites.json` | JSON: root array `[Track, ...]` or wrapped `{"favorites":[…]}` / `{"tracks":[…]}`. | C++ compat: accepts both shapes on load, saves as root array. `Track` has `artUrl` alias for `art_url`. |
 | **Playlists** | `~/.config/flyplayer/playlists.json` | JSON: root array `[Playlist, ...]` or wrapped `{"playlists":[…]}`. | C++ compat: same dual-shape loading. Each `Playlist` has `id`, `name`, `tracks: [Track]`. |

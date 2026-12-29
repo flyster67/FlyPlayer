@@ -12,6 +12,504 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 20;
+pub const MAX_PLAYLIST_IMPORT_TRACKS: usize = 500;
+const MAX_PLAYLIST_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct PlaylistImportResult {
+    pub title: String,
+    pub tracks: Vec<Track>,
+    pub skipped_count: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct InnertubePlaylistPage {
+    pub title: String,
+    pub tracks: Vec<Track>,
+    pub skipped_count: usize,
+    pub continuation: Option<String>,
+}
+
+fn import_text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .and_then(non_empty_opt)
+        .or_else(|| text_content(value))
+}
+
+pub fn parse_innertube_playlist_page(bytes: &[u8]) -> Result<InnertubePlaylistPage, String> {
+    if bytes.len() as u64 > MAX_PLAYLIST_RESPONSE_BYTES {
+        return Err("YouTube playlist response is too large".into());
+    }
+    let root: Value = serde_json::from_slice(bytes)
+        .map_err(|_| "Invalid YouTube playlist response".to_string())?;
+    let mut page = InnertubePlaylistPage::default();
+    let mut pending = vec![(&root, 0)];
+    let mut seen = HashSet::new();
+    while let Some((node, depth)) = pending.pop() {
+        if depth > 96 {
+            return Err("YouTube playlist response is too deeply nested".into());
+        }
+        match node {
+            Value::Object(map) => {
+                if map.contains_key("error")
+                    || map.contains_key("errorMessage")
+                    || map
+                        .get("alertRenderer")
+                        .and_then(|alert| alert.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("ERROR")
+                {
+                    return Err("YouTube playlist is private, unavailable, or invalid".into());
+                }
+                for key in [
+                    "playlistHeaderRenderer",
+                    "playlistMetadataRenderer",
+                    "microformatDataRenderer",
+                    "pageHeaderViewModel",
+                ] {
+                    if page.title.is_empty() {
+                        if let Some(header) = map.get(key) {
+                            page.title = header
+                                .get("title")
+                                .and_then(import_text)
+                                .or_else(|| {
+                                    header
+                                        .pointer("/title/dynamicTextViewModel/text/content")
+                                        .and_then(import_text)
+                                })
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+                if let Some(token) = map
+                    .get("continuationItemRenderer")
+                    .and_then(|item| {
+                        item.pointer("/continuationEndpoint/continuationCommand/token")
+                    })
+                    .and_then(Value::as_str)
+                {
+                    page.continuation = Some(token.to_string());
+                }
+                if let Some(video) = map
+                    .get("playlistVideoRenderer")
+                    .or_else(|| map.get("musicResponsiveListItemRenderer"))
+                {
+                    let id = video.get("videoId").and_then(Value::as_str).or_else(|| {
+                        video
+                            .pointer("/playlistItemData/videoId")
+                            .and_then(Value::as_str)
+                    });
+                    let title = video
+                        .get("title")
+                        .and_then(import_text)
+                        .or_else(|| {
+                            video
+                                .pointer(
+                                    "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text",
+                                )
+                                .and_then(import_text)
+                        })
+                        .unwrap_or_default();
+                    if video.get("isPlayable").and_then(Value::as_bool) == Some(false)
+                        || id.is_none_or(|id| !is_youtube_video_id(id))
+                        || title.is_empty()
+                        || matches!(
+                            title.as_str(),
+                            "[Private video]"
+                                | "[Deleted video]"
+                                | "Private video"
+                                | "Deleted video"
+                        )
+                    {
+                        page.skipped_count += 1;
+                    } else if let Some(id) = id {
+                        if page.tracks.len() < MAX_PLAYLIST_IMPORT_TRACKS
+                            && seen.insert(id.to_string())
+                        {
+                            let artist = ["shortBylineText", "longBylineText", "ownerText"].iter()
+                                .find_map(|key| video.get(*key).and_then(import_text))
+                                .or_else(|| video.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text").and_then(import_text))
+                                .unwrap_or_default();
+                            let (channel_id, channel_url) = extract_youtube_channel_meta(video);
+                            page.tracks.push(Track {
+                                id: id.into(),
+                                title,
+                                artist,
+                                url: format!("https://www.youtube.com/watch?v={id}"),
+                                art_url: format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),
+                                duration: video
+                                    .get("lengthText")
+                                    .and_then(import_text)
+                                    .map(|text| parse_duration_text(&text))
+                                    .unwrap_or(0),
+                                source: SourceMode::YouTube.as_str().into(),
+                                channel_id,
+                                channel_url,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                pending.extend(map.values().rev().map(|child| (child, depth + 1)));
+            }
+            Value::Array(items) => {
+                pending.extend(items.iter().rev().map(|child| (child, depth + 1)))
+            }
+            _ => {}
+        }
+    }
+    Ok(page)
+}
+
+pub fn import_innertube_playlist_pages(
+    cancel: &AtomicBool,
+    mut fetch: impl FnMut(Option<&str>) -> Result<Vec<u8>, String>,
+    mut progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<PlaylistImportResult, String> {
+    let mut result = PlaylistImportResult {
+        title: String::new(),
+        tracks: Vec::new(),
+        skipped_count: 0,
+    };
+    let mut continuation = None;
+    let mut tokens = HashSet::new();
+    let mut seen = HashSet::new();
+    for _ in 0..100 {
+        check_playlist_cancel(cancel)?;
+        let bytes = fetch(continuation.as_deref())?;
+        check_playlist_cancel(cancel)?;
+        let page = parse_innertube_playlist_page(&bytes)?;
+        drop(bytes);
+        if result.title.is_empty() {
+            result.title = page.title;
+        }
+        result.skipped_count += page.skipped_count;
+        for track in page.tracks {
+            if seen.insert(track.id.clone()) {
+                result.tracks.push(track);
+            }
+            if result.tracks.len() == MAX_PLAYLIST_IMPORT_TRACKS {
+                break;
+            }
+        }
+        if let Some(callback) = progress.as_mut() {
+            callback(result.tracks.len(), result.skipped_count);
+        }
+        if result.tracks.len() >= MAX_PLAYLIST_IMPORT_TRACKS {
+            break;
+        }
+        continuation = page
+            .continuation
+            .filter(|token| !token.is_empty() && tokens.insert(token.clone()));
+        if continuation.is_none() {
+            break;
+        }
+    }
+    check_playlist_cancel(cancel)?;
+    if result.tracks.is_empty() {
+        return Err("YouTube playlist is empty, private, or unavailable".into());
+    }
+    if result.title.is_empty() {
+        result.title = "YouTube Playlist".into();
+    }
+    Ok(result)
+}
+
+fn check_playlist_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) {
+        Err("Playlist import cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn import_youtube_playlist(
+    agent_lock: &std::sync::OnceLock<ureq::Agent>,
+    id: &str,
+    cancel: &AtomicBool,
+    progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<PlaylistImportResult, String> {
+    let result = (|| {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err("Invalid YouTube playlist ID".into());
+        }
+        let agent = get_or_init_search_agent(agent_lock);
+        let browse_id = if id.starts_with("VL") {
+            id.to_string()
+        } else {
+            format!("VL{id}")
+        };
+        import_innertube_playlist_pages(
+            cancel,
+            |token| {
+                let body = match token {
+                    Some(token) => innertube_continuation_body(token),
+                    None => innertube_browse_body(&browse_id, None),
+                };
+                let response = agent
+                    .post(INNERTUBE_BROWSE_URL)
+                    .set("Content-Type", "application/json")
+                    .set("User-Agent", YOUTUBE_USER_AGENT)
+                    .set("Origin", "https://www.youtube.com")
+                    .set("Referer", "https://www.youtube.com/")
+                    .send_string(&body)
+                    .map_err(|_| {
+                        "YouTube playlist request failed; playlist may be private or unavailable"
+                            .to_string()
+                    })?;
+                read_bounded_response_limit(response, MAX_PLAYLIST_RESPONSE_BYTES)
+                    .ok_or_else(|| "Unreadable or oversized YouTube playlist response".into())
+            },
+            progress,
+        )
+    })();
+    crate::types::trim_allocator();
+    result
+}
+
+pub fn parse_soundcloud_set_json(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() as u64 > MAX_PLAYLIST_RESPONSE_BYTES {
+        return Err("SoundCloud set response is too large".into());
+    }
+    let mut set: Value =
+        serde_json::from_slice(bytes).map_err(|_| "Invalid SoundCloud set response".to_string())?;
+    if set.get("kind").and_then(Value::as_str) != Some("playlist")
+        || set.get("title").and_then(import_text).is_none()
+        || !set.get("tracks").is_some_and(Value::is_array)
+    {
+        return Err(
+            "SoundCloud URL is not an available playlist/set (it may be private or a single track)"
+                .into(),
+        );
+    }
+    set["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(MAX_PLAYLIST_IMPORT_TRACKS);
+    Ok(set)
+}
+
+pub fn hydrate_soundcloud_set(
+    mut set: Value,
+    cancel: &AtomicBool,
+    mut fetch: impl FnMut(&[u64]) -> Result<Vec<u8>, String>,
+    mut progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<PlaylistImportResult, String> {
+    let title = set
+        .get("title")
+        .and_then(import_text)
+        .ok_or("Invalid SoundCloud set title")?;
+    let items = set
+        .get_mut("tracks")
+        .and_then(Value::as_array_mut)
+        .ok_or("Invalid SoundCloud set tracks")?;
+    items.truncate(MAX_PLAYLIST_IMPORT_TRACKS);
+    let mut result = PlaylistImportResult {
+        title,
+        tracks: Vec::new(),
+        skipped_count: 0,
+    };
+    for batch in items.chunks_mut(50) {
+        check_playlist_cancel(cancel)?;
+        let needs_hydration = |item: &Value| {
+            item.get("title").and_then(import_text).is_none()
+                || item.get("permalink_url").and_then(import_text).is_none()
+        };
+        let ids: Vec<_> = batch
+            .iter()
+            .filter(|item| needs_hydration(item))
+            .filter_map(|item| item.get("id").and_then(Value::as_u64))
+            .collect();
+        if !ids.is_empty() {
+            let bytes = fetch(&ids)?;
+            check_playlist_cancel(cancel)?;
+            if bytes.len() as u64 > MAX_PLAYLIST_RESPONSE_BYTES {
+                return Err("SoundCloud tracks response is too large".into());
+            }
+            let hydrated: Value =
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid SoundCloud tracks response")?;
+            let hydrated = hydrated
+                .as_array()
+                .ok_or("Invalid SoundCloud tracks response")?;
+            for item in batch.iter_mut().filter(|item| needs_hydration(item)) {
+                if let Some(full) = hydrated
+                    .iter()
+                    .find(|full| full.get("id") == item.get("id"))
+                {
+                    *item = full.clone();
+                }
+            }
+        }
+        for item in batch.iter() {
+            check_playlist_cancel(cancel)?;
+            if item.get("policy").and_then(Value::as_str) == Some("BLOCK")
+                || item.get("streamable").and_then(Value::as_bool) == Some(false)
+            {
+                result.skipped_count += 1;
+                continue;
+            }
+            let (mut tracks, _) =
+                parse_soundcloud_tracks_json(&serde_json::to_vec(&vec![item]).unwrap(), 1);
+            if let Some(track) = tracks.pop() {
+                result.tracks.push(track);
+            } else {
+                result.skipped_count += 1;
+            }
+        }
+        if let Some(callback) = progress.as_mut() {
+            callback(result.tracks.len(), result.skipped_count);
+        }
+    }
+    check_playlist_cancel(cancel)?;
+    if result.tracks.is_empty() {
+        return Err("SoundCloud set is empty, private, or unavailable".into());
+    }
+    Ok(result)
+}
+
+fn soundcloud_playlist_get(
+    agent: &ureq::Agent,
+    cancel: &AtomicBool,
+    url: impl Fn(&str) -> String,
+) -> Result<Vec<u8>, String> {
+    for attempt in 0..2 {
+        check_playlist_cancel(cancel)?;
+        let (id, _) = get_or_discover_soundcloud_client_id(&|| cancel.load(Ordering::SeqCst))
+            .ok_or("Unable to obtain SoundCloud client ID")?;
+        check_playlist_cancel(cancel)?;
+        match agent.get(&url(&id)).call() {
+            Ok(response) => {
+                return read_bounded_response_limit(response, MAX_PLAYLIST_RESPONSE_BYTES)
+                    .ok_or_else(|| "Unreadable or oversized SoundCloud set response".into())
+            }
+            Err(ureq::Error::Status(401 | 403, _)) if attempt == 0 => clear_soundcloud_client_id(),
+            Err(ureq::Error::Status(401 | 403 | 404, _)) => {
+                return Err("SoundCloud set is private, unavailable, or access is denied".into())
+            }
+            Err(_) => return Err("SoundCloud playlist request failed".into()),
+        }
+    }
+    Err("SoundCloud access denied".into())
+}
+
+fn resolve_soundcloud_set_link(url: &str, cancel: &AtomicBool) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(8))
+        .build();
+    resolve_soundcloud_set_link_with(url, cancel, |current| {
+        let response = agent
+            .get(current)
+            .call()
+            .map_err(|_| "Unable to resolve SoundCloud short link")?;
+        if !(300..400).contains(&response.status()) {
+            return Err("Invalid SoundCloud short link".into());
+        }
+        response
+            .header("Location")
+            .map(str::to_string)
+            .ok_or_else(|| "SoundCloud redirect is missing its destination".into())
+    })
+}
+
+fn resolve_soundcloud_set_link_with(
+    url: &str,
+    cancel: &AtomicBool,
+    mut redirect: impl FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut current = url.to_string();
+    for _ in 0..6 {
+        check_playlist_cancel(cancel)?;
+        let (host, _) =
+            crate::playlist_share::import_url_parts(&current).ok_or("Invalid SoundCloud URL")?;
+        if matches!(
+            host,
+            "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
+        ) {
+            return if crate::playlist_share::is_soundcloud_set_url(&current)
+                || is_soundcloud_track_url(&current)
+            {
+                Ok(current)
+            } else {
+                Err("SoundCloud link points to a track, not a playlist/set".into())
+            };
+        }
+        if host != "on.soundcloud.com" {
+            return Err("Unsafe SoundCloud redirect host".into());
+        }
+        let location = redirect(&current)?;
+        current = if location.starts_with('/') && !location.starts_with("//") {
+            format!("https://{host}{location}")
+        } else {
+            location.to_string()
+        };
+    }
+    Err("Too many SoundCloud redirects".into())
+}
+
+fn soundcloud_single_track_import(
+    track: Value,
+    cancel: &AtomicBool,
+) -> Result<PlaylistImportResult, String> {
+    let title = track
+        .get("title")
+        .and_then(import_text)
+        .ok_or("Invalid SoundCloud track")?;
+    hydrate_soundcloud_set(
+        serde_json::json!({"title": title, "tracks": [track]}),
+        cancel,
+        |_| Err("Incomplete SoundCloud track".into()),
+        None,
+    )
+}
+
+pub fn import_soundcloud_set(
+    agent_lock: &std::sync::OnceLock<ureq::Agent>,
+    url: &str,
+    cancel: &AtomicBool,
+    progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<PlaylistImportResult, String> {
+    let result = (|| {
+        let url = resolve_soundcloud_set_link(url, cancel)?;
+        let agent = get_or_init_search_agent(agent_lock);
+        let bytes = soundcloud_playlist_get(agent, cancel, |id| {
+            format!(
+                "{SOUNDCLOUD_RESOLVE_URL}?url={}&client_id={}",
+                percent_encode_query(&url),
+                percent_encode_query(id)
+            )
+        })?;
+        let resolved: Value =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid SoundCloud response")?;
+        if resolved.get("kind").and_then(Value::as_str) == Some("track") {
+            return soundcloud_single_track_import(resolved, cancel);
+        }
+        let set = parse_soundcloud_set_json(&bytes)?;
+        drop(bytes);
+        hydrate_soundcloud_set(
+            set,
+            cancel,
+            |ids| {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+                soundcloud_playlist_get(agent, cancel, |id| {
+                    format!(
+                        "{SOUNDCLOUD_API_BASE}/tracks?ids={ids}&client_id={}",
+                        percent_encode_query(id)
+                    )
+                })
+            },
+            progress,
+        )
+    })();
+    crate::types::trim_allocator();
+    result
+}
+
 const MAX_CACHED_PAGES: usize = 25;
 const STREAM_FIRST_INDIVIDUAL: usize = 3;
 const BATCH_MAX_TRACKS: usize = 5;
@@ -39,7 +537,8 @@ const YOUTUBE_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
 
 static PLAYER_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
 static LAST_WORKING_YT_CLIENT: AtomicU8 = AtomicU8::new(2);
-static SOUNDCLOUD_CLIENT_ID: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
+static SOUNDCLOUD_CLIENT_ID: std::sync::OnceLock<Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedStream {
@@ -234,10 +733,7 @@ impl SearchManager {
         gen
     }
 
-    pub fn load_more(
-        &mut self,
-        on_event: Arc<dyn Fn(SearchEvent) + Send + Sync>,
-    ) -> Option<u64> {
+    pub fn load_more(&mut self, on_event: Arc<dyn Fn(SearchEvent) + Send + Sync>) -> Option<u64> {
         if self.is_loading() || !self.has_more() || self.last_query.is_empty() {
             return None;
         }
@@ -338,10 +834,7 @@ impl SearchManager {
                 ) {
                     DirectSearchOutcome::Stale => return,
                     DirectSearchOutcome::Fallback => {}
-                    DirectSearchOutcome::Success {
-                        tracks,
-                        next_token,
-                    } => {
+                    DirectSearchOutcome::Success { tracks, next_token } => {
                         if gen_ref.load(Ordering::SeqCst) != gen {
                             crate::types::trim_allocator();
                             return;
@@ -827,8 +1320,9 @@ fn normalize_youtube_fallback_query(query: &str) -> String {
     for ch in query.chars() {
         match ch {
             '\'' | '\u{2019}' | '\u{2018}' | '`' => {}
-            '/' | '\\' | '(' | ')' | '[' | ']' | '{' | '}' | '#' | '"' | ',' | ';' | ':'
-            | '|' => cleaned.push(' '),
+            '/' | '\\' | '(' | ')' | '[' | ']' | '{' | '}' | '#' | '"' | ',' | ';' | ':' | '|' => {
+                cleaned.push(' ')
+            }
             _ => cleaned.push(ch),
         }
     }
@@ -878,9 +1372,7 @@ enum HttpSearchOutcome {
     Stale,
 }
 
-fn get_or_init_search_agent(
-    agent_lock: &std::sync::OnceLock<ureq::Agent>,
-) -> &ureq::Agent {
+fn get_or_init_search_agent(agent_lock: &std::sync::OnceLock<ureq::Agent>) -> &ureq::Agent {
     agent_lock.get_or_init(|| {
         ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(4))
@@ -1080,10 +1572,9 @@ fn fetch_innertube_page(
     crate::types::trim_allocator();
 
     match parsed {
-        Some((tracks, next_token)) if !tracks.is_empty() => HttpSearchOutcome::Success {
-            tracks,
-            next_token,
-        },
+        Some((tracks, next_token)) if !tracks.is_empty() => {
+            HttpSearchOutcome::Success { tracks, next_token }
+        }
         _ => HttpSearchOutcome::Failed,
     }
 }
@@ -1136,10 +1627,9 @@ fn fetch_html_search_page(
     crate::types::trim_allocator();
 
     match parsed {
-        Some((tracks, next_token)) if !tracks.is_empty() => HttpSearchOutcome::Success {
-            tracks,
-            next_token,
-        },
+        Some((tracks, next_token)) if !tracks.is_empty() => {
+            HttpSearchOutcome::Success { tracks, next_token }
+        }
         _ => HttpSearchOutcome::Failed,
     }
 }
@@ -1192,44 +1682,31 @@ fn try_direct_youtube_search(
     if start == 1 {
         let body = innertube_query_body(query);
         match fetch_innertube_page(agent, &body, gen, gen_ref) {
-            HttpSearchOutcome::Success {
-                tracks,
-                next_token,
-            } => {
-                return DirectSearchOutcome::Success {
-                    tracks,
-                    next_token,
-                };
+            HttpSearchOutcome::Success { tracks, next_token } => {
+                return DirectSearchOutcome::Success { tracks, next_token };
             }
             HttpSearchOutcome::Stale => return DirectSearchOutcome::Stale,
             HttpSearchOutcome::Failed => {}
         }
 
         match fetch_html_search_page(agent, query, gen, gen_ref) {
-            HttpSearchOutcome::Success {
-                tracks,
-                next_token,
-            } => DirectSearchOutcome::Success {
-                tracks,
-                next_token,
-            },
+            HttpSearchOutcome::Success { tracks, next_token } => {
+                DirectSearchOutcome::Success { tracks, next_token }
+            }
             HttpSearchOutcome::Stale => DirectSearchOutcome::Stale,
             HttpSearchOutcome::Failed => DirectSearchOutcome::Fallback,
         }
     } else {
-        let Some(token) = lookup_continuation(continuations, SourceMode::YouTube, norm_query, start)
+        let Some(token) =
+            lookup_continuation(continuations, SourceMode::YouTube, norm_query, start)
         else {
             return DirectSearchOutcome::Fallback;
         };
         let body = innertube_continuation_body(&token);
         match fetch_innertube_page(agent, &body, gen, gen_ref) {
-            HttpSearchOutcome::Success {
-                tracks,
-                next_token,
-            } => DirectSearchOutcome::Success {
-                tracks,
-                next_token,
-            },
+            HttpSearchOutcome::Success { tracks, next_token } => {
+                DirectSearchOutcome::Success { tracks, next_token }
+            }
             HttpSearchOutcome::Stale => DirectSearchOutcome::Stale,
             HttpSearchOutcome::Failed => DirectSearchOutcome::Fallback,
         }
@@ -1294,7 +1771,9 @@ fn extract_continuation_item_token(item: &Value) -> Option<String> {
 }
 
 fn extract_section_list_token(section_list: &Value) -> Option<String> {
-    let continuations = section_list.get("continuations").and_then(Value::as_array)?;
+    let continuations = section_list
+        .get("continuations")
+        .and_then(Value::as_array)?;
     for continuation in continuations {
         for path in [
             "/nextContinuationData/continuation",
@@ -1710,9 +2189,9 @@ fn parse_innertube_search_value(
 ) -> Option<(Vec<Track>, Option<String>)> {
     let mut page = InnertubePage::new(max_tracks);
 
-    if let Some(section_list) = value.pointer(
-        "/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer",
-    ) {
+    if let Some(section_list) = value
+        .pointer("/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer")
+    {
         if let Some(contents) = section_list.get("contents").and_then(Value::as_array) {
             page.collect_items(contents);
         }
@@ -1856,7 +2335,10 @@ pub(crate) fn parse_track_value(val: &Value, source_str: &str) -> Option<Track> 
         let cid = first_non_empty_str(val, &["channel_id"]);
         let curl = first_non_empty_str(val, &["channel_url", "uploader_url"])
             .and_then(|u| normalize_youtube_channel_url(&u))
-            .or_else(|| cid.as_deref().map(|c| format!("https://www.youtube.com/channel/{c}")));
+            .or_else(|| {
+                cid.as_deref()
+                    .map(|c| format!("https://www.youtube.com/channel/{c}"))
+            });
         (cid, curl)
     } else if source_str.eq_ignore_ascii_case("SoundCloud") || is_soundcloud_url(&url) {
         let cid = val
@@ -1916,12 +2398,8 @@ fn is_non_playable_entry(val: &Value, source_str: &str) -> bool {
         if entry_type.eq_ignore_ascii_case("multi_video") {
             let is_yt = is_youtube_entry(val, source_str);
             let has_explicit_playable_url =
-                first_non_empty_str(val, &["webpage_url", "url", "original_url"]).is_some_and(
-                    |u| {
-                        is_http_url(&u)
-                            && (!is_yt || !is_non_watch_youtube_url(&u))
-                    },
-                );
+                first_non_empty_str(val, &["webpage_url", "url", "original_url"])
+                    .is_some_and(|u| is_http_url(&u) && (!is_yt || !is_non_watch_youtube_url(&u)));
             if !has_explicit_playable_url {
                 return true;
             }
@@ -2177,7 +2655,10 @@ const VISION_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) 
 // Keep anonymous watch-page context local to this one player request.
 fn watch_visitor(html: &str) -> Option<String> {
     let (_, value) = html.split_once(r#""VISITOR_DATA":"#)?;
-    let visitor = serde_json::Deserializer::from_str(value).into_iter::<String>().next()?.ok()?;
+    let visitor = serde_json::Deserializer::from_str(value)
+        .into_iter::<String>()
+        .next()?
+        .ok()?;
     (!visitor.is_empty() && visitor.len() <= 1024 && visitor.bytes().all(|b| b.is_ascii_graphic()))
         .then_some(visitor)
 }
@@ -2186,7 +2667,8 @@ fn player_body(context: &Value, video_id: &str) -> String {
     serde_json::json!({
         "context": context, "videoId": video_id,
         "contentCheckOk": true, "racyCheckOk": true
-    }).to_string()
+    })
+    .to_string()
 }
 
 fn youtube_innertube_clients() -> [(Value, &'static str); YT_CLIENTS] {
@@ -2262,11 +2744,7 @@ pub fn is_soundcloud_track_url(url: &str) -> bool {
     ) {
         return false;
     }
-    let parts: Vec<&str> = parsed
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let parts: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() != 2 {
         return false;
     }
@@ -2407,7 +2885,8 @@ pub fn select_soundcloud_transcoding(
                 .pointer("/format/mime_type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let is_snipped = url.contains("/preview/") || t.get("snipped").and_then(Value::as_bool).unwrap_or(false);
+            let is_snipped = url.contains("/preview/")
+                || t.get("snipped").and_then(Value::as_bool).unwrap_or(false);
             let is_mpeg = mime.to_ascii_lowercase().contains("audio/mpeg");
             let container_fmt = if is_hls {
                 None
@@ -2479,9 +2958,7 @@ fn clear_soundcloud_client_id() {
     clear_soundcloud_client_id_at(&default_soundcloud_client_id_path());
 }
 
-fn get_or_discover_soundcloud_client_id(
-    is_stale: &dyn Fn() -> bool,
-) -> Option<(String, bool)> {
+fn get_or_discover_soundcloud_client_id(is_stale: &dyn Fn() -> bool) -> Option<(String, bool)> {
     let cell = SOUNDCLOUD_CLIENT_ID.get_or_init(|| Mutex::new(None));
     {
         let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
@@ -2536,11 +3013,7 @@ fn get_or_discover_soundcloud_client_id(
 }
 
 fn soundcloud_get_bounded(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, bool> {
-    match agent
-        .get(url)
-        .set("User-Agent", YOUTUBE_USER_AGENT)
-        .call()
-    {
+    match agent.get(url).set("User-Agent", YOUTUBE_USER_AGENT).call() {
         Ok(resp) => read_bounded_response_limit(resp, MAX_SOUNDCLOUD_BYTES).ok_or(false),
         Err(ureq::Error::Status(401 | 403, _)) => Err(true),
         Err(_) => Err(false),
@@ -2934,7 +3407,8 @@ pub fn fetch_artist_tracks(
                         crate::types::trim_allocator();
                         return Ok(Vec::new());
                     }
-                    if let Some(buf) = fetch_innertube_browse_raw(agent, browse_id, params, &is_stale)
+                    if let Some(buf) =
+                        fetch_innertube_browse_raw(agent, browse_id, params, &is_stale)
                     {
                         let tracks = parse_innertube_browse_json(
                             &buf,
@@ -3207,7 +3681,11 @@ pub fn try_resolve_soundcloud_direct(
             drop(meta_bytes);
             let (transcoding_url, container_fmt, duration_secs) =
                 select_soundcloud_transcoding(&track_json)?;
-            let sep = if transcoding_url.contains('?') { '&' } else { '?' };
+            let sep = if transcoding_url.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
             let media_url = format!(
                 "{transcoding_url}{sep}client_id={}",
                 percent_encode_query(&client_id)
@@ -3317,9 +3795,14 @@ pub fn parse_innertube_player_stream(bytes: &[u8], user_agent: &str) -> Option<R
         duration_secs,
         container_fmt: infer_container_fmt(mime, url),
         client_idx: None,
-        is_live: value.pointer("/videoDetails/isLive").and_then(Value::as_bool) == Some(true)
-            || value.pointer("/microformat/playerMicroformatRenderer/liveBroadcastDetails/isLiveNow")
-                .and_then(Value::as_bool) == Some(true),
+        is_live: value
+            .pointer("/videoDetails/isLive")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || value
+                .pointer("/microformat/playerMicroformatRenderer/liveBroadcastDetails/isLiveNow")
+                .and_then(Value::as_bool)
+                == Some(true),
     })
 }
 
@@ -3379,42 +3862,44 @@ pub fn try_resolve_youtube_innertube(
     }
     let agent = player_http_agent();
     let clients = youtube_innertube_clients();
-    try_yt_player_clients(
-        rejected,
-        is_stale,
-        |idx| {
-            let (context, user_agent) = &clients[idx];
-            let body = player_body(context, video_id);
-            let mut request = agent.post(INNERTUBE_PLAYER_URL);
-            if context["client"]["clientName"] == "VISIONOS" {
-                let page = agent.get(&format!("https://www.youtube.com/watch?v={video_id}"))
-                    .set("User-Agent", user_agent).call().ok()?;
-                let mut prefix = Vec::new();
-                page.into_reader().take(256 * 1024).read_to_end(&mut prefix).ok()?;
-                let visitor = watch_visitor(&String::from_utf8_lossy(&prefix))?;
-                if is_stale() {
-                    return None;
-                }
-                request = request.set("X-Goog-Visitor-Id", &visitor);
-            }
-            let response = request
-                .set("Content-Type", "application/json")
+    try_yt_player_clients(rejected, is_stale, |idx| {
+        let (context, user_agent) = &clients[idx];
+        let body = player_body(context, video_id);
+        let mut request = agent.post(INNERTUBE_PLAYER_URL);
+        if context["client"]["clientName"] == "VISIONOS" {
+            let page = agent
+                .get(&format!("https://www.youtube.com/watch?v={video_id}"))
                 .set("User-Agent", user_agent)
-                .set("Origin", "https://www.youtube.com")
-                .set("Referer", "https://www.youtube.com/")
-                .send_string(&body)
+                .call()
                 .ok()?;
+            let mut prefix = Vec::new();
+            page.into_reader()
+                .take(256 * 1024)
+                .read_to_end(&mut prefix)
+                .ok()?;
+            let visitor = watch_visitor(&String::from_utf8_lossy(&prefix))?;
             if is_stale() {
                 return None;
             }
-            let buf = read_bounded_response(response)?;
-            if is_stale() {
-                None
-            } else {
-                parse_innertube_player_stream(&buf, user_agent)
-            }
-        },
-    )
+            request = request.set("X-Goog-Visitor-Id", &visitor);
+        }
+        let response = request
+            .set("Content-Type", "application/json")
+            .set("User-Agent", user_agent)
+            .set("Origin", "https://www.youtube.com")
+            .set("Referer", "https://www.youtube.com/")
+            .send_string(&body)
+            .ok()?;
+        if is_stale() {
+            return None;
+        }
+        let buf = read_bounded_response(response)?;
+        if is_stale() {
+            None
+        } else {
+            parse_innertube_player_stream(&buf, user_agent)
+        }
+    })
 }
 
 pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
@@ -3428,9 +3913,13 @@ pub fn parse_ytdlp_print_line(line: &str) -> Option<ResolvedStream> {
         [duration, headers, referer, url] => {
             (*duration, *headers, stream_header_value(referer), "", *url)
         }
-        [duration, headers, referer, ext, url] => {
-            (*duration, *headers, stream_header_value(referer), *ext, *url)
-        }
+        [duration, headers, referer, ext, url] => (
+            *duration,
+            *headers,
+            stream_header_value(referer),
+            *ext,
+            *url,
+        ),
         _ => return None,
     };
     if !is_http_url(url) {
@@ -3474,7 +3963,10 @@ pub(crate) fn alternate_upload(
 ) -> Option<String> {
     let query = format!("{} {}", track.title.trim(), track.artist.trim());
     let HttpSearchOutcome::Success { tracks, .. } = fetch_innertube_page(
-        player_http_agent(), &innertube_query_body(query.trim()), expected, generation,
+        player_http_agent(),
+        &innertube_query_body(query.trim()),
+        expected,
+        generation,
     ) else {
         return None;
     };
@@ -3500,26 +3992,35 @@ fn select_alternate(original: &Track, tracks: Vec<Track>) -> Option<String> {
     let title = target.title.trim().to_lowercase();
     let artist_phrase = format!(" {artist} ");
     let names_artist = |text: &str| format!(" {} ", words(text)).contains(&artist_phrase);
-    tracks.into_iter().filter_map(|track| {
-        let id = extract_youtube_video_id(&track.url)?;
-        let candidate_title = track.title.to_lowercase();
-        if id == failed || title.is_empty() || !candidate_title.contains(&title)
-            || (original.duration > 0
-                && (track.duration <= 0 || original.duration.abs_diff(track.duration) > 15))
-        {
-            return None;
-        }
-        if !matches!(artist.as_str(), "" | "unknown" | "unknown artist")
+    tracks
+        .into_iter()
+        .filter_map(|track| {
+            let id = extract_youtube_video_id(&track.url)?;
+            let candidate_title = track.title.to_lowercase();
+            if id == failed
+                || title.is_empty()
+                || !candidate_title.contains(&title)
+                || (original.duration > 0
+                    && (track.duration <= 0 || original.duration.abs_diff(track.duration) > 15))
+            {
+                return None;
+            }
+            if !matches!(artist.as_str(), "" | "unknown" | "unknown artist")
             && !names_artist(&track.artist.to_lowercase())
             // The shared song title alone cannot establish the artist.
             && !names_artist(&candidate_title.replace(&title, " "))
-        {
-            return None;
-        }
-        let candidate = Candidate { uploader: track.artist.clone(), track };
-        let score = score_candidate(&target, &candidate);
-        (score >= MIN_CONFIDENCE_SCORE).then_some((score, candidate.track.url))
-    }).max_by_key(|(score, _)| *score).map(|(_, url)| url)
+            {
+                return None;
+            }
+            let candidate = Candidate {
+                uploader: track.artist.clone(),
+                track,
+            };
+            let score = score_candidate(&target, &candidate);
+            (score >= MIN_CONFIDENCE_SCORE).then_some((score, candidate.track.url))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, url)| url)
 }
 
 fn build_ytdlp_resolve_args(url: &str) -> Vec<&str> {
@@ -3561,6 +4062,7 @@ pub(crate) fn resolve_stream_via_ytdlp_with_generation(
 
     let mut cmd = Command::new("yt-dlp");
     hide_window(&mut cmd);
+    crate::download::own_process_group(&mut cmd);
     cmd.args(build_ytdlp_resolve_args(trimmed))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3638,7 +4140,11 @@ pub fn resolve_stream(url: &str) -> Result<ResolvedStream, String> {
 }
 
 #[allow(dead_code)]
-pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
+pub fn resolve_playlist_url(
+    url: &str,
+    cancel: &AtomicBool,
+) -> Result<(String, Vec<Track>), String> {
+    check_playlist_cancel(cancel)?;
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("Empty playlist URL".to_string());
@@ -3651,87 +4157,131 @@ pub fn resolve_playlist_url(url: &str) -> Result<(String, Vec<Track>), String> {
 
     let mut cmd = Command::new("yt-dlp");
     hide_window(&mut cmd);
-    let mut child = cmd
-        .args([
-            "--lazy-playlist",
-            "--flat-playlist",
-            "-j",
-            "--no-warnings",
-            "--socket-timeout",
-            "15",
-            trimmed,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    cmd.args([
+        "--lazy-playlist",
+        "--flat-playlist",
+        "--playlist-end",
+        "500",
+        "-j",
+        "--no-warnings",
+        "--socket-timeout",
+        "15",
+        trimmed,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    resolve_playlist_command(cmd, source_str, cancel)
+}
+
+fn resolve_playlist_command(
+    mut command: Command,
+    source_str: &str,
+    cancel: &AtomicBool,
+) -> Result<(String, Vec<Track>), String> {
+    check_playlist_cancel(cancel)?;
+    crate::download::own_process_group(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let finished = AtomicBool::new(false);
+    let pid = child.id();
     let result = thread::scope(|scope| {
-        let stderr_handle = thread::Builder::new()
-            .name("fp-playlist-stderr".into())
-            .stack_size(128 * 1024)
-            .spawn_scoped(scope, move || match stderr {
-                Some(pipe) => {
-                    crate::audio_ffmpeg::read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default()
-                }
-                None => Vec::new(),
-            })
-            .ok();
-
-        let mut title = None;
-        let mut tracks = Vec::new();
-        if let Some(stdout) = stdout {
-            let mut reader = BufReader::new(stdout);
-            let mut line_buf = Vec::new();
-            loop {
-                line_buf.clear();
-                match reader.read_until(b'\n', &mut line_buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let text = String::from_utf8_lossy(&line_buf);
-                        let line = text.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        let Ok(val) = serde_json::from_str::<Value>(line) else {
-                            continue;
-                        };
-                        if title.is_none() {
-                            title = first_non_empty_str(&val, &["playlist_title", "playlist"]);
-                        }
-                        if val.get("_type").and_then(Value::as_str) == Some("playlist") {
-                            continue;
-                        }
-                        if let Some(track) = parse_track_value(&val, source_str) {
-                            tracks.push(track);
-                        }
+        let monitor = thread::Builder::new()
+            .name("playlist-cancel".into())
+            .stack_size(64 * 1024)
+            .spawn_scoped(scope, || {
+                while !finished.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) {
+                        crate::download::kill_pid(pid);
+                        break;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+        if let Err(error) = monitor {
+            crate::download::kill_pid(pid);
+            let _ = child.wait();
+            return Err(error.to_string());
+        }
+        let result = (|| {
+            let stderr_handle = thread::Builder::new()
+                .name("fp-playlist-stderr".into())
+                .stack_size(128 * 1024)
+                .spawn_scoped(scope, move || match stderr {
+                    Some(pipe) => crate::audio_ffmpeg::read_capped_and_drain(pipe, STDERR_CAP)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                })
+                .ok();
+
+            let mut title = None;
+            let mut tracks = Vec::new();
+            if let Some(stdout) = stdout {
+                let mut reader = BufReader::new(stdout);
+                let mut line_buf = Vec::new();
+                loop {
+                    check_playlist_cancel(cancel)?;
+                    line_buf.clear();
+                    match reader.read_until(b'\n', &mut line_buf) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let text = String::from_utf8_lossy(&line_buf);
+                            let line = text.trim();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let Ok(val) = serde_json::from_str::<Value>(line) else {
+                                continue;
+                            };
+                            if title.is_none() {
+                                title = first_non_empty_str(&val, &["playlist_title", "playlist"]);
+                            }
+                            if val.get("_type").and_then(Value::as_str) == Some("playlist") {
+                                continue;
+                            }
+                            if let Some(track) = parse_track_value(&val, source_str) {
+                                tracks.push(track);
+                                if tracks.len() >= MAX_PLAYLIST_IMPORT_TRACKS {
+                                    crate::download::kill_pid(pid);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
                 }
             }
-        }
 
-        let status = child
-            .wait()
-            .map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
-        let stderr_bytes = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
-            return Err(format_yt_dlp_error(status.code(), &stderr));
+            let status = child
+                .wait()
+                .map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
+            let stderr_bytes = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            check_playlist_cancel(cancel)?;
+            if !status.success() && tracks.len() < MAX_PLAYLIST_IMPORT_TRACKS {
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
+                return Err(format_yt_dlp_error(status.code(), &stderr));
+            }
+            if tracks.is_empty() {
+                return Err("No tracks found in playlist".to_string());
+            }
+            Ok((
+                title.unwrap_or_else(|| "Imported Playlist".to_string()),
+                tracks,
+            ))
+        })();
+        if result.is_err() {
+            crate::download::kill_pid(pid);
+            let _ = child.wait();
         }
-        if tracks.is_empty() {
-            return Err("No tracks found in playlist".to_string());
-        }
-        Ok((
-            title.unwrap_or_else(|| "Imported Playlist".to_string()),
-            tracks,
-        ))
+        finished.store(true, Ordering::Release);
+        result
     });
     crate::types::trim_allocator();
     result
@@ -3761,7 +4311,9 @@ pub fn resolve_track_urls(urls: &[String]) -> (Vec<Track>, Vec<String>) {
             continue;
         }
         if crate::spotify_port::contains_spotify_link(url) {
-            notices.push(format!("Skipped unsupported Spotify link (playlists/albums only): {url}"));
+            notices.push(format!(
+                "Skipped unsupported Spotify link (playlists/albums only): {url}"
+            ));
             continue;
         }
         let is_sc = url.to_ascii_lowercase().contains("soundcloud.com");
@@ -3838,6 +4390,309 @@ pub fn resolve_track_urls(urls: &[String]) -> (Vec<Track>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    fn playlist_video(index: usize) -> Value {
+        serde_json::json!({"playlistVideoRenderer": {
+            "videoId": format!("{index:011}"), "title": {"simpleText": format!("Song {index}")},
+            "shortBylineText": {"runs": [{"text": "Artist"}]}, "lengthText": {"simpleText": "3:05"}
+        }})
+    }
+
+    #[test]
+    fn playlist_import_youtube_parser_metadata_unavailable_and_music() {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "header": {"playlistHeaderRenderer": {"title": {"simpleText": "My Mix"}}},
+            "contents": [playlist_video(1), playlist_video(1),
+                {"playlistVideoRenderer": {"videoId": "00000000002", "title": {"simpleText": "Private video"}}},
+                {"playlistVideoRenderer": {"videoId": "00000000003", "title": {"simpleText": "[Deleted video]"}}},
+                {"playlistVideoRenderer": {"title": {"simpleText": "Missing ID"}}},
+                {"playlistVideoRenderer": {"isPlayable": false, "videoId": "00000000004"}},
+                {"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": "00000000005"},
+                    "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Music song"}]}}}]}},
+                {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "next"}}}}
+            ]
+        })).unwrap();
+        let page = parse_innertube_playlist_page(&bytes).unwrap();
+        assert_eq!(page.title, "My Mix");
+        assert_eq!(page.tracks.len(), 2);
+        assert_eq!(page.tracks[0].artist, "Artist");
+        assert_eq!(page.tracks[0].duration, 185);
+        assert_eq!(page.tracks[1].title, "Music song");
+        assert_eq!(page.skipped_count, 4);
+        assert_eq!(page.continuation.as_deref(), Some("next"));
+        for header in [
+            serde_json::json!({"metadata": {"playlistMetadataRenderer": {"title": "Metadata"}}}),
+            serde_json::json!({"microformat": {"microformatDataRenderer": {"title": "Metadata"}}}),
+            serde_json::json!({"header": {"pageHeaderViewModel": {"title": {"dynamicTextViewModel": {"text": {"content": "Metadata"}}}}}}),
+        ] {
+            assert_eq!(
+                parse_innertube_playlist_page(&serde_json::to_vec(&header).unwrap())
+                    .unwrap()
+                    .title,
+                "Metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn playlist_import_youtube_pagination_caps_deduplicates_and_stops() {
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let mut updates = Vec::new();
+        let result = import_innertube_playlist_pages(&cancel, |token| {
+            assert_eq!(token, if calls == 0 { None } else { Some("next") });
+            let start = calls * 299;
+            calls += 1;
+            Ok(serde_json::to_vec(&serde_json::json!({"contents": (start..start + 300).map(playlist_video).collect::<Vec<_>>(),
+                "continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "next"}}}})).unwrap())
+        }, Some(&mut |found, skipped| updates.push((found, skipped)))).unwrap();
+        assert_eq!(result.tracks.len(), 500);
+        assert_eq!(result.tracks[300].id, "00000000300");
+        assert_eq!(calls, 2);
+        assert_eq!(updates, vec![(300, 0), (500, 0)]);
+        calls = 0;
+        let result = import_innertube_playlist_pages(&cancel, |_| {
+            calls += 1;
+            Ok(serde_json::to_vec(&serde_json::json!({"contents": [playlist_video(1)],
+                "continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "repeat"}}}})).unwrap())
+        }, None).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result.tracks.len(), 1);
+        calls = 0;
+        import_innertube_playlist_pages(&cancel, |_| {
+            calls += 1;
+            Ok(serde_json::to_vec(&serde_json::json!({"contents": [playlist_video(calls)],
+                "continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": calls.to_string()}}}})).unwrap())
+        }, None).unwrap();
+        assert_eq!(calls, 100);
+    }
+
+    #[test]
+    fn playlist_import_youtube_errors_and_cancellation() {
+        for bytes in [
+            br#"{"alerts":[{"alertRenderer":{"type":"ERROR","text":{"simpleText":"Private"}}}]}"#
+                .as_slice(),
+            br#"{"errorMessage":"Unavailable"}"#,
+            br#"{"error":{"code":404}}"#,
+            b"invalid",
+        ] {
+            assert!(parse_innertube_playlist_page(bytes).is_err());
+        }
+        let cancel = AtomicBool::new(false);
+        assert!(
+            import_innertube_playlist_pages(&cancel, |_| Ok(b"{}".to_vec()), None)
+                .unwrap_err()
+                .contains("empty")
+        );
+        cancel.store(true, Ordering::SeqCst);
+        assert!(
+            import_innertube_playlist_pages(&cancel, |_| panic!("cancelled fetch"), None).is_err()
+        );
+        cancel.store(false, Ordering::SeqCst);
+        assert!(import_innertube_playlist_pages(
+            &cancel,
+            |_| {
+                cancel.store(true, Ordering::SeqCst);
+                Ok(b"{}".to_vec())
+            },
+            None
+        )
+        .is_err());
+    }
+
+    fn soundcloud_set_track(id: u64) -> Value {
+        serde_json::json!({"kind": "track", "id": id, "title": format!("Track {id}"),
+            "permalink_url": format!("https://soundcloud.com/user/track-{id}"), "streamable": true,
+            "duration": 123000, "user": {"username": "Artist"}})
+    }
+
+    #[test]
+    fn short_link_single_track_response_imports_one_track() {
+        let cancel = AtomicBool::new(false);
+        let destination =
+            resolve_soundcloud_set_link_with("https://on.soundcloud.com/token", &cancel, |url| {
+                assert_eq!(url, "https://on.soundcloud.com/token");
+                Ok("https://soundcloud.com/user/track-42".into())
+            })
+            .unwrap();
+        assert_eq!(destination, "https://soundcloud.com/user/track-42");
+        let result = soundcloud_single_track_import(soundcloud_set_track(42), &cancel).unwrap();
+        assert_eq!(result.title, "Track 42");
+        assert_eq!(result.tracks.len(), 1);
+        assert_eq!(result.tracks[0].url, "https://soundcloud.com/user/track-42");
+        cancel.store(true, Ordering::SeqCst);
+        assert!(soundcloud_single_track_import(soundcloud_set_track(42), &cancel).is_err());
+        assert!(resolve_soundcloud_set_link(
+            "https://soundcloud.com/user/track-42",
+            &AtomicBool::new(false)
+        )
+        .is_ok());
+        assert!(resolve_playlist_url("https://example.test/list", &cancel).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generic_playlist_fallback_enforces_track_cap() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "index=0; while [ $index -lt 510 ]; do printf '{\"id\":\"%s\",\"title\":\"Track\",\"webpage_url\":\"https://youtube.com/watch?v=%s\"}\\n' \"$index\" \"$index\"; index=$((index+1)); done"])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (_, tracks) =
+            resolve_playlist_command(command, "youtube", &AtomicBool::new(false)).unwrap();
+        assert_eq!(tracks.len(), MAX_PLAYLIST_IMPORT_TRACKS);
+        assert_eq!(tracks.last().unwrap().id, "499");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generic_playlist_cancel_interrupts_blocked_stdout() {
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", "trap '' TERM; sleep 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                resolve_playlist_command(command, "youtube", &cancel)
+            });
+            thread::sleep(Duration::from_millis(100));
+            let start = Instant::now();
+            cancel.store(true, Ordering::SeqCst);
+            assert!(worker.join().unwrap().unwrap_err().contains("cancelled"));
+            assert!(start.elapsed() < Duration::from_secs(3));
+        });
+    }
+
+    #[test]
+    fn playlist_import_soundcloud_hydration_order_skips_and_progress() {
+        let mut blocked = soundcloud_set_track(4);
+        blocked["policy"] = "BLOCK".into();
+        let mut unstreamable = soundcloud_set_track(5);
+        unstreamable["streamable"] = false.into();
+        let bytes = serde_json::to_vec(&serde_json::json!({"kind": "playlist", "title": "SC Mix", "tracks": [
+            soundcloud_set_track(1), {"id": 2}, soundcloud_set_track(3), blocked, unstreamable, {"id": 6}, {}
+        ]})).unwrap();
+        let set = parse_soundcloud_set_json(&bytes).unwrap();
+        let mut updates = Vec::new();
+        let result = hydrate_soundcloud_set(
+            set,
+            &AtomicBool::new(false),
+            |ids| {
+                assert_eq!(ids, &[2, 6]);
+                Ok(serde_json::to_vec(&vec![soundcloud_set_track(2)]).unwrap())
+            },
+            Some(&mut |found, skipped| updates.push((found, skipped))),
+        )
+        .unwrap();
+        assert_eq!(result.title, "SC Mix");
+        assert_eq!(
+            result
+                .tracks
+                .iter()
+                .map(|track| track.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "2", "3"]
+        );
+        assert_eq!(result.tracks[0].duration, 123);
+        assert_eq!(result.tracks[0].artist, "Artist");
+        assert_eq!(result.skipped_count, 4);
+        assert_eq!(updates, vec![(3, 4)]);
+    }
+
+    #[test]
+    fn playlist_import_soundcloud_cap_batches_invalid_private_and_cancel() {
+        let bytes = serde_json::to_vec(
+            &serde_json::json!({"kind": "playlist", "title": "Big", "tracks":
+            (0..600).map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>() }),
+        )
+        .unwrap();
+        let set = parse_soundcloud_set_json(&bytes).unwrap();
+        assert_eq!(set["tracks"].as_array().unwrap().len(), 500);
+        let mut calls = 0;
+        let cancel = AtomicBool::new(false);
+        let result = hydrate_soundcloud_set(
+            set,
+            &cancel,
+            |ids| {
+                assert_eq!(ids.len(), 50);
+                calls += 1;
+                Ok(serde_json::to_vec(
+                    &ids.iter()
+                        .rev()
+                        .copied()
+                        .map(soundcloud_set_track)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap())
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls, 10);
+        assert_eq!(result.tracks.len(), 500);
+        assert_eq!(result.tracks[499].id, "499");
+        for bytes in [
+            b"{}".as_slice(),
+            br#"{"kind":"track","title":"Single","tracks":[]}"#,
+            br#"{"errors":[{"error_message":"404 - Not Found"}]}"#,
+            b"invalid",
+        ] {
+            assert!(parse_soundcloud_set_json(bytes).is_err());
+        }
+        let empty =
+            parse_soundcloud_set_json(br#"{"kind":"playlist","title":"Private","tracks":[]}"#)
+                .unwrap();
+        assert!(hydrate_soundcloud_set(empty, &cancel, |_| panic!("no tracks"), None).is_err());
+        let set = parse_soundcloud_set_json(&bytes).unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        assert!(hydrate_soundcloud_set(set, &cancel, |_| panic!("cancelled fetch"), None).is_err());
+        assert!(
+            resolve_soundcloud_set_link("https://evil.test/set", &AtomicBool::new(false)).is_err()
+        );
+        assert!(resolve_soundcloud_set_link(
+            "https://soundcloud.com/user/track",
+            &AtomicBool::new(false)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn playlist_import_parsers_fit_small_worker_stack() {
+        let mut nested =
+            serde_json::json!({"contents": (0..500).map(playlist_video).collect::<Vec<_>>()});
+        for _ in 0..18 {
+            nested = serde_json::json!({"contents": [nested]});
+        }
+        let youtube = serde_json::to_vec(&nested).unwrap();
+        let soundcloud = serde_json::to_vec(&serde_json::json!({"kind": "playlist", "title": "Set", "tracks": (0..500).map(soundcloud_set_track).collect::<Vec<_>>()})).unwrap();
+        thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                assert_eq!(
+                    parse_innertube_playlist_page(&youtube)
+                        .unwrap()
+                        .tracks
+                        .len(),
+                    500
+                );
+                assert_eq!(
+                    hydrate_soundcloud_set(
+                        parse_soundcloud_set_json(&soundcloud).unwrap(),
+                        &AtomicBool::new(false),
+                        |_| panic!("full tracks"),
+                        None
+                    )
+                    .unwrap()
+                    .tracks
+                    .len(),
+                    500
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -3886,12 +4741,18 @@ mod tests {
         let path = dir.join("sc_client_id");
         assert_eq!(load_soundcloud_client_id_from(&path), None);
         save_soundcloud_client_id_to(&path, "Abc12345");
-        assert_eq!(load_soundcloud_client_id_from(&path), Some("Abc12345".into()));
+        assert_eq!(
+            load_soundcloud_client_id_from(&path),
+            Some("Abc12345".into())
+        );
         let long = "Z".repeat(64);
         save_soundcloud_client_id_to(&path, &long);
         assert_eq!(load_soundcloud_client_id_from(&path), Some(long));
         std::fs::write(&path, "  Abc12345\n").unwrap();
-        assert_eq!(load_soundcloud_client_id_from(&path), Some("Abc12345".into()));
+        assert_eq!(
+            load_soundcloud_client_id_from(&path),
+            Some("Abc12345".into())
+        );
         for bad in ["", "1234567", "abc_defg", "12345678é", &"x".repeat(65)] {
             std::fs::write(&path, bad).unwrap();
             assert_eq!(load_soundcloud_client_id_from(&path), None);
@@ -4247,7 +5108,9 @@ mod tests {
         assert!(resolve_stream_cancellable(" ", &pid).is_err());
         assert!(try_resolve_fast_only(" ", None).is_none());
         assert!(try_resolve_fast_only("https://example.com/audio.mp3", None).is_none());
-        assert!(try_resolve_fast_only("https://youtu.be/dQw4w9WgXcQ", Some((&generation, 1))).is_none());
+        assert!(
+            try_resolve_fast_only("https://youtu.be/dQw4w9WgXcQ", Some((&generation, 1))).is_none()
+        );
         assert!(try_resolve_soundcloud_direct(
             "https://soundcloud.com/artist/track",
             Some((&generation, 1))
@@ -4258,38 +5121,110 @@ mod tests {
 
     #[test]
     fn infers_container_fmt_and_skips_manifests() {
-        assert_eq!(infer_container_fmt("audio/webm; codecs=\"opus\"", "https://x/a"), Some("matroska".into()));
-        assert_eq!(infer_container_fmt("webm", "https://x/a"), Some("matroska".into()));
-        assert_eq!(infer_container_fmt("mkv", "https://x/a"), Some("matroska".into()));
-        assert_eq!(infer_container_fmt("matroska", "https://x/a"), Some("matroska".into()));
+        assert_eq!(
+            infer_container_fmt("audio/webm; codecs=\"opus\"", "https://x/a"),
+            Some("matroska".into())
+        );
+        assert_eq!(
+            infer_container_fmt("webm", "https://x/a"),
+            Some("matroska".into())
+        );
+        assert_eq!(
+            infer_container_fmt("mkv", "https://x/a"),
+            Some("matroska".into())
+        );
+        assert_eq!(
+            infer_container_fmt("matroska", "https://x/a"),
+            Some("matroska".into())
+        );
         for itag in ["251", "250", "249"] {
-            assert_eq!(infer_container_fmt("", &format!("https://gv.test/videoplayback?itag={itag}&x=1")), Some("matroska".into()));
+            assert_eq!(
+                infer_container_fmt(
+                    "",
+                    &format!("https://gv.test/videoplayback?itag={itag}&x=1")
+                ),
+                Some("matroska".into())
+            );
         }
-        assert_eq!(infer_container_fmt("audio/mp4; codecs=\"mp4a.40.2\"", "https://x/a"), Some("mp4".into()));
-        assert_eq!(infer_container_fmt("m4a", "https://x/a"), Some("mp4".into()));
-        assert_eq!(infer_container_fmt("mp4", "https://x/a"), Some("mp4".into()));
+        assert_eq!(
+            infer_container_fmt("audio/mp4; codecs=\"mp4a.40.2\"", "https://x/a"),
+            Some("mp4".into())
+        );
+        assert_eq!(
+            infer_container_fmt("m4a", "https://x/a"),
+            Some("mp4".into())
+        );
+        assert_eq!(
+            infer_container_fmt("mp4", "https://x/a"),
+            Some("mp4".into())
+        );
         for itag in ["140", "139", "141"] {
-            assert_eq!(infer_container_fmt("", &format!("https://gv.test/videoplayback?a=1&itag={itag}")), Some("mp4".into()));
+            assert_eq!(
+                infer_container_fmt(
+                    "",
+                    &format!("https://gv.test/videoplayback?a=1&itag={itag}")
+                ),
+                Some("mp4".into())
+            );
         }
-        assert_eq!(infer_container_fmt("audio/mpeg", "https://x/a"), Some("mp3".into()));
-        assert_eq!(infer_container_fmt("mp3", "https://x/a"), Some("mp3".into()));
-        assert_eq!(infer_container_fmt("", "https://x/song.mp3?token=1"), Some("mp3".into()));
-        assert_eq!(infer_container_fmt("audio/ogg; codecs=opus", "https://x/a"), Some("ogg".into()));
-        assert_eq!(infer_container_fmt("oga", "https://x/a"), Some("ogg".into()));
-        assert_eq!(infer_container_fmt("opus", "https://x/a"), Some("ogg".into()));
-        assert_eq!(infer_container_fmt("application/vnd.apple.mpegurl", "https://x/a"), None);
-        assert_eq!(infer_container_fmt("mp3", "https://x/stream.m3u8?foo=bar"), None);
+        assert_eq!(
+            infer_container_fmt("audio/mpeg", "https://x/a"),
+            Some("mp3".into())
+        );
+        assert_eq!(
+            infer_container_fmt("mp3", "https://x/a"),
+            Some("mp3".into())
+        );
+        assert_eq!(
+            infer_container_fmt("", "https://x/song.mp3?token=1"),
+            Some("mp3".into())
+        );
+        assert_eq!(
+            infer_container_fmt("audio/ogg; codecs=opus", "https://x/a"),
+            Some("ogg".into())
+        );
+        assert_eq!(
+            infer_container_fmt("oga", "https://x/a"),
+            Some("ogg".into())
+        );
+        assert_eq!(
+            infer_container_fmt("opus", "https://x/a"),
+            Some("ogg".into())
+        );
+        assert_eq!(
+            infer_container_fmt("application/vnd.apple.mpegurl", "https://x/a"),
+            None
+        );
+        assert_eq!(
+            infer_container_fmt("mp3", "https://x/stream.m3u8?foo=bar"),
+            None
+        );
         assert_eq!(infer_container_fmt("mp4", "https://x/manifest.mpd"), None);
         assert_eq!(infer_container_fmt("hls", "https://x/a.mp3"), None);
-        assert_eq!(infer_container_fmt("NA", "https://x/videoplayback?itag=999"), None);
+        assert_eq!(
+            infer_container_fmt("NA", "https://x/videoplayback?itag=999"),
+            None
+        );
     }
 
     #[test]
     fn youtube_innertube_clients_has_four_clients_in_order() {
         let clients = youtube_innertube_clients();
         assert_eq!(clients.len(), 4);
-        assert_eq!(clients[0].0.pointer("/client/clientName").and_then(Value::as_str), Some("ANDROID_VR"));
-        assert_eq!(clients[1].0.pointer("/client/clientName").and_then(Value::as_str), Some("IOS"));
+        assert_eq!(
+            clients[0]
+                .0
+                .pointer("/client/clientName")
+                .and_then(Value::as_str),
+            Some("ANDROID_VR")
+        );
+        assert_eq!(
+            clients[1]
+                .0
+                .pointer("/client/clientName")
+                .and_then(Value::as_str),
+            Some("IOS")
+        );
         assert_eq!(clients[2].0["client"]["clientName"], "VISIONOS");
         assert_eq!(clients[2].0["client"]["clientVersion"], "1.02");
         assert_eq!(clients[2].0["client"]["userAgent"], clients[2].1);
@@ -4300,14 +5235,20 @@ mod tests {
     #[test]
     fn alternate_excludes_failed_id_even_with_another_url() {
         let original = Track {
-            title: "Song".into(), artist: "Artist".into(), duration: 188,
-            url: "https://youtu.be/nOpZj9AdAoQ".into(), ..Default::default()
+            title: "Song".into(),
+            artist: "Artist".into(),
+            duration: 188,
+            url: "https://youtu.be/nOpZj9AdAoQ".into(),
+            ..Default::default()
         };
         let mut other = original.clone();
         other.url = "https://www.youtube.com/watch?v=nOpZj9AdAoQ".into();
         assert!(select_alternate(&original, vec![other.clone()]).is_none());
         other.url = "https://youtu.be/abcdefghijk".into();
-        assert_eq!(select_alternate(&original, vec![other.clone()]), Some(other.url.clone()));
+        assert_eq!(
+            select_alternate(&original, vec![other.clone()]),
+            Some(other.url.clone())
+        );
         other.artist = "Other ArtistName".into();
         assert!(select_alternate(&original, vec![other.clone()]).is_none());
         let mut ambiguous = original.clone();
@@ -4323,11 +5264,18 @@ mod tests {
 
     #[test]
     fn vision_player_uses_watch_context_and_content_checks() {
-        let body: Value = serde_json::from_str(&player_body(&youtube_innertube_clients()[2].0, "nOpZj9AdAoQ")).unwrap();
+        let body: Value = serde_json::from_str(&player_body(
+            &youtube_innertube_clients()[2].0,
+            "nOpZj9AdAoQ",
+        ))
+        .unwrap();
         assert_eq!(body["videoId"], "nOpZj9AdAoQ");
         assert_eq!(body["contentCheckOk"], true);
         assert_eq!(body["racyCheckOk"], true);
-        assert_eq!(watch_visitor(r#"cfg({"VISITOR_DATA":"abc%3D","x":1})"#).as_deref(), Some("abc%3D"));
+        assert_eq!(
+            watch_visitor(r#"cfg({"VISITOR_DATA":"abc%3D","x":1})"#).as_deref(),
+            Some("abc%3D")
+        );
         assert!(watch_visitor(r#"{"VISITOR_DATA":"a\nb"}"#).is_none());
         assert!(watch_visitor("").is_none());
     }
@@ -4336,9 +5284,17 @@ mod tests {
     fn ytdlp_resolve_args_adds_extractor_args_for_youtube_only() {
         let yt = build_ytdlp_resolve_args("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
         assert!(yt.contains(&"--no-cache-dir"));
-        let idx = yt.iter().position(|a| *a == "--extractor-args").expect("missing --extractor-args");
-        assert_eq!(yt.get(idx + 1), Some(&"youtube:player_client=visionos,default"));
-        assert!(yt.contains(&"%(is_live)s\t%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s"));
+        let idx = yt
+            .iter()
+            .position(|a| *a == "--extractor-args")
+            .expect("missing --extractor-args");
+        assert_eq!(
+            yt.get(idx + 1),
+            Some(&"youtube:player_client=visionos,default")
+        );
+        assert!(yt.contains(
+            &"%(is_live)s\t%(duration)s\t%(http_headers)j\t%(referer)s\t%(ext)s\t%(url)s"
+        ));
 
         let sc = build_ytdlp_resolve_args("https://soundcloud.com/artist/track");
         assert!(!sc.contains(&"--extractor-args"));
@@ -4359,18 +5315,22 @@ mod tests {
         assert_eq!(stream.referer.as_deref(), Some("https://www.youtube.com/"));
         assert_eq!(stream.container_fmt.as_deref(), Some("matroska"));
 
-        let hls = parse_ytdlp_print_line(
-            "90\tNA\tNA\tm3u8\thttps://stream.test/index.m3u8",
-        )
-        .unwrap();
+        let hls =
+            parse_ytdlp_print_line("90\tNA\tNA\tm3u8\thttps://stream.test/index.m3u8").unwrap();
         assert_eq!(hls.container_fmt, None);
     }
 
     #[test]
     fn detects_soundcloud_track_urls() {
-        assert!(is_soundcloud_track_url("https://soundcloud.com/artist/my-track"));
-        assert!(is_soundcloud_track_url("https://www.soundcloud.com/artist/track?in=artist/sets/foo"));
-        assert!(is_soundcloud_track_url("https://m.soundcloud.com/artist/track/"));
+        assert!(is_soundcloud_track_url(
+            "https://soundcloud.com/artist/my-track"
+        ));
+        assert!(is_soundcloud_track_url(
+            "https://www.soundcloud.com/artist/track?in=artist/sets/foo"
+        ));
+        assert!(is_soundcloud_track_url(
+            "https://m.soundcloud.com/artist/track/"
+        ));
         for rejected in [
             "https://soundcloud.com/artist/sets/playlist",
             "https://soundcloud.com/artist/sets",
@@ -4395,7 +5355,10 @@ mod tests {
             {"url":"https://sc.test/sample", "snipped":true, "format":{"protocol":"progressive"}},
             {"url":"https://sc.test/full", "format":{"protocol":"hls"}}
         ]}});
-        assert_eq!(select_soundcloud_transcoding(&track).unwrap().0, "https://sc.test/full");
+        assert_eq!(
+            select_soundcloud_transcoding(&track).unwrap().0,
+            "https://sc.test/full"
+        );
     }
 
     #[test]
@@ -4489,7 +5452,10 @@ mod tests {
             parse_soundcloud_stream_url_json(br#"{"url":"https://cf-media.sndcdn.com/track.mp3"}"#),
             Some("https://cf-media.sndcdn.com/track.mp3".into())
         );
-        assert_eq!(parse_soundcloud_stream_url_json(br#"{"url":"ftp://bad"}"#), None);
+        assert_eq!(
+            parse_soundcloud_stream_url_json(br#"{"url":"ftp://bad"}"#),
+            None
+        );
         assert_eq!(parse_soundcloud_stream_url_json(br#"{}"#), None);
     }
 
@@ -4611,7 +5577,11 @@ mod tests {
             "scsearch20:ambient"
         );
         assert_eq!(
-            build_search_target("https://www.youtube.com/watch?v=FvTaY10w2dQ", SourceMode::YouTube, 20),
+            build_search_target(
+                "https://www.youtube.com/watch?v=FvTaY10w2dQ",
+                SourceMode::YouTube,
+                20
+            ),
             "https://www.youtube.com/watch?v=FvTaY10w2dQ"
         );
 
@@ -4970,7 +5940,10 @@ mod tests {
         let err_thread = thread::spawn(move || {
             crate::audio_ffmpeg::read_capped_and_drain(stderr, STDERR_CAP).unwrap()
         });
-        let lines: Vec<_> = BufReader::new(stdout).lines().map_while(Result::ok).collect();
+        let lines: Vec<_> = BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .collect();
         let err_bytes = err_thread.join().unwrap();
         let status = child.wait().unwrap();
         assert!(status.success());
@@ -5211,9 +6184,24 @@ mod tests {
     #[test]
     fn page_cache_keys_distinguish_source_query_and_page_range() {
         let mut cache = PageLruCache::new(4);
-        let k_yt_p1 = (SourceMode::YouTube, normalize_cache_query("  Lofi  Beats "), 1, 20);
-        let k_yt_p2 = (SourceMode::YouTube, normalize_cache_query("lofi beats"), 21, 40);
-        let k_sc_p1 = (SourceMode::SoundCloud, normalize_cache_query("lofi beats"), 1, 20);
+        let k_yt_p1 = (
+            SourceMode::YouTube,
+            normalize_cache_query("  Lofi  Beats "),
+            1,
+            20,
+        );
+        let k_yt_p2 = (
+            SourceMode::YouTube,
+            normalize_cache_query("lofi beats"),
+            21,
+            40,
+        );
+        let k_sc_p1 = (
+            SourceMode::SoundCloud,
+            normalize_cache_query("lofi beats"),
+            1,
+            20,
+        );
 
         cache.insert(
             k_yt_p1.clone(),
@@ -5311,7 +6299,12 @@ mod tests {
             Some("https://soundcloud.com/search/sounds?q=My%20Artist")
         );
         assert_eq!(
-            artist_browser_url("Local Art", Some("x"), Some("https://example.com"), SourceMode::Local),
+            artist_browser_url(
+                "Local Art",
+                Some("x"),
+                Some("https://example.com"),
+                SourceMode::Local
+            ),
             None
         );
     }
@@ -5416,8 +6409,14 @@ mod tests {
         assert_eq!(tracks[0].title, "Lockup Rich");
         assert_eq!(tracks[0].artist, "otuka");
         assert_eq!(tracks[0].duration, 222);
-        assert_eq!(tracks[0].art_url, "https://i.ytimg.com/vi/lkVid111111/hq.jpg");
-        assert_eq!(tracks[0].channel_id.as_deref(), Some("UCOsWiNp00nogLqQ0x0mwdhg"));
+        assert_eq!(
+            tracks[0].art_url,
+            "https://i.ytimg.com/vi/lkVid111111/hq.jpg"
+        );
+        assert_eq!(
+            tracks[0].channel_id.as_deref(),
+            Some("UCOsWiNp00nogLqQ0x0mwdhg")
+        );
         assert_eq!(
             tracks[0].channel_url.as_deref(),
             Some("https://www.youtube.com/channel/UCOsWiNp00nogLqQ0x0mwdhg")
@@ -5457,7 +6456,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("VISIONOS returned no direct audio for {id}"));
             assert_eq!(stream.client_idx, Some(2));
             assert!(stream.url.starts_with("https://"));
-            eprintln!("{id} VISIONOS {:?} {:?}s", stream.container_fmt, stream.duration_secs);
+            eprintln!(
+                "{id} VISIONOS {:?} {:?}s",
+                stream.container_fmt, stream.duration_secs
+            );
         }
     }
 
@@ -5475,7 +6477,10 @@ mod tests {
             mgr.search(query, source, cb.clone());
             let mut p1 = Vec::new();
             let p1_has_more = loop {
-                match rx.recv_timeout(std::time::Duration::from_secs(20)).expect("p1 timeout") {
+                match rx
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .expect("p1 timeout")
+                {
                     SearchEvent::Tracks { tracks, .. } => p1.extend(tracks),
                     SearchEvent::Finished { has_more, .. } => break has_more,
                     SearchEvent::Failed { error, .. } => panic!("{source:?} p1 failed: {error}"),
@@ -5487,7 +6492,10 @@ mod tests {
             mgr.load_more(cb);
             let mut p2 = Vec::new();
             loop {
-                match rx.recv_timeout(std::time::Duration::from_secs(20)).expect("p2 timeout") {
+                match rx
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .expect("p2 timeout")
+                {
                     SearchEvent::Tracks { tracks, .. } => p2.extend(tracks),
                     SearchEvent::Finished { .. } => break,
                     SearchEvent::Failed { error, .. } => panic!("{source:?} p2 failed: {error}"),
@@ -5501,7 +6509,10 @@ mod tests {
                 p2.len(),
                 unique_p2.len()
             );
-            assert!(!unique_p2.is_empty(), "{source:?} p2 returned 0 distinct tracks");
+            assert!(
+                !unique_p2.is_empty(),
+                "{source:?} p2 returned 0 distinct tracks"
+            );
         };
 
         run_pages(SourceMode::YouTube, "lofi hip hop");
@@ -5511,14 +6522,22 @@ mod tests {
             "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
         )
         .expect("live spotify playlist");
-        println!("Desktop Spotify playlist: '{}' {} tracks", sp.name, sp.tracks.len());
+        println!(
+            "Desktop Spotify playlist: '{}' {} tracks",
+            sp.name,
+            sp.tracks.len()
+        );
         assert!(!sp.tracks.is_empty());
 
         let alb = crate::spotify_port::fetch_spotify_playlist(
             "https://open.spotify.com/album/4LH4d3cOWNNsVw41Gqt2kv",
         )
         .expect("live spotify album");
-        println!("Desktop Spotify album: '{}' {} tracks", alb.name, alb.tracks.len());
+        println!(
+            "Desktop Spotify album: '{}' {} tracks",
+            alb.name,
+            alb.tracks.len()
+        );
         assert!(!alb.tracks.is_empty());
 
         let raw_links = "# sample\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\nhttps://soundcloud.com/daftpunkofficialmusic/around-the-world\n";
@@ -5527,7 +6546,11 @@ mod tests {
             other => panic!("expected UrlList, got {other:?}"),
         };
         let (resolved, notices) = resolve_track_urls(&urls);
-        println!("Desktop URL-per-line import: resolved={} notices={:?}", resolved.len(), notices);
+        println!(
+            "Desktop URL-per-line import: resolved={} notices={:?}",
+            resolved.len(),
+            notices
+        );
         assert_eq!(resolved.len(), 2);
     }
 }

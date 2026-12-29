@@ -52,6 +52,13 @@ import com.flyster67.flyplayer.data.PlaylistSortMode
 import com.flyster67.flyplayer.data.ShareCode
 import com.flyster67.flyplayer.data.ImportText
 import com.flyster67.flyplayer.data.Online
+import com.flyster67.flyplayer.data.ResolutionJob
+import com.flyster67.flyplayer.data.OfflineRegistry
+import com.flyster67.flyplayer.data.OfflineDownloadManager
+import com.flyster67.flyplayer.data.OfflineDownloadState
+import com.flyster67.flyplayer.data.PlaylistOfflineStats
+import com.flyster67.flyplayer.data.trackKey
+import com.flyster67.flyplayer.data.isDownloadable
 import com.flyster67.flyplayer.data.OnlineSource
 import com.flyster67.flyplayer.data.SpotifyPort
 import com.flyster67.flyplayer.data.Track
@@ -282,6 +289,44 @@ class PortSummary(val summary: String, val note: String, val failed: List<String
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private val store = LibraryStore(app.filesDir)
+    private val offlineStore = OfflineRegistry.initialize(app.filesDir)
+    private val offlineDownloads = OfflineDownloadManager(offlineStore, viewModelScope)
+    var offlineCacheBytes by mutableLongStateOf(0L)
+        private set
+    var offlineTrackCount by mutableIntStateOf(0)
+        private set
+    var offlineDownloadState by mutableStateOf(OfflineDownloadState())
+        private set
+    private var offlineRevision by mutableLongStateOf(0L)
+    private var offlineLoaded by mutableStateOf(false)
+
+    fun playlistOfflineStats(playlist: Playlist): PlaylistOfflineStats {
+        offlineRevision
+        if (!offlineLoaded) return PlaylistOfflineStats(playlist.tracks.count { it.isDownloadable() }, 0)
+        return offlineStore.playlistOfflineStats(playlist)
+    }
+
+    fun downloadPlaylistOffline(playlistId: String) {
+        playlists.firstOrNull { it.id == playlistId }?.let(offlineDownloads::download)
+    }
+
+    fun cancelOfflineDownload() = offlineDownloads.cancel()
+
+    fun removePlaylistOffline(playlistId: String) = editOfflineCache { offlineStore.removePlaylist(playlistId) }
+
+    fun clearOfflineCache() = editOfflineCache { offlineStore.clearAll() }
+
+    private fun editOfflineCache(edit: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                offlineDownloads.editCache(edit)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                setStatus(failure.message ?: "Unable to update offline cache")
+            }
+        }
+    }
     private val sessionStore = SessionStore(File(app.filesDir, "session.json"))
     private val uiSettingsStore = UiSettingsStore(File(app.filesDir, "ui_settings.json"))
     var uiSettings by mutableStateOf(uiSettingsStore.load())
@@ -495,6 +540,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var portSummary by mutableStateOf<PortSummary?>(null)
     private var portCancel: AtomicBoolean? = null
+    private var playlistResolution: ResolutionJob? = null
 
     var controller by mutableStateOf<MediaController?>(null)
         private set
@@ -594,6 +640,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch {
+            offlineStore.revision.collect { revision ->
+                val (bytes, count) = withContext(Dispatchers.IO) {
+                    offlineStore.totalCacheBytes() to offlineStore.cachedTrackCount()
+                }
+                offlineCacheBytes = bytes
+                offlineTrackCount = count
+                offlineLoaded = true
+                offlineRevision = revision
+            }
+        }
+        viewModelScope.launch {
+            offlineDownloads.state.collect { offlineDownloadState = it }
+        }
         viewModelScope.launch {
             PlaybackService.sleepState.collect { next ->
                 if (sleep.expirations != next.expirations) {
@@ -927,8 +987,27 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun savePlaylists(next: List<Playlist>): Boolean {
         val snapshot = next.map { it.copy(tracks = originalTracks(it.tracks)) }
         if (!commit("playlists") { store.savePlaylists(snapshot) }) return false
+        val removed = playlists.mapNotNull { previous ->
+            val current = next.firstOrNull { it.id == previous.id }
+            val keys = current?.tracks?.map(::trackKey)?.toSet().orEmpty()
+            val removedKeys = previous.tracks.map(::trackKey).toSet() - keys
+            if (current == null || removedKeys.isNotEmpty()) Triple(previous.id, current == null, removedKeys) else null
+        }
         playlists.clear()
         playlists.addAll(next)
+        if (removed.isNotEmpty()) {
+            try {
+                offlineDownloads.editCache {
+                    removed.forEach { (id, deleted, keys) ->
+                        if (deleted) offlineStore.removePlaylist(id)
+                        else keys.forEach { offlineStore.prunePlaylistTrack(id, it) }
+                    }
+                }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                setStatus(failure.message ?: "Unable to update offline cache")
+            }
+        }
         return true
     }
 
@@ -1007,13 +1086,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Speculative fast-only pre-resolve for tapped/selected rows; never touches recents. */
     fun prewarmTrack(track: Track) {
-        if (track.isLocal || track.url.isBlank()) return
+        if (track.isLocal || track.url.isBlank() || OfflineRegistry.lookupLocalFile(trackKey(track)) != null) return
         scheduleSpeculativePrewarm(listOf(track))
     }
 
     private fun scheduleSpeculativePrewarm(tracks: List<Track>) {
         cancelSpeculativePrewarm()
-        val urls = selectSpeculativePrewarmUrls(tracks)
+        val urls = selectSpeculativePrewarmUrls(tracks).filter { OfflineRegistry.lookupLocalFile(it) == null }
         if (urls.isEmpty()) return
         val generation = speculativeGeneration.get()
         speculativeJob = viewModelScope.launch {
@@ -1024,7 +1103,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     currentGeneration = speculativeGeneration::get,
                     isActive = { isActive },
                     prewarmOne = { url ->
-                        Online.prewarmFastOnly(url) { isActive && speculativeGeneration.get() == generation }
+                        if (OfflineRegistry.lookupLocalFile(url) == null) {
+                            Online.prewarmFastOnly(url) { isActive && speculativeGeneration.get() == generation }
+                        } else false
                     },
                 )
             }
@@ -1672,13 +1753,51 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 is ImportText.Spotify -> {
                     portSpotify(kind.input)
                 }
+                is ImportText.YouTubePlaylist, is ImportText.SoundCloudSet -> importOnlinePlaylist(kind)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IllegalArgumentException) {
             e.message ?: "Invalid input"
         } catch (e: Exception) {
             e.message ?: "Import failed"
         } finally {
             portProgress = null
+        }
+    }
+
+    private suspend fun importOnlinePlaylist(kind: ImportText): String {
+        val cancel = AtomicBoolean(false)
+        val resolution = ResolutionJob()
+        portCancel = cancel
+        playlistResolution = resolution
+        portProgress = if (kind is ImportText.YouTubePlaylist) "Importing YouTube playlist..." else "Importing SoundCloud set..."
+        val main = ContextCompat.getMainExecutor(getApplication())
+        try {
+            val result = withContext(Dispatchers.IO) {
+                resolution.run {
+                    val progress: (Int) -> Unit = { count ->
+                        main.execute {
+                            if (portCancel === cancel && !cancel.get()) portProgress = "Fetching tracks ($count found)..."
+                        }
+                    }
+                    when (kind) {
+                        is ImportText.YouTubePlaylist -> Online.importYouTubePlaylist(kind.playlistId, cancel::get, progress)
+                        is ImportText.SoundCloudSet -> Online.importSoundCloudSet(kind.url, cancel::get, progress)
+                        else -> error("Unsupported playlist")
+                    }
+                }
+            }
+            if (cancel.get()) throw CancellationException("Playlist import cancelled")
+            importPlaylist(result.title, applyLocalMetadata(result.tracks)) ?: return "Could not save playlist."
+            val message = "Imported ${result.tracks.size} tracks" +
+                if (result.skippedCount > 0) " (${result.skippedCount} unavailable skipped)" else ""
+            setStatus(message)
+            return message
+        } finally {
+            if (portCancel === cancel) portCancel = null
+            if (playlistResolution === resolution) playlistResolution = null
+            resolution.cancel()
         }
     }
 
@@ -1782,6 +1901,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelPort() {
         portCancel?.set(true)
+        playlistResolution?.cancel()
     }
 
     fun updateSearchSuggestions(query: String, onlineSource: OnlineSource?) {
@@ -1894,6 +2014,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        offlineDownloads.cancel()
         persistSession()
         jamClient.leave()
         jamRole = JamRole.Idle

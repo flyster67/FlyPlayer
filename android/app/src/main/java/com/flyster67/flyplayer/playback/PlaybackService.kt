@@ -35,6 +35,7 @@ import com.flyster67.flyplayer.ui.SleepTimerOption
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import com.flyster67.flyplayer.data.Online
+import com.flyster67.flyplayer.data.OfflineRegistry
 import com.flyster67.flyplayer.data.YouTubeRequests
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -53,6 +54,7 @@ class PlaybackService : MediaSessionService() {
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
+    private var eqAudioSessionId: Int? = null
     private var eqConfig = EqConfig()
     private lateinit var lightSleep: LightSleepController
     private val idleHandler = Handler(Looper.getMainLooper())
@@ -68,6 +70,7 @@ class PlaybackService : MediaSessionService() {
     @OptIn(UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
+        OfflineRegistry.initialize(filesDir)
         Online.initCacheDir(cacheDir)
         loudnessEnabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_LOUDNESS_NORM, false)
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -79,8 +82,14 @@ class PlaybackService : MediaSessionService() {
         val defaultSources = DefaultMediaSourceFactory(this)
         // YouTube/SoundCloud items carry the page URL; the stream is looked up only when the song is about to play.
         val sources = object : MediaSource.Factory by defaultSources {
-            override fun createMediaSource(mediaItem: MediaItem): MediaSource =
-                if (Online.needsResolving(mediaItem.localConfiguration?.uri)) {
+            override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+                val uri = mediaItem.localConfiguration?.uri
+                val localFile = uri?.let { OfflineRegistry.lookupLocalFile(it.toString()) }
+                if (localFile != null) {
+                    val localItem = mediaItem.buildUpon().setUri(Uri.fromFile(localFile)).setMimeType(null).build()
+                    return defaultSources.createMediaSource(localItem)
+                }
+                return if (Online.needsResolving(uri)) {
                     ResolvingMediaSource(mediaItem) { stream ->
                         // Keep headers with this child through cache expiry, eviction and concurrent lookups.
                         val http = ResolvingDataSource.Factory(
@@ -92,6 +101,7 @@ class PlaybackService : MediaSessionService() {
                 } else {
                     defaultSources.createMediaSource(mediaItem)
                 }
+            }
         }
         val player = ExoPlayer.Builder(this)
             .setLoadControl(buildLoadControl())
@@ -159,17 +169,22 @@ class PlaybackService : MediaSessionService() {
         equalizer = null
         try { bassBoost?.release() } catch (_: Throwable) { }
         bassBoost = null
+        eqAudioSessionId = null
     }
 
     @OptIn(UnstableApi::class)
     private fun applyEqEffects() {
-        releaseEqEffects()
         val sessionId = currentAudioSessionId
-        if (lightSleep.isSleeping || sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
+        if (lightSleep.isSleeping || sessionId <= 0 ||
+            (!eqConfig.needsEqualizerEffect() && !eqConfig.needsBassBoostEffect())) {
+            releaseEqEffects()
+            return
+        }
+        if (eqAudioSessionId != sessionId) releaseEqEffects()
+        eqAudioSessionId = sessionId
         if (eqConfig.needsEqualizerEffect()) {
             try {
-                val effect = Equalizer(0, sessionId)
-                equalizer = effect
+                val effect = equalizer ?: Equalizer(0, sessionId).also { equalizer = it }
                 val frequencies = IntArray(effect.numberOfBands.toInt()) { effect.getCenterFreq(it.toShort()) / 1000 }
                 val range = effect.bandLevelRange
                 eqConfig.mapToDeviceBands(frequencies, range[0], range[1]).forEachIndexed { index, level ->
@@ -180,17 +195,20 @@ class PlaybackService : MediaSessionService() {
                 try { equalizer?.release() } catch (_: Throwable) { }
                 equalizer = null
             }
+        } else {
+            try { equalizer?.enabled = false } catch (_: Throwable) { }
         }
         if (eqConfig.needsBassBoostEffect()) {
             try {
-                val effect = BassBoost(0, sessionId)
-                bassBoost = effect
+                val effect = bassBoost ?: BassBoost(0, sessionId).also { bassBoost = it }
                 effect.setStrength((eqConfig.bassBoostAmount * 10).coerceIn(0, 1000).toShort())
                 effect.enabled = true
             } catch (_: Throwable) {
                 try { bassBoost?.release() } catch (_: Throwable) { }
                 bassBoost = null
             }
+        } else {
+            try { bassBoost?.enabled = false } catch (_: Throwable) { }
         }
     }
 
@@ -315,7 +333,7 @@ class PlaybackService : MediaSessionService() {
         if (!Online.needsResolving(nextUri)) return
         val pageUrl = nextUri.toString()
         prewarmExecutor.execute {
-            if (prewarmGeneration.get() == generation) {
+            if (prewarmGeneration.get() == generation && OfflineRegistry.lookupLocalFile(pageUrl) == null) {
                 Online.prewarm(pageUrl) { prewarmGeneration.get() == generation }
             }
         }

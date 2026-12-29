@@ -198,6 +198,7 @@ pub struct AppConfig {
     pub ui_density: UiDensity,
     pub start_on_home: bool,
     pub launch_on_startup: bool,
+    pub minimize_to_tray: bool,
     pub display_name: String,
     pub frosted_grain: f32,
     pub startup_prefetch_count: usize,
@@ -237,6 +238,7 @@ impl Default for AppConfig {
             ui_density: UiDensity::default(),
             start_on_home: true,
             launch_on_startup: false,
+            minimize_to_tray: false,
             display_name: String::new(),
             frosted_grain: 0.04,
             startup_prefetch_count: 3,
@@ -332,6 +334,8 @@ impl AppConfig {
              font_scale = {}\n\
              ui_density = {}\n\
              start_on_home = {}\n\
+             # Hide to the system tray (opt-in)\n\
+             minimize_to_tray = {}\n\
              # Launch FlyPlayer automatically on login\n\
              launch_on_startup = {}\n\
              # Home greeting name (empty = OS username)\n\
@@ -380,6 +384,7 @@ impl AppConfig {
             config.font_scale.as_str(),
             config.ui_density.as_str(),
             config.start_on_home,
+            config.minimize_to_tray,
             config.launch_on_startup,
             config.display_name,
             config.tiktok_dir,
@@ -717,6 +722,7 @@ fn parse_config(bytes: &[u8]) -> io::Result<AppConfig> {
                     config.start_on_home = v;
                 }
             }
+            "minimize_to_tray" => config.minimize_to_tray = value.parse().unwrap_or(false),
             "launch_on_startup" => {
                 if let Ok(v) = value.parse() {
                     config.launch_on_startup = v;
@@ -1578,6 +1584,23 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn minimize_to_tray_defaults_parses_and_roundtrips() {
+        let dir = temp_dir("minimize-to-tray");
+        let path = dir.join("config.config");
+        assert!(!AppConfig::default().minimize_to_tray);
+        fs::write(&path, "opacity = 0.5\n").unwrap();
+        assert!(!load_from(&path).unwrap().minimize_to_tray);
+        for enabled in [true, false] {
+            fs::write(&path, format!("minimize_to_tray = {enabled}\n")).unwrap();
+            let config = load_from(&path).unwrap();
+            assert_eq!(config.minimize_to_tray, enabled);
+            config.save(&path).unwrap();
+            assert_eq!(load_from(&path).unwrap().minimize_to_tray, enabled);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

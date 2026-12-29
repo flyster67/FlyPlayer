@@ -23,6 +23,9 @@ export struct PlaylistCardItem {
     expanded: bool,
     sort-label: string,
     can-reorder: bool,
+    offline-status: string,
+    offline-cached: bool,
+    offline-downloading: bool,
     tracks: [TrackItem],
 }
 
@@ -855,6 +858,7 @@ export component AppWindow inherits Window {
     in-out property <int> cfg-ui-density: 0;
     in-out property <bool> cfg-start-on-home: true;
     in-out property <bool> cfg-launch-on-startup: false;
+    in-out property <bool> cfg-minimize-to-tray: false;
     in-out property <string> cfg-display-name;
     in property <string> cfg-os-user;
     in-out property <bool> show-delete-modal: false;
@@ -1040,6 +1044,11 @@ export component AppWindow inherits Window {
     callback new-playlist(string);
     callback rename-playlist(int, string);
     callback delete-playlist(int);
+    callback playlist-download-offline(int);
+    callback playlist-remove-offline(int);
+    callback playlist-cancel-offline();
+    callback clear-offline-cache();
+    in-out property <string> offline-cache-summary: "0 B (0 tracks)";
     callback assign-to-playlist(int, int, int); // (target_pl_idx, src_pl_idx, track_idx)
     callback create-playlist-and-add(string, int, int); // (name, src_pl_idx, track_idx)
     callback close-playlist-picker();
@@ -1058,6 +1067,7 @@ export component AppWindow inherits Window {
     callback cfg-select-ui-density(int);
     callback cfg-select-start-on-home(bool);
     callback cfg-toggle-launch-on-startup(bool);
+    callback cfg-toggle-minimize-to-tray(bool);
     callback cfg-apply-theme-preset(int);
     callback preview-settings();
     callback save-settings();
@@ -1993,7 +2003,7 @@ export component AppWindow inherits Window {
                                         root.share-is-import = true;
                                         root.share-playlist-index = -1;
                                         root.share-text = "";
-                                        root.share-status = "Paste Spotify playlist URL, GP1: code, or links (one per line)";
+                                        root.share-status = "Paste YouTube, SoundCloud or Spotify playlist URL, GP1: code, or links";
                                         root.show-share-modal = true;
                                     }
                                     Text { text: "Import"; color: #FFFFFF; font-size: 11.5px * Theme.font-scale; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; }
@@ -2254,6 +2264,33 @@ export component AppWindow inherits Window {
                                                         y: (parent.height - self.height) / 2;
                                                         clicked => { root.delete-playlist(pidx); }
                                                         Text { text: "Delete"; color: #FB7185; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                                    }
+                                                }
+
+                                                HorizontalLayout {
+                                                    height: 26px;
+                                                    spacing: 8px;
+                                                    if !pl.offline-downloading : GlassButton {
+                                                        width: 112px; height: 26px;
+                                                        clicked => { root.playlist-download-offline(pidx); }
+                                                        Text { text: "Download Offline"; color: Theme.accent-color; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                                    }
+                                                    if pl.offline-cached && !pl.offline-downloading : GlassButton {
+                                                        width: 104px; height: 26px;
+                                                        clicked => { root.playlist-remove-offline(pidx); }
+                                                        Text { text: "Remove Offline"; color: Theme.border-color; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                                    }
+                                                    Text {
+                                                        text: pl.offline-status;
+                                                        horizontal-stretch: 1;
+                                                        color: Theme.border-color.with-alpha(0.75);
+                                                        font-size: 11px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    if pl.offline-downloading : GlassButton {
+                                                        width: 56px; height: 26px;
+                                                        clicked => { root.playlist-cancel-offline(); }
+                                                        Text { text: "Cancel"; color: #FB7185; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                                                     }
                                                 }
 
@@ -3428,7 +3465,7 @@ export component AppWindow inherits Window {
                                 x: 10px;
                                 y: 8px;
                                 width: parent.width - 20px;
-                                text: "Paste Spotify playlist URL, GP1: code, or links (one per line)";
+                                text: "YouTube, SoundCloud or Spotify playlist URL, GP1: code, or links";
                                 color: Theme.border-color.with-alpha(0.42);
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -3724,6 +3761,18 @@ export component AppWindow inherits Window {
                                 padding-right: 4px;
                                 alignment: start;
 
+                                Text { text: "Offline Cache"; color: #FFFFFF; font-size: 13px; font-weight: 600; }
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 8px;
+                                    Text { text: root.offline-cache-summary; color: Theme.border-color; vertical-alignment: center; horizontal-stretch: 1; }
+                                    GlassButton {
+                                        width: 150px; height: 28px;
+                                        clicked => { root.clear-offline-cache(); }
+                                        Text { text: "Clear Offline Cache"; color: Theme.accent-color; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+
                                 SettingsPills {
                                     label: "Start Screen";
                                     options: ["Home Screen", "Keep Legacy Screen"];
@@ -3746,6 +3795,12 @@ export component AppWindow inherits Window {
                                     color: Theme.border-color.with-alpha(0.6);
                                     font-size: 11px;
                                     overflow: elide;
+                                }
+                                CheckBox {
+                                    height: 24px;
+                                    text: "Minimize to System Tray";
+                                    checked <=> root.cfg-minimize-to-tray;
+                                    toggled => { root.cfg-toggle-minimize-to-tray(self.checked); }
                                 }
                                 HorizontalLayout {
                                     height: 30px;

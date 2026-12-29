@@ -9,6 +9,7 @@ mod cache;
 mod config;
 mod discord_rpc;
 mod download;
+mod offline;
 mod eq;
 // Both platform parsers are compiled, but only one is used on each OS.
 #[allow(dead_code)]
@@ -29,6 +30,7 @@ mod spotify_port;
 mod stats;
 mod storage;
 mod tiktok;
+mod tray;
 mod types;
 mod updater;
 
@@ -112,6 +114,11 @@ const SLEEP_FADE_STEP_MS: u64 = 150;
 const SLEEP_FADE_STEPS: u8 = 20;
 
 struct AppState {
+    tray: tray::TrayHandle,
+    tray_enabled: bool,
+    window_hidden: bool,
+    shutting_down: bool,
+    shutdown_timers: [Rc<Timer>; 3],
     auto_sleep_timer: Rc<Timer>,
     auto_sleep_gen: u64,
     auto_sleep_signature: Option<(bool, bool, bool, bool, bool, u64)>,
@@ -120,6 +127,8 @@ struct AppState {
     watcher: ConfigWatcher,
     storage: Storage,
     cache: TrackCache,
+    offline: offline::OfflineStore,
+    offline_download: offline::OfflineDownloadManager,
     search: SearchManager,
     art: ArtManager,
     audio: AudioEngine,
@@ -972,6 +981,7 @@ fn sync_settings_to_ui(ui: &AppWindow, cfg: &AppConfig) {
     ui.set_start_on_home(cfg.start_on_home);
     ui.set_cfg_start_on_home(cfg.start_on_home);
     ui.set_cfg_launch_on_startup(cfg.launch_on_startup);
+    ui.set_cfg_minimize_to_tray(cfg.minimize_to_tray);
     ui.set_cfg_display_name(cfg.display_name.as_str().into());
     ui.set_cfg_os_user(config::resolve_welcome_name("").unwrap_or_default().into());
     ui.set_cfg_font_family(cfg.font_family.as_str().into());
@@ -1005,6 +1015,7 @@ fn clear_settings_fonts(state: &mut AppState, ui: &AppWindow) {
 }
 
 fn apply_saved_settings(state: &mut AppState, ui: &AppWindow) {
+    set_tray_enabled(state, ui, state.config.minimize_to_tray);
     state.auto_sleep_preview = None;
     state.audio.set_eq(&state.config.eq_config());
     sync_eq_ui(ui, &state.config);
@@ -1051,6 +1062,7 @@ fn read_settings_from_ui(ui: &AppWindow, config: &AppConfig) -> AppConfig {
         ui_density: UiDensity::from_index(ui.get_cfg_ui_density()),
         start_on_home: ui.get_cfg_start_on_home(),
         launch_on_startup: ui.get_cfg_launch_on_startup(),
+        minimize_to_tray: ui.get_cfg_minimize_to_tray(),
         display_name: ui.get_cfg_display_name().to_string(),
         frosted_grain: ui.get_cfg_frosted_grain(),
         startup_prefetch_count: ui.get_cfg_prefetch_count().max(0) as usize,
@@ -1129,6 +1141,7 @@ fn sync_external_media_state(state: &AppState) {
         st.duration = state.audio.duration;
     }
 
+    state.tray.update_state(!state.window_hidden, state.audio.is_playing);
     state.mpris.update(mpris::MprisSnapshot {
         status: status_str,
         title: title.clone(),
@@ -1163,19 +1176,15 @@ fn track_to_reload<'a>(
 }
 
 fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::MediaCommand) {
-    #[cfg(windows)]
+    if state.shutting_down { return; }
     if matches!(cmd, remote::MediaCommand::Activate | remote::MediaCommand::JoinJam(_)) {
-        ui.window().with_winit_window(|window| {
-            window.set_minimized(false);
-            window.focus_window();
-        });
+        show_from_tray(state, ui);
     }
     if let Some(track) = track_to_reload(&cmd, &state.audio, state.current_track.as_ref()) {
         play_track(state, ui, track.clone(), state.playing_index);
         return;
     }
     match cmd {
-        #[cfg(windows)]
         remote::MediaCommand::Activate => {}
         remote::MediaCommand::Toggle => {
             if state.current_track.is_none() && !state.queue.is_empty() {
@@ -1320,6 +1329,7 @@ fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, a
 }
 
 fn refresh_playlist_names(state: &mut AppState, ui: &AppWindow) {
+    refresh_offline_summary(state, ui);
     let names: Vec<SharedString> = state
         .storage
         .playlists()
@@ -1362,10 +1372,24 @@ fn build_playlist_card_item(
         sort_label: sort_mode.label().into(),
         can_reorder,
         tracks: tracks_model,
+        ..Default::default()
     }
 }
 
+fn refresh_offline_summary(state: &AppState, ui: &AppWindow) {
+    ui.set_offline_cache_summary(
+        format!(
+            "{} ({} tracks)",
+            offline::format_bytes(state.offline.total_cache_bytes()),
+            state.offline.cached_track_count()
+        )
+        .into(),
+    );
+}
+
 fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
+    refresh_offline_summary(state, ui);
+    let progress = state.offline_download.progress();
     let playlists = state.storage.playlists();
     let playing_pl_id = state.playing_playlist_id.as_deref();
     let current_track = state.current_track.as_ref();
@@ -1394,7 +1418,7 @@ fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
         }
         let expanded = expanded_playlists.contains(&pl.id);
         let can_reorder = q.is_empty() && sort_mode == PlaylistSortMode::Added;
-        cards.push(build_playlist_card_item(
+        let mut card = build_playlist_card_item(
             pl,
             &filtered,
             expanded,
@@ -1403,7 +1427,18 @@ fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
             &state.storage,
             art_cache,
             art,
-        ));
+        );
+        let stats = state.offline.playlist_stats(pl);
+        card.offline_cached = stats.pinned > 0;
+        card.offline_downloading = progress.is_busy && progress.active_playlist_id == pl.id;
+        card.offline_status = if card.offline_downloading {
+            format!("Downloading {}/{}...", progress.completed, progress.total).into()
+        } else if card.offline_cached {
+            format!("Offline {}/{}", stats.cached, stats.downloadable).into()
+        } else {
+            "".into()
+        };
+        cards.push(card);
     }
     ui.set_playing_playlist_index(playing_pl_card_idx);
     if state.active_source == SourceMode::Playlists {
@@ -1411,6 +1446,91 @@ fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
     }
     state.playlist_cards_model.set_vec(cards);
     prune_art_cache(state);
+}
+
+fn register_offline_callbacks(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    ui.on_playlist_download_offline(move |pidx| {
+        let Some(ui) = weak.upgrade() else { return };
+        with_global_state(|rc| {
+            let mut state = rc.borrow_mut();
+            let Some(index) = playlist_storage_index(&state, pidx) else { return };
+            let playlist = state.storage.playlists()[index].clone();
+            let weak = ui.as_weak();
+            let result = state.offline_download.start(
+                state.offline.clone(),
+                playlist,
+                move || {
+                    let weak = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = weak.upgrade() else { return };
+                        with_global_state(|rc| {
+                            let mut state = rc.borrow_mut();
+                            if state.shutting_down {
+                                return;
+                            }
+                            let progress = state.offline_download.progress();
+                            set_status(&ui, &progress.status_text, progress.failed > 0);
+                            refresh_playlist_cards(&mut state, &ui, ui.get_search_query().as_str());
+                        });
+                    });
+                },
+            );
+            if let Err(error) = result {
+                set_status(&ui, &error, true);
+            }
+            refresh_playlist_cards(&mut state, &ui, ui.get_search_query().as_str());
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_playlist_cancel_offline(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        with_global_state(|rc| {
+            let mut state = rc.borrow_mut();
+            state.offline_download.cancel();
+            refresh_playlist_cards(&mut state, &ui, ui.get_search_query().as_str());
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_playlist_remove_offline(move |pidx| {
+        let Some(ui) = weak.upgrade() else { return };
+        with_global_state(|rc| {
+            let mut state = rc.borrow_mut();
+            let Some(index) = playlist_storage_index(&state, pidx) else { return };
+            let id = state.storage.playlists()[index].id.clone();
+            if state.offline_download.progress().active_playlist_id == id {
+                state.offline_download.cancel();
+            }
+            if let Err(error) = state.offline.remove_playlist(&id) {
+                set_status(&ui, &format!("Offline cache: {error}"), true);
+            }
+            refresh_playlist_cards(&mut state, &ui, ui.get_search_query().as_str());
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_clear_offline_cache(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        with_global_state(|rc| {
+            let mut state = rc.borrow_mut();
+            state.offline_download.cancel();
+            let weak = ui.as_weak();
+            state.offline.clear_background(move |result| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    with_global_state(|rc| {
+                        let mut state = rc.borrow_mut();
+                        if state.shutting_down { return; }
+                        if let Err(error) = result { set_status(&ui, &format!("Offline cache: {error}"), true); }
+                        refresh_playlist_cards(&mut state, &ui, ui.get_search_query().as_str());
+                    });
+                });
+            });
+            refresh_playlist_cards(&mut state, &ui, ui.get_search_query().as_str());
+        });
+    });
 }
 
 fn should_clear_query_on_source_switch(prev: SourceMode, next: SourceMode) -> bool {
@@ -1583,6 +1703,7 @@ fn schedule_speculative_for_queue(state: &mut AppState, source: SourceMode) -> b
         .iter()
         .filter(|t| {
             cache::is_remote_stream_track(t) && state.cache.get_fresh_resolved_stream(t).is_none()
+                && state.offline.lookup_local_path(offline::track_key(t)).is_none()
         })
         .take(5)
         .cloned()
@@ -1639,6 +1760,10 @@ fn schedule_next_prewarm(state: &AppState) {
         return;
     };
 
+    if state.offline.lookup_local_path(offline::track_key(&next_track)).is_some() {
+        return;
+    }
+
     state
         .prewarm
         .schedule_resolved(next_track, |track, resolved| {
@@ -1656,6 +1781,7 @@ fn schedule_next_prewarm(state: &AppState) {
 fn maybe_speculative_prewarm(state: &mut AppState, track: Track) {
     if !cache::is_remote_stream_track(&track)
         || state.cache.get_fresh_resolved_stream(&track).is_some()
+        || state.offline.lookup_local_path(offline::track_key(&track)).is_some()
     {
         return;
     }
@@ -2319,9 +2445,18 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         false,
     );
 
-    let cached_stream = state.cache.get_fresh_resolved_stream(&track);
+    let local_path = state.offline.lookup_local_path(offline::track_key(&track));
+    let playback_url = local_path
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| track.url.clone());
+    let cached_stream = if local_path.is_some() {
+        None
+    } else {
+        state.cache.get_fresh_resolved_stream(&track)
+    };
     state.audio.play_with_cached(
-        &track.url,
+        &playback_url,
         cached_stream,
         (track.duration > 0).then_some(track.duration as f64),
     );
@@ -2412,6 +2547,9 @@ fn reconcile_auto_sleep(rc: &Rc<RefCell<AppState>>) {
     let Ok(mut state) = rc.try_borrow_mut() else {
         return;
     };
+    if state.shutting_down {
+        return;
+    }
     let signature = (
         state.auto_sleep_preview.unwrap_or(state.config.auto_sleep),
         state.audio.is_playing,
@@ -2994,6 +3132,173 @@ fn spawn_startup_prefetch(candidates: Vec<Track>) {
         });
 }
 
+fn set_tray_enabled(state: &mut AppState, ui: &AppWindow, enabled: bool) {
+    if !enabled && state.window_hidden {
+        show_from_tray(state, ui);
+    }
+    state.tray_enabled = enabled;
+    let weak = ui.as_weak();
+    state.tray.set_enabled(enabled, move |command| {
+        let weak = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            with_global_state(|rc| {
+                let mut state = rc.borrow_mut();
+                if state.shutting_down || !state.tray_enabled {
+                    return;
+                }
+                match command {
+                    tray::TrayCommand::ToggleShowHide => {
+                        if state.window_hidden {
+                            show_from_tray(&mut state, &ui);
+                        } else if state.tray.is_available() {
+                            hide_to_tray(&mut state, &ui);
+                        }
+                    }
+                    tray::TrayCommand::PlayPause => {
+                        handle_media_command(&mut state, &ui, remote::MediaCommand::Toggle)
+                    }
+                    tray::TrayCommand::Next => {
+                        handle_media_command(&mut state, &ui, remote::MediaCommand::Next)
+                    }
+                    tray::TrayCommand::Quit => perform_graceful_shutdown(&mut state, &ui),
+                    #[cfg(target_os = "linux")]
+                    tray::TrayCommand::HostLost => {
+                        if state.window_hidden { show_from_tray(&mut state, &ui); }
+                    }
+                }
+            });
+        });
+    });
+    state
+        .tray
+        .update_state(!state.window_hidden, state.audio.is_playing);
+}
+
+fn hide_to_tray(state: &mut AppState, ui: &AppWindow) {
+    if ui.hide().is_err() {
+        return;
+    }
+    state.window_hidden = true;
+    state.tray.update_state(false, state.audio.is_playing);
+    state.art.evict_except(None);
+    state.art_cache = HashMap::new();
+    ui.set_current_art(Image::default());
+    ui.set_current_has_art(false);
+    for model in [
+        &state.track_model,
+        &state.up_next_model,
+        &state.artist_tracks_model,
+    ] {
+        for index in 0..model.row_count() {
+            if let Some(mut row) = model.row_data(index) {
+                row.art = Image::default();
+                row.has_art = false;
+                model.set_row_data(index, row);
+            }
+        }
+    }
+    clear_home_models(state, ui);
+    close_artist_view(state, ui);
+    clear_share_qr(ui);
+    clear_stats_modal(state, ui);
+    clear_settings_fonts(state, ui);
+    state.suggestion_gen.fetch_add(1, Ordering::SeqCst);
+    state.suggestion_model.set_vec(Vec::new());
+    ui.set_show_search_suggestions(false);
+    ui.set_show_settings_modal(false);
+    ui.set_show_share_modal(false);
+    ui.set_show_eq_modal(false);
+    ui.set_show_jam_modal(false);
+    ui.set_show_sleep_popover(false);
+    ui.set_show_lyrics_drawer(false);
+    ui.set_show_queue_overlay(false);
+    ui.set_show_playlist_picker(false);
+    ui.set_show_tag_editor_modal(false);
+    ui.set_tag_editor_cover_image(Image::default());
+    ui.set_show_delete_modal(false);
+    ui.set_show_name_modal(false);
+    ui.set_show_spotify_done_modal(false);
+    ui.set_show_tiktok_modal(false);
+    state.playlist_cards_model.set_vec(Vec::new());
+    types::trim_allocator();
+}
+
+fn show_from_tray(state: &mut AppState, ui: &AppWindow) {
+    if ui.show().is_err() {
+        return;
+    }
+    let was_hidden = std::mem::replace(&mut state.window_hidden, false);
+    ui.window().set_minimized(false);
+    ui.window().with_winit_window(|window| {
+        window.set_minimized(false);
+        window.focus_window();
+    });
+    state.tray.update_state(true, state.audio.is_playing);
+    if !was_hidden {
+        return;
+    }
+    for track in &state.queue {
+        ensure_track_art(track, &mut state.art_cache, &state.art);
+    }
+    state.track_model.set_vec(
+        state
+            .queue
+            .iter()
+            .map(|track| track_to_item(track, state.storage.is_favorite(track), &state.art_cache))
+            .collect::<Vec<_>>(),
+    );
+    if let Some(track) = &state.current_track {
+        state.art.request_cover(&track.art_url);
+    }
+    if ui.get_active_tab() == "home" {
+        refresh_home(state, ui);
+    } else if state.active_source == SourceMode::Playlists {
+        refresh_playlist_cards(state, ui, &ui.get_search_query());
+    }
+}
+
+fn perform_graceful_shutdown(state: &mut AppState, ui: &AppWindow) {
+    if state.shutting_down {
+        return;
+    }
+    state.shutting_down = true;
+    for timer in &state.shutdown_timers {
+        timer.stop();
+    }
+    state.auto_sleep_timer.stop();
+    restore_sleep_fade_volume(state, ui);
+    save_current_session(state);
+    state.jam.leave();
+    state.search.cancel();
+    state.prewarm.cancel();
+    state.downloader.cancel();
+    state.offline_download.cancel();
+    if let Some(cancel) = state.spotify_cancel.take() {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    flush_dirty_volume(state);
+    state
+        .play_tracker
+        .flush_remaining(&stats::default_stats_path());
+    let _ = state.cache.save();
+    state.discord_rpc.shutdown();
+    state.remote_server.shutdown();
+    state.mpris.shutdown();
+    state.smtc.shutdown();
+    state.tray.shutdown();
+    download::finish_cancellations();
+    let _ = slint::quit_event_loop();
+}
+
+fn close_or_hide(state: &mut AppState, ui: &AppWindow) {
+    if tray::should_hide(state.tray_enabled, state.tray.is_available()) {
+        hide_to_tray(state, ui);
+    } else {
+        perform_graceful_shutdown(state, ui);
+    }
+}
+
 fn main() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
@@ -3005,7 +3310,12 @@ fn main() {
 
     let mut startup_join_jam: Option<String> = None;
     match remote::parse_cli_args(std::env::args().skip(1)) {
-        remote::CliAction::RunApp => {}
+        remote::CliAction::RunApp => {
+            #[cfg(target_os = "linux")]
+            if remote::send_request_to(&remote::socket_path(), remote::RemoteRequest::Command(remote::MediaCommand::Activate)).is_ok() {
+                return;
+            }
+        }
         remote::CliAction::Remote(req) => std::process::exit(remote::run_cli_remote(req)),
         remote::CliAction::JoinJam(code) => {
             #[cfg(not(windows))]
@@ -3027,6 +3337,27 @@ fn main() {
             std::process::exit(2);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    let _instance_lock = match remote::acquire_instance() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            for _ in 0..200 {
+                let request = match &startup_join_jam {
+                    Some(code) => remote::RemoteRequest::JoinJam(code.clone()),
+                    None => remote::RemoteRequest::Command(remote::MediaCommand::Activate),
+                };
+                if remote::send_request_to(&remote::socket_path(), request).is_ok() { return; }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            eprintln!("Another FlyPlayer instance is starting; activation timed out.");
+            return;
+        }
+        Err(error) => {
+            eprintln!("Cannot acquire FlyPlayer instance lock: {error}");
+            return;
+        }
+    };
 
     #[cfg(windows)]
     let mut instance = match remote::activation::Instance::claim(startup_join_jam.as_deref()) {
@@ -3100,9 +3431,16 @@ fn main() {
                                     ),
                                 )
                                 .map(|next| {
+                                    let local = state.offline.lookup_local_path(offline::track_key(next));
                                     (
-                                        next.url.clone(),
-                                        state.cache.get_fresh_resolved_stream(next),
+                                        local.as_ref()
+                                            .map(|path| path.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| next.url.clone()),
+                                        if local.is_some() {
+                                            None
+                                        } else {
+                                            state.cache.get_fresh_resolved_stream(next)
+                                        },
                                         (next.duration > 0).then_some(next.duration as f64),
                                     )
                                 });
@@ -3323,6 +3661,10 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut state = rc.borrow_mut();
+                if state.window_hidden {
+                    state.art.evict_except(None);
+                    return;
+                }
                 if !res.thumb_rgba.is_empty() {
                     let thumb = rgba_to_slint_image(&res.thumb_rgba, res.thumb_w, res.thumb_h);
                     state
@@ -3464,7 +3806,15 @@ fn main() {
     let _ = ui.show();
     let smtc = smtc::SmtcHandle::start(dispatch_media_cmd);
 
+    let volume_timer = Rc::new(Timer::default());
+    let sleep_timer = Rc::new(Timer::default());
+    let sleep_fade_timer = Rc::new(Timer::default());
     let state = Rc::new(RefCell::new(AppState {
+        tray: tray::TrayHandle::new_disabled(),
+        tray_enabled: false,
+        window_hidden: false,
+        shutting_down: false,
+        shutdown_timers: [volume_timer.clone(), sleep_timer.clone(), sleep_fade_timer.clone()],
         discord_rpc: discord_rpc::DiscordRpc::from_config(&config),
         remote_status,
         remote_server,
@@ -3474,6 +3824,8 @@ fn main() {
         watcher,
         storage,
         cache,
+        offline: offline::OfflineStore::load(offline::default_offline_dir()),
+        offline_download: offline::OfflineDownloadManager::default(),
         search: SearchManager::new(),
         art,
         audio,
@@ -3554,6 +3906,11 @@ fn main() {
     }));
 
     GLOBAL_STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+    {
+        let mut state = state.borrow_mut();
+        let enabled = state.config.minimize_to_tray;
+        set_tray_enabled(&mut state, &ui, enabled);
+    }
     reconcile_auto_sleep(&state);
 
     {
@@ -3577,9 +3934,6 @@ fn main() {
     // Debounce timers for live search typing, search suggestions & volume persistence
     let debounce_timer = Rc::new(Timer::default());
     let suggestion_timer = Rc::new(Timer::default());
-    let volume_timer = Rc::new(Timer::default());
-    let sleep_timer = Rc::new(Timer::default());
-    let sleep_fade_timer = Rc::new(Timer::default());
     // Install the callback once; drags only restart this existing single-shot timer.
     volume_timer.start(TimerMode::SingleShot, Duration::from_millis(350), || {
         with_global_state(|rc| flush_dirty_volume(&mut rc.borrow_mut()));
@@ -3601,7 +3955,14 @@ fn main() {
         let weak = ui.as_weak();
         ui.on_minimize_window(move || {
             if let Some(ui) = weak.upgrade() {
-                ui.window().set_minimized(true);
+                with_global_state(|rc| {
+                    let mut state = rc.borrow_mut();
+                    if tray::should_hide(state.tray_enabled, state.tray.is_available()) {
+                        hide_to_tray(&mut state, &ui);
+                    } else {
+                        ui.window().set_minimized(true);
+                    }
+                });
             }
         });
     }
@@ -3615,69 +3976,20 @@ fn main() {
         });
     }
     {
-        let vtimer = volume_timer.clone();
-        let stimer = sleep_timer.clone();
-        let ftimer = sleep_fade_timer.clone();
-        let weak_close = ui.as_weak();
+        let weak = ui.as_weak();
         ui.on_close_window(move || {
-            vtimer.stop();
-            stimer.stop();
-            ftimer.stop();
-            with_global_state(|rc| {
-                let mut s = rc.borrow_mut();
-                if let Some(ui) = weak_close.upgrade() {
-                    restore_sleep_fade_volume(&mut s, &ui);
-                }
-                save_current_session(&s);
-                s.jam.leave();
-                s.search.cancel();
-                s.prewarm.cancel();
-                s.downloader.cancel();
-                if let Some(cancel) = s.spotify_cancel.take() {
-                    cancel.store(true, Ordering::SeqCst);
-                }
-                flush_dirty_volume(&mut s);
-                s.play_tracker.flush_remaining(&stats::default_stats_path());
-                let _ = s.cache.save();
-                s.discord_rpc.shutdown();
-                s.remote_server.shutdown();
-                s.mpris.shutdown();
-                s.smtc.shutdown();
-            });
-            let _ = slint::quit_event_loop();
+            if let Some(ui) = weak.upgrade() {
+                with_global_state(|rc| close_or_hide(&mut rc.borrow_mut(), &ui));
+            }
         });
     }
     {
-        let vtimer = volume_timer.clone();
-        let stimer = sleep_timer.clone();
-        let ftimer = sleep_fade_timer.clone();
-        let weak_close = ui.as_weak();
+        let weak = ui.as_weak();
         ui.window().on_close_requested(move || {
-            vtimer.stop();
-            stimer.stop();
-            ftimer.stop();
-            with_global_state(|rc| {
-                let mut s = rc.borrow_mut();
-                if let Some(ui) = weak_close.upgrade() {
-                    restore_sleep_fade_volume(&mut s, &ui);
-                }
-                save_current_session(&s);
-                s.jam.leave();
-                s.search.cancel();
-                s.prewarm.cancel();
-                s.downloader.cancel();
-                if let Some(cancel) = s.spotify_cancel.take() {
-                    cancel.store(true, Ordering::SeqCst);
-                }
-                flush_dirty_volume(&mut s);
-                s.play_tracker.flush_remaining(&stats::default_stats_path());
-                let _ = s.cache.save();
-                s.discord_rpc.shutdown();
-                s.remote_server.shutdown();
-                s.mpris.shutdown();
-                s.smtc.shutdown();
-            });
-            slint::CloseRequestResponse::HideWindow
+            if let Some(ui) = weak.upgrade() {
+                with_global_state(|rc| close_or_hide(&mut rc.borrow_mut(), &ui));
+            }
+            slint::CloseRequestResponse::KeepWindowShown
         });
     }
 
@@ -4535,6 +4847,12 @@ fn main() {
                 });
                 if let Some((pl_id, pos, target)) = removal {
                     if let Some(true) = playlist_result(&ui, s.storage.remove_track_from_playlist(pi, pos)) {
+                        if s.offline_download.progress().active_playlist_id == pl_id {
+                            s.offline_download.cancel();
+                        }
+                        if let Err(error) = s.offline.prune_playlist_track(&pl_id, offline::track_key(&target)) {
+                            set_status(&ui, &format!("Offline cache: {error}"), true);
+                        }
                         if s.playing_playlist_id.as_ref() == Some(&pl_id) {
                             if let Some(idx) = s.queue.iter().position(|t| t.identity_eq(&target)) {
                                 s.queue.remove(idx);
@@ -4847,6 +5165,8 @@ fn main() {
         });
     }
 
+    register_offline_callbacks(&ui);
+
     // Playlist actions
     {
         let weak = ui.as_weak();
@@ -5124,6 +5444,12 @@ fn main() {
                 let deleted_id = s.storage.playlists().get(idx).map(|p| p.id.clone());
                 if let Some(true) = playlist_result(&ui, s.storage.delete_playlist(idx)) {
                     if let Some(id) = deleted_id {
+                        if s.offline_download.progress().active_playlist_id == id {
+                            s.offline_download.cancel();
+                        }
+                        if let Err(error) = s.offline.remove_playlist(&id) {
+                            set_status(&ui, &format!("Offline cache: {error}"), true);
+                        }
                         s.expanded_playlists.remove(&id);
                         if s.playing_playlist_id.as_deref() == Some(&id) {
                             s.playing_playlist_id = None;
@@ -5131,6 +5457,7 @@ fn main() {
                         }
                     }
                     refresh_playlist_names(&mut s, &ui);
+                    refresh_playlist_cards(&mut s, &ui, ui.get_search_query().as_str());
                     if s.active_source == SourceMode::Playlists {
                         let q = ui.get_search_query().to_string();
                         refresh_view_for_source(&mut s, &ui, &q);
@@ -5452,13 +5779,21 @@ fn main() {
                     ui.set_show_share_modal(false);
                     ui.set_is_loading(true);
                     set_status(&ui, "Extracting playlist from URL...", false);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    with_global_state(|rc| {
+                        let mut state = rc.borrow_mut();
+                        if let Some(previous) = state.spotify_cancel.replace(cancel.clone()) {
+                            previous.store(true, Ordering::SeqCst);
+                        }
+                    });
                     let weak_bg = weak.clone();
                     let _ = std::thread::Builder::new()
                         .name("playlist-url-import".into())
                         .stack_size(256 * 1024)
                         .spawn(move || {
-                        let result = search::resolve_playlist_url(&url);
+                        let result = search::resolve_playlist_url(&url, &cancel);
                         let _ = slint::invoke_from_event_loop(move || {
+                            if cancel.load(Ordering::SeqCst) { return; }
                             let Some(ui) = weak_bg.upgrade() else { return };
                             ui.set_is_loading(false);
                             with_global_state(|rc| {
@@ -5480,6 +5815,130 @@ fn main() {
                             });
                         });
                     });
+                }
+                Ok(
+                    extracted @ (ExtractedPlaylist::YouTubePlaylist(_)
+                    | ExtractedPlaylist::SoundCloudSet(_)),
+                ) => {
+                    let (input, youtube) = match extracted {
+                        ExtractedPlaylist::YouTubePlaylist(id) => (id, true),
+                        ExtractedPlaylist::SoundCloudSet(url) => (url, false),
+                        _ => unreachable!(),
+                    };
+                    let platform = if youtube {
+                        "YouTube playlist"
+                    } else {
+                        "SoundCloud set"
+                    };
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let mut agent_lock = None;
+                    with_global_state(|rc| {
+                        let mut state = rc.borrow_mut();
+                        state.spotify_cancel = Some(cancel.clone());
+                        agent_lock = Some(state.search.http_agent());
+                    });
+                    let Some(agent_lock) = agent_lock else { return };
+                    ui.set_spotify_porting(true);
+                    ui.set_spotify_port_progress(format!("Importing {platform}...").into());
+                    let weak_progress = weak.clone();
+                    let weak_done = weak.clone();
+                    let done_cancel = cancel.clone();
+                    let worker = move || {
+                        let progress_cancel = cancel.clone();
+                        let mut progress = move |found, skipped| {
+                            let weak = weak_progress.clone();
+                            let cancel = progress_cancel.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if cancel.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                if let Some(ui) = weak.upgrade() {
+                                    ui.set_spotify_port_progress(
+                                        format!(
+                                            "Importing {platform}... ({found} tracks, {skipped} skipped)"
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            });
+                        };
+                        let result = if youtube {
+                            search::import_youtube_playlist(
+                                &agent_lock,
+                                &input,
+                                &cancel,
+                                Some(&mut progress),
+                            )
+                        } else {
+                            search::import_soundcloud_set(&agent_lock, &input, &cancel, Some(&mut progress))
+                        };
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(ui) = weak_done.upgrade() else {
+                                return;
+                            };
+                            with_global_state(|rc| {
+                                let mut state = rc.borrow_mut();
+                                if done_cancel.load(Ordering::SeqCst)
+                                    || !state
+                                        .spotify_cancel
+                                        .as_ref()
+                                        .is_some_and(|active| Arc::ptr_eq(active, &done_cancel))
+                                {
+                                    return;
+                                }
+                                reset_playlist_import(&ui, &mut state.spotify_cancel);
+                                match result {
+                                    Ok(result) => {
+                                        let names = state
+                                            .storage
+                                            .playlists()
+                                            .iter()
+                                            .map(|playlist| playlist.name.clone())
+                                            .collect::<Vec<_>>();
+                                        let name =
+                                            spotify_port::unique_playlist_name(&result.title, &names);
+                                        let count = result.tracks.len();
+                                        if finish_playlist_import(
+                                            &mut state,
+                                            &ui,
+                                            Playlist {
+                                                id: String::new(),
+                                                name,
+                                                tracks: result.tracks,
+                                            },
+                                        ) {
+                                            let message = if result.skipped_count == 0 {
+                                                format!("Imported {count} tracks")
+                                            } else {
+                                                format!(
+                                                    "Imported {count} tracks ({} unavailable skipped)",
+                                                    result.skipped_count
+                                                )
+                                            };
+                                            ui.set_share_status(message.clone().into());
+                                            set_status(&ui, &message, false);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        ui.set_show_share_modal(true);
+                                        ui.set_share_status(error.clone().into());
+                                        set_status(&ui, &error, true);
+                                    }
+                                }
+                            });
+                        });
+                    };
+                    let spawned = std::thread::Builder::new()
+                        .name("playlist-url-import".into())
+                        .stack_size(128 * 1024)
+                        .spawn(worker);
+                    if let Err(error) = spawned {
+                        with_global_state(|rc| {
+                            reset_playlist_import(&ui, &mut rc.borrow_mut().spotify_cancel)
+                        });
+                        ui.set_show_share_modal(true);
+                        ui.set_share_status(format!("Unable to start playlist import: {error}").into());
+                    }
                 }
                 Ok(ExtractedPlaylist::SpotifyUrl(input)) => {
                     let cancel = Arc::new(AtomicBool::new(false));
@@ -5988,6 +6447,7 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let os_autostart = autostart::is_enabled();
+                refresh_offline_summary(&s, &ui);
                 s.config.launch_on_startup = os_autostart;
                 s.settings_draft_folders = s.config.local_folders.clone();
                 sync_settings_folders_model(&s.settings_local_folders_model, &s.settings_draft_folders);
@@ -6152,12 +6612,22 @@ fn main() {
 
     {
         let weak = ui.as_weak();
+        ui.on_cfg_toggle_minimize_to_tray(move |enabled| {
+            if let Some(ui) = weak.upgrade() {
+                with_global_state(|rc| set_tray_enabled(&mut rc.borrow_mut(), &ui, enabled));
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
         ui.on_preview_settings(move || {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let preview = read_settings_from_ui(&ui, &s.config);
                 s.auto_sleep_preview = Some(preview.auto_sleep);
+                set_tray_enabled(&mut s, &ui, preview.minimize_to_tray);
                 sync_settings_previews(&ui, &preview);
                 let ambient = current_ambient_rgb(&s);
                 apply_theme(&ui, &preview, ambient, &mut s.loaded_wallpaper_path);
@@ -6247,6 +6717,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 s.auto_sleep_preview = None;
+                let enabled = s.config.minimize_to_tray;
+                set_tray_enabled(&mut s, &ui, enabled);
                 clear_settings_fonts(&mut s, &ui);
                 let ambient = current_ambient_rgb(&s);
                 let s = &mut *s;
@@ -6860,21 +7332,8 @@ fn main() {
         trim_allocator();
     });
 
-    let run_result = ui.run();
-    volume_timer.stop();
-    sleep_timer.stop();
-    sleep_fade_timer.stop();
-    with_global_state(|rc| {
-        let mut s = rc.borrow_mut();
-        restore_sleep_fade_volume(&mut s, &ui);
-        save_current_session(&s);
-        s.jam.leave();
-        flush_dirty_volume(&mut s);
-        s.discord_rpc.shutdown();
-        s.remote_server.shutdown();
-        s.mpris.shutdown();
-        s.smtc.shutdown();
-    });
+    let run_result = slint::run_event_loop_until_quit();
+    with_global_state(|rc| perform_graceful_shutdown(&mut rc.borrow_mut(), &ui));
     run_result.expect("Slint event loop exited with error");
 }
 
@@ -7000,6 +7459,22 @@ mod tests {
             .iter()
             .all(|p| p.r == p.g && p.g == p.b && matches!(p.r, 180 | 255)));
         assert!(pixels.as_slice().iter().any(|p| p.a > 0));
+    }
+
+    #[test]
+    fn minimize_to_tray_round_trips_settings_ui_without_enabling_itself() {
+        let _clock = init_test_platform();
+        let ui = AppWindow::new().unwrap();
+        let base = AppConfig::default();
+        assert!(!ui.get_cfg_minimize_to_tray());
+        sync_settings_to_ui(&ui, &base);
+        assert!(!read_settings_from_ui(&ui, &base).minimize_to_tray);
+        let enabled = AppConfig { minimize_to_tray: true, ..base.clone() };
+        sync_settings_to_ui(&ui, &enabled);
+        assert!(read_settings_from_ui(&ui, &base).minimize_to_tray);
+        cancel_settings(&ui, &base, None, &mut String::new());
+        assert!(!ui.get_cfg_minimize_to_tray());
+        assert!(!read_settings_from_ui(&ui, &enabled).minimize_to_tray);
     }
 
     #[test]

@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaCommand {
-    #[cfg(windows)]
     Activate,
     Toggle,
     Play,
@@ -107,9 +106,7 @@ pub fn extract_jam_code_arg(input: &str) -> Option<String> {
         let (location, fragment) = url.split_once('#')?;
         let path_part = location.split('?').next()?;
         let (host, _) = path_part.split_once('/')?;
-        if host.is_empty()
-            || !(path_part.ends_with("/JAM") || path_part.ends_with("/JAM.HTML"))
-        {
+        if host.is_empty() || !(path_part.ends_with("/JAM") || path_part.ends_with("/JAM.HTML")) {
             return None;
         }
         fragment
@@ -153,11 +150,14 @@ where
     }
     match arg {
         "--join-jam" => CliAction::Error("--join-jam requires a code or link.".into()),
+        "--show" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Activate)),
         "--toggle" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Toggle)),
         "--play" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Play)),
         "--pause" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Pause)),
         "--next" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Next)),
-        "--prev" | "--previous" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Previous)),
+        "--prev" | "--previous" => {
+            CliAction::Remote(RemoteRequest::Command(MediaCommand::Previous))
+        }
         "--stop" => CliAction::Remote(RemoteRequest::Command(MediaCommand::Stop)),
         "--status" => CliAction::Remote(RemoteRequest::Status),
         "--help" | "-h" => CliAction::PrintHelp,
@@ -184,6 +184,7 @@ pub fn help_text() -> &'static str {
         "\n\n",
         "Usage:\n",
         "  flyplayer              Launch the FlyPlayer GUI\n",
+        "  flyplayer --show       Show the running window\n",
         "  flyplayer --toggle     Toggle play/pause on a running instance\n",
         "  flyplayer --play       Resume playback\n",
         "  flyplayer --pause      Pause playback\n",
@@ -245,11 +246,88 @@ mod imp {
     }
 
     pub fn socket_path() -> PathBuf {
+        let config = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty());
+        let default = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"));
+        let suffix = profile_suffix(config.as_deref().map(Path::new), default.as_deref());
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-            return PathBuf::from(runtime).join("flyplayer.sock");
+            return PathBuf::from(runtime).join(format!("flyplayer{suffix}.sock"));
         }
         let uid = unsafe { libc::getuid() };
-        PathBuf::from(format!("/tmp/flyplayer-{uid}.sock"))
+        PathBuf::from(format!("/tmp/flyplayer-{uid}{suffix}.sock"))
+    }
+
+    fn profile_suffix(config: Option<&Path>, default: Option<&Path>) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        match config.filter(|config| Some(*config) != default) {
+            None => String::new(),
+            Some(config) => {
+                let hash = config
+                    .as_os_str()
+                    .as_bytes()
+                    .iter()
+                    .fold(0xcbf29ce484222325u64, |hash, byte| {
+                        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+                    });
+                format!("-{hash:016x}")
+            }
+        }
+    }
+
+    pub fn acquire_instance() -> std::io::Result<Option<fs::File>> {
+        acquire_instance_at(&socket_path().with_extension("sock.lock"))
+    }
+
+    fn acquire_instance_at(path: &Path) -> std::io::Result<Option<fs::File>> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            Ok(Some(file))
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        }
+    }
+
+    #[test]
+    fn profile_socket_suffix_is_stable_and_isolated() {
+        let default = Path::new("/home/user/.config");
+        assert_eq!(profile_suffix(None, Some(default)), "");
+        assert_eq!(profile_suffix(Some(default), Some(default)), "");
+        let first = profile_suffix(Some(Path::new("/tmp/profile-a")), Some(default));
+        assert_eq!(first.len(), 17);
+        assert_eq!(
+            first,
+            profile_suffix(Some(Path::new("/tmp/profile-a")), Some(default))
+        );
+        assert_ne!(
+            first,
+            profile_suffix(Some(Path::new("/tmp/profile-b")), Some(default))
+        );
+    }
+
+    #[test]
+    fn instance_lock_is_exclusive_and_released_on_drop() {
+        let path =
+            std::env::temp_dir().join(format!("flyplayer-instance-{}.lock", std::process::id()));
+        let first = acquire_instance_at(&path).unwrap().unwrap();
+        assert!(acquire_instance_at(&path).unwrap().is_none());
+        drop(first);
+        let second = acquire_instance_at(&path).unwrap().unwrap();
+        assert!(acquire_instance_at(&path).unwrap().is_none());
+        drop(second);
+        fs::remove_file(path).unwrap();
     }
 
     fn request_wire_str(req: RemoteRequest) -> String {
@@ -257,6 +335,7 @@ mod imp {
             RemoteRequest::JoinJam(code) | RemoteRequest::Command(MediaCommand::JoinJam(code)) => {
                 return format!("join-jam {code}");
             }
+            RemoteRequest::Command(MediaCommand::Activate) => "show",
             RemoteRequest::Command(MediaCommand::Toggle) => "toggle",
             RemoteRequest::Command(MediaCommand::Play) => "play",
             RemoteRequest::Command(MediaCommand::Pause) => "pause",
@@ -414,49 +493,47 @@ mod imp {
             match thread::Builder::new()
                 .name("cli-remote".into())
                 .stack_size(128 * 1024)
-                .spawn(move || {
-                    loop {
-                        if worker_shutdown.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let mut fds = [
-                            libc::pollfd {
-                                fd: listener.as_raw_fd(),
-                                events: libc::POLLIN,
-                                revents: 0,
-                            },
-                            libc::pollfd {
-                                fd: worker_wake.read.as_raw_fd(),
-                                events: libc::POLLIN,
-                                revents: 0,
-                            },
-                        ];
-                        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-                        if rc < 0 {
-                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            break;
-                        }
-                        if fds[1].revents != 0 || worker_shutdown.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if fds[0].revents == 0 {
+                .spawn(move || loop {
+                    if worker_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: worker_wake.read.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
-                        loop {
-                            match listener.accept() {
-                                Ok((stream, _)) => {
-                                    let _ = stream.set_nonblocking(false);
-                                    handle_client(stream, &status, &*on_command);
-                                    if worker_shutdown.load(Ordering::Acquire) {
-                                        return;
-                                    }
+                        break;
+                    }
+                    if fds[1].revents != 0 || worker_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if fds[0].revents == 0 {
+                        continue;
+                    }
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                handle_client(stream, &status, &*on_command);
+                                if worker_shutdown.load(Ordering::Acquire) {
+                                    return;
                                 }
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(_) => return,
                             }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => return,
                         }
                     }
                 }) {
@@ -527,6 +604,10 @@ mod imp {
                     .map(|guard| guard.to_compact_json())
                     .unwrap_or_else(|e| e.into_inner().to_compact_json());
                 format!("{json}\n")
+            }
+            "show" => {
+                on_command(MediaCommand::Activate);
+                "ok\n".to_string()
             }
             "toggle" => {
                 on_command(MediaCommand::Toggle);
@@ -770,7 +851,11 @@ pub mod activation {
         let dir = std::env::temp_dir().join(format!("fp-activation-{}", std::process::id()));
         let mut owner = Instance::claim_in(&dir, None).unwrap().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        owner.listen(move |cmd| { let _ = tx.send(cmd); }).unwrap();
+        owner
+            .listen(move |cmd| {
+                let _ = tx.send(cmd);
+            })
+            .unwrap();
         let code = "FPJAM-ABCD1234";
         assert!(Instance::claim_in(&dir, Some(code)).unwrap().is_none());
         assert_eq!(rx.try_recv().unwrap(), MediaCommand::JoinJam(code.into()));
@@ -802,6 +887,16 @@ mod imp {
     }
 
     pub fn run_cli_remote(_req: RemoteRequest) -> i32 {
+        #[cfg(windows)]
+        if _req == RemoteRequest::Command(MediaCommand::Activate) {
+            return match super::activation::Instance::claim(None) {
+                Ok(None) => 0,
+                _ => {
+                    eprintln!("No running FlyPlayer instance.");
+                    1
+                }
+            };
+        }
         eprintln!("CLI remote control is supported on Linux.");
         1
     }
@@ -822,6 +917,8 @@ mod imp {
 
 #[cfg(not(windows))]
 pub use imp::try_send_join_jam;
+#[cfg(target_os = "linux")]
+pub use imp::{acquire_instance, send_request_to, socket_path};
 pub use imp::{run_cli_remote, RemoteServer};
 
 #[cfg(test)]
@@ -834,7 +931,13 @@ mod tests {
             activation_code(b"FPJAM-12345678").as_deref(),
             Some("FPJAM-12345678")
         );
-        for input in [&b"abcdefgh"[..], b"flyplayer://jam/abcdefgh", b"FPJAM-12345678\0", b"FPJAM-12345678\n", b"\xff"] {
+        for input in [
+            &b"abcdefgh"[..],
+            b"flyplayer://jam/abcdefgh",
+            b"FPJAM-12345678\0",
+            b"FPJAM-12345678\n",
+            b"\xff",
+        ] {
             assert!(activation_code(input).is_none());
         }
     }
@@ -904,7 +1007,9 @@ mod tests {
             assert_eq!(parse_cli_args([arg]), expected);
         }
         assert_eq!(
-            extract_jam_code_arg("https://flyster67.github.io/FlyPlayer/jam?ref=discord#fpjam-abcd1234"),
+            extract_jam_code_arg(
+                "https://flyster67.github.io/FlyPlayer/jam?ref=discord#fpjam-abcd1234"
+            ),
             Some("FPJAM-ABCD1234".into())
         );
         for args in [
@@ -983,6 +1088,15 @@ mod tests {
     #[test]
     fn parses_cli_flags_and_errors() {
         assert_eq!(parse_cli_args::<[&str; 0], &str>([]), CliAction::RunApp);
+        assert_eq!(
+            parse_cli_args(["--show"]),
+            CliAction::Remote(RemoteRequest::Command(MediaCommand::Activate))
+        );
+        assert!(matches!(
+            parse_cli_args(["--show", "extra"]),
+            CliAction::Error(_)
+        ));
+        assert!(help_text().contains("--show"));
         assert_eq!(
             parse_cli_args(["--toggle"]),
             CliAction::Remote(RemoteRequest::Command(MediaCommand::Toggle))
@@ -1063,7 +1177,8 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::sync::mpsc;
 
-        let dir = std::env::temp_dir().join(format!("flyplayer_remote_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("flyplayer_remote_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("flyplayer.sock");
@@ -1083,9 +1198,10 @@ mod tests {
             duration: 258.0,
         }));
         let (tx, rx) = mpsc::channel();
-        let mut server = RemoteServer::start_at(sock_path.clone(), Arc::clone(&status), move |cmd| {
-            let _ = tx.send(cmd);
-        });
+        let mut server =
+            RemoteServer::start_at(sock_path.clone(), Arc::clone(&status), move |cmd| {
+                let _ = tx.send(cmd);
+            });
 
         let json_line = imp::send_request_to(&sock_path, RemoteRequest::Status).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json_line).unwrap();
@@ -1094,15 +1210,40 @@ mod tests {
         assert_eq!(v["position"], 42.5);
 
         for (req, expected) in [
-            (RemoteRequest::Command(MediaCommand::Toggle), MediaCommand::Toggle),
-            (RemoteRequest::Command(MediaCommand::Play), MediaCommand::Play),
-            (RemoteRequest::Command(MediaCommand::Pause), MediaCommand::Pause),
-            (RemoteRequest::Command(MediaCommand::Next), MediaCommand::Next),
-            (RemoteRequest::Command(MediaCommand::Previous), MediaCommand::Previous),
-            (RemoteRequest::Command(MediaCommand::Stop), MediaCommand::Stop),
+            (
+                RemoteRequest::Command(MediaCommand::Activate),
+                MediaCommand::Activate,
+            ),
+            (
+                RemoteRequest::Command(MediaCommand::Toggle),
+                MediaCommand::Toggle,
+            ),
+            (
+                RemoteRequest::Command(MediaCommand::Play),
+                MediaCommand::Play,
+            ),
+            (
+                RemoteRequest::Command(MediaCommand::Pause),
+                MediaCommand::Pause,
+            ),
+            (
+                RemoteRequest::Command(MediaCommand::Next),
+                MediaCommand::Next,
+            ),
+            (
+                RemoteRequest::Command(MediaCommand::Previous),
+                MediaCommand::Previous,
+            ),
+            (
+                RemoteRequest::Command(MediaCommand::Stop),
+                MediaCommand::Stop,
+            ),
         ] {
             assert_eq!(imp::send_request_to(&sock_path, req).unwrap(), "ok");
-            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), expected);
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap(),
+                expected
+            );
         }
 
         server.shutdown();

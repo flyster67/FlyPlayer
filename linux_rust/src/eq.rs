@@ -103,10 +103,11 @@ impl EqConfig {
         self.enabled && !self.is_flat()
     }
     pub fn preamp_db(&self) -> f32 {
-        -self.effective_bands().into_iter().fold(0.0_f32, f32::max)
-    }
-    pub fn preamp_gain(&self) -> f32 {
-        10.0_f32.powf(self.preamp_db() / 20.0)
+        let bands = self.effective_bands();
+        cascade_preamp_db(
+            &std::array::from_fn(|band| biquad(band, bands[band], 48000.0)),
+            48000.0,
+        )
     }
 }
 
@@ -180,20 +181,68 @@ fn biquad(band: usize, gain_db: f32, sample_rate: f64) -> BiquadCoeffs {
         a2: values[5],
     }
 }
+fn cascade_magnitude(coeffs: &[BiquadCoeffs; 5], frequency: f64, sample_rate: f64) -> f64 {
+    let omega = 2.0 * std::f64::consts::PI * frequency / sample_rate;
+    let magnitude = |first: f64, second: f64, third: f64| {
+        (first + second * omega.cos() + third * (2.0 * omega).cos()).powi(2)
+            + (second * omega.sin() + third * (2.0 * omega).sin()).powi(2)
+    };
+    coeffs
+        .iter()
+        .map(|coeff| {
+            (magnitude(coeff.b0, coeff.b1, coeff.b2) / magnitude(coeff.a0, coeff.a1, coeff.a2))
+                .sqrt()
+        })
+        .product()
+}
+
+fn cascade_preamp_db(coeffs: &[BiquadCoeffs; 5], sample_rate: f64) -> f32 {
+    let upper = 20000.0_f64.min(sample_rate * 0.5);
+    let peak = (0..4096)
+        .map(|index| 20.0 * (upper / 20.0).powf(index as f64 / 4095.0))
+        .chain(EQ_BAND_FREQS_HZ)
+        .map(|frequency| cascade_magnitude(coeffs, frequency, sample_rate))
+        .fold(1.0_f64, f64::max);
+    if peak <= 1.0 {
+        0.0
+    } else {
+        -(20.0 * peak.log10() + 0.05) as f32
+    }
+}
+
 pub fn compute_eq_biquads(config: &EqConfig, sample_rate: f64) -> Option<([BiquadCoeffs; 5], f32)> {
     if !config.is_active() || !sample_rate.is_finite() || sample_rate <= 28000.0 {
         return None;
     }
     let bands = config.effective_bands();
-    Some((
-        std::array::from_fn(|band| biquad(band, bands[band], sample_rate)),
-        config.preamp_gain(),
-    ))
+    let coeffs = std::array::from_fn(|band| biquad(band, bands[band], sample_rate));
+    let gain = 10.0_f32.powf(cascade_preamp_db(&coeffs, sample_rate) / 20.0);
+    Some((coeffs, gain))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cascade_peak_with_maximum_bands_and_bass_boost_has_headroom() {
+        let config = EqConfig {
+            enabled: true,
+            bands: [12.0; 5],
+            bass_boost: true,
+            bass_boost_amount: 100,
+            ..Default::default()
+        };
+        for rate in [28001.0, 32000.0, 44100.0, 48000.0, 96000.0, 192000.0] {
+            let (coeffs, preamp) = compute_eq_biquads(&config, rate).unwrap();
+            let upper = 20000.0_f64.min(rate * 0.5);
+            let peak = (0..100000)
+                .map(|index| 20.0 * (upper / 20.0).powf(index as f64 / 99999.0))
+                .chain(EQ_BAND_FREQS_HZ)
+                .map(|frequency| cascade_magnitude(&coeffs, frequency, rate) * f64::from(preamp))
+                .fold(0.0_f64, f64::max);
+            assert!(20.0 * peak.log10() <= 0.05, "rate={rate}, peak={peak}");
+        }
+    }
     #[test]
     fn volume_curve() {
         assert_eq!(perceptual_volume_gain(0.0), 0.0);
@@ -220,7 +269,7 @@ mod tests {
         config.bass_boost = true;
         config.bass_boost_amount = 100;
         assert_eq!(config.effective_bands(), [6.0, 2.5, 0.0, 0.0, 0.0]);
-        assert_eq!(config.preamp_db(), -6.0);
+        assert!(config.preamp_db() < 0.0);
         config.bands = [12.0; 5];
         assert_eq!(config.effective_bands(), [12.0; 5]);
         config.enabled = false;

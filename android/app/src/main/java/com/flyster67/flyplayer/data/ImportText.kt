@@ -3,11 +3,15 @@ package com.flyster67.flyplayer.data
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.net.URI
+import java.net.URLDecoder
 
 /** What the Import box holds, in desktop `extract_from_text` priority order plus plain URL-per-line lists. */
 sealed interface ImportText {
     data class ShareCodeText(val code: String) : ImportText
     data class Spotify(val input: String) : ImportText
+    data class YouTubePlaylist(val playlistId: String) : ImportText
+    data class SoundCloudSet(val url: String) : ImportText
     data class Url(val url: String) : ImportText
     data class UrlList(val urls: List<String>) : ImportText
     data class Json(val name: String, val tracks: List<Track>, val skipped: List<String>) : ImportText
@@ -67,7 +71,7 @@ sealed interface ImportText {
             }
             require(!SpotifyPort.containsLink(raw)) { SpotifyPort.UNSUPPORTED }
             if (lines != null && lines.size == 1) {
-                return Url(lines[0])
+                return classifyUrl(lines[0])
             }
 
             val json = findJson(raw)
@@ -76,10 +80,29 @@ sealed interface ImportText {
                 .firstOrNull { json == null || it.range.first < json.first }
                 ?.value?.trimEnd(')', ',', '.', ';', ']', '}', '>', '"', '\'')
             if (url != null) {
-                return Url(url)
+                return classifyUrl(url)
             }
             json?.second?.let { return it }
-            throw IllegalArgumentException("Paste Spotify playlist URL, GP1: code, or links (one per line)")
+            throw IllegalArgumentException("Paste a YouTube, SoundCloud or Spotify playlist, GP1: code, or links (one per line)")
+        }
+
+        private fun classifyUrl(url: String): ImportText {
+            val uri = runCatching { URI(url) }.getOrNull() ?: return Url(url)
+            val host = uri.host?.lowercase()?.removePrefix("www.")?.removePrefix("m.")
+            if ((host in setOf("youtube.com", "music.youtube.com") && uri.path in setOf("/playlist", "/watch")) || host == "youtu.be") {
+                val id = uri.rawQuery.orEmpty().split('&').firstNotNullOfOrNull { part ->
+                    val pair = part.split('=', limit = 2)
+                    if (pair.size != 2 || pair[0] != "list") null else
+                        runCatching { URLDecoder.decode(pair[1], "UTF-8") }.getOrNull()
+                            ?.takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) }
+                }
+                if (id != null) return YouTubePlaylist(id)
+            }
+            if ((host == "soundcloud.com" && uri.path.orEmpty().matches(Regex("/[^/]+/sets/[^/]+/?"))) ||
+                (host == "on.soundcloud.com" && uri.path.orEmpty().matches(Regex("/[^/]+/?")))) {
+                return SoundCloudSet(url)
+            }
+            return Url(url)
         }
 
         /** First `{...}` with "tracks" or `[...]` of tracks; returns its start index and parsed result. */

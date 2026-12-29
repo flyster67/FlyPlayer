@@ -444,10 +444,7 @@ pub(crate) fn probe_duration_cancellable(
 
 #[cfg(unix)]
 fn kill_pid(pid: u32) {
-    // The PID remains protected by active_pid until the owning Child is reaped.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
+    crate::download::kill_pid(pid);
 }
 
 #[cfg(windows)]
@@ -555,10 +552,12 @@ impl Drop for ChildGuard {
             .active_pid
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        if self.child.try_wait().ok().flatten().is_none() {
+            kill_pid(self.child.id());
+        }
         if *active == Some(self.child.id()) {
             *active = None;
         }
-        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -607,6 +606,7 @@ pub(crate) fn output_cancellable_capped(
             "Audio load cancelled",
         ));
     }
+    crate::download::own_process_group(command);
     let child = command.spawn()?;
     *active = Some(child.id());
     drop(active);

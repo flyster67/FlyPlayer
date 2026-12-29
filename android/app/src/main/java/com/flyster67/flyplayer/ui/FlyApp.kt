@@ -1011,6 +1011,29 @@ private fun PlaylistCards(vm: PlayerViewModel, playlistFilter: String, actions: 
                         GlassText("Dedup")
                     }
                 }
+                val offline = vm.playlistOfflineStats(playlist)
+                val download = vm.offlineDownloadState
+                val downloading = download.isDownloading && download.activePlaylistId == playlist.id
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    GlassButton(onClick = {
+                        if (offline.cached > 0) vm.removePlaylistOffline(playlist.id)
+                        else vm.downloadPlaylistOffline(playlist.id)
+                    }, enabled = !downloading && offline.total > 0, modifier = Modifier.height(28.dp)) {
+                        GlassText(if (offline.cached > 0) "Remove Offline" else "Download Offline")
+                    }
+                    if (offline.isPartiallyOffline && !downloading) {
+                        GlassButton(onClick = { vm.downloadPlaylistOffline(playlist.id) }, modifier = Modifier.height(28.dp)) {
+                            GlassText("Resume Download")
+                        }
+                    }
+                    GlassText(if (downloading) "Downloading ${download.completed}/${download.total}..." else "Offline ${offline.cached}/${offline.total}", color = theme.accent)
+                    if (downloading) {
+                        GlassButton(onClick = vm::cancelOfflineDownload, modifier = Modifier.height(28.dp)) { GlassText("Cancel") }
+                    }
+                }
+                if (download.activePlaylistId == playlist.id && download.lastMessage.isNotBlank()) {
+                    GlassText(download.lastMessage, color = theme.border)
+                }
                 if (open && shown.isEmpty()) {
                     Box(Modifier.fillMaxWidth().height(44.dp), contentAlignment = Alignment.Center) {
                         Text("No songs in this playlist yet.", color = theme.border.a(0.45f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
@@ -1510,7 +1533,7 @@ private fun ArtistSheet(vm: PlayerViewModel, onPick: (Track) -> Unit, onEdit: (T
 private fun ModalHost(vm: PlayerViewModel, modal: Modal, settings: UiSettings, onPreview: (UiSettings) -> Unit, onClearPlaylistFilter: () -> Unit, onClose: () -> Unit) {
     val theme = LocalFlyTheme.current
     when (modal) {
-        Modal.Settings -> SettingsModal(settings, onPreview, onClose) { draft ->
+        Modal.Settings -> SettingsModal(vm, settings, onPreview, onClose) { draft ->
             vm.updateUiSettings(draft, onClose)
         }
         is Modal.Picker -> {
@@ -1562,7 +1585,7 @@ private fun ModalHost(vm: PlayerViewModel, modal: Modal, settings: UiSettings, o
 }
 
 @Composable
-private fun SettingsModal(draft: UiSettings, onPreview: (UiSettings) -> Unit, onClose: () -> Unit, onSave: (UiSettings) -> Unit) {
+private fun SettingsModal(vm: PlayerViewModel, draft: UiSettings, onPreview: (UiSettings) -> Unit, onClose: () -> Unit, onSave: (UiSettings) -> Unit) {
     val theme = LocalFlyTheme.current
     var hex by remember { mutableStateOf(draft.customAccentHex) }
     val invalid = hex.isNotBlank() && normalizeHexColor(hex, "").isEmpty()
@@ -1571,6 +1594,9 @@ private fun SettingsModal(draft: UiSettings, onPreview: (UiSettings) -> Unit, on
         Text("FlyPlayer — עברית 123", color = theme.accent, fontFamily = theme.fontFamily, fontSize = 16.sp.scaled(theme.fontScale), fontWeight = FontWeight.SemiBold,
             modifier = Modifier.fillMaxWidth().glassCard(12.dp).padding(if (theme.uiDensity == UiDensity.Compact) 8.dp else 14.dp))
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            ModalTitle("Offline Cache")
+            GlassText("${android.text.format.Formatter.formatFileSize(LocalContext.current, vm.offlineCacheBytes)} · ${vm.offlineTrackCount} cached tracks", color = theme.border)
+            GlassButton(onClick = { vm.clearOfflineCache() }) { GlassText("Clear Offline Cache", color = theme.danger) }
             SettingChoices("Font Choice", FontChoice.entries, draft.fontChoice, { it.label }) { onPreview(draft.copy(fontChoice = it)) }
             SettingChoices("Font Scale", FontScale.entries, draft.fontScale, { it.label }) { onPreview(draft.copy(fontScale = it)) }
             ModalTitle("Glass Theme Preset")
@@ -2134,9 +2160,10 @@ private fun ShareModal(vm: PlayerViewModel, playlistId: String?, onClose: () -> 
         return
     }
     var text by rememberSaveable { mutableStateOf("") }
-    var status by rememberSaveable { mutableStateOf(if (isImport) "Paste Spotify playlist URL, GP1: code, or links (one per line)" else "Creating share code...") }
+    var status by rememberSaveable { mutableStateOf(if (isImport) "Paste a YouTube, SoundCloud or Spotify playlist, GP1: code, or links (one per line)" else "Creating share code...") }
     var busy by remember { mutableStateOf(!isImport) }
     val porting = vm.portProgress != null
+    DisposableEffect(vm) { onDispose { if (isImport) vm.cancelPort() } }
     var scanQr by remember { mutableStateOf(false) }
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         scanQr = granted
@@ -2175,9 +2202,8 @@ private fun ShareModal(vm: PlayerViewModel, playlistId: String?, onClose: () -> 
     val dismiss = {
         if (porting) {
             vm.cancelPort()
-        } else {
-            onClose()
         }
+        onClose()
     }
     GlassModal(onDismiss = dismiss, maxWidth = 420.dp) {
         ModalTitle(if (isImport) "Import Playlist" else "Share Playlist")
@@ -2189,7 +2215,7 @@ private fun ShareModal(vm: PlayerViewModel, playlistId: String?, onClose: () -> 
             ) {
                 Text(progress, color = Color.White, fontFamily = theme.fontFamily, fontSize = 12.5.sp.scaled(theme.fontScale), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 12.dp))
             }
-            GlassButton(onClick = { vm.cancelPort() }, modifier = Modifier.fillMaxWidth().height(30.dp)) {
+            GlassButton(onClick = dismiss, modifier = Modifier.fillMaxWidth().height(30.dp)) {
                 Text("Cancel", color = theme.border.a(0.75f), fontFamily = theme.fontFamily, fontSize = 12.sp.scaled(theme.fontScale))
             }
             return@GlassModal
@@ -2200,7 +2226,7 @@ private fun ShareModal(vm: PlayerViewModel, playlistId: String?, onClose: () -> 
             modifier = Modifier.heightIn(max = 160.dp),
             singleLine = false,
             minHeight = 96,
-            placeholder = if (isImport) "Paste Spotify playlist URL, GP1: code, or links (one per line)" else "",
+            placeholder = if (isImport) "YouTube / SoundCloud / Spotify playlist, GP1: code, or links (one per line)" else "",
         )
         qr?.let { bitmap ->
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -2234,7 +2260,7 @@ private fun ShareModal(vm: PlayerViewModel, playlistId: String?, onClose: () -> 
         }
         ModalButtons(
             cancel = if (isImport) "Cancel" else "Close",
-            onCancel = onClose,
+            onCancel = dismiss,
             confirm = if (isImport) "Extract & Import" else "Copy",
             confirmEnabled = !busy && text.isNotBlank(),
             onConfirm = {
