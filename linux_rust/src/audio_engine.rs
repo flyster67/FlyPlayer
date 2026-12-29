@@ -2015,16 +2015,27 @@ pub(crate) mod tests {
             ..Default::default()
         };
         engine.set_eq(&eq);
-        engine.initialize_backend().unwrap();
-        engine
-            .backend
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .load_file(path.to_str().unwrap())
-            .unwrap();
-        engine.file_loaded = true;
+        let has_audio_device = match engine.initialize_backend() {
+            Ok(()) => {
+                engine
+                    .backend
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .load_file(path.to_str().unwrap())
+                    .unwrap();
+                engine.file_loaded = true;
+                true
+            }
+            Err(_) => {
+                engine.backend = Some(Arc::new(Mutex::new(
+                    audio_miniaudio::AudioEngine::headless(),
+                )));
+                engine.set_eq(&eq);
+                false
+            }
+        };
         assert_eq!(unsafe { fp_ma_eq_is_allocated() }, 1);
         assert!(engine.enter_light_sleep());
         assert!(engine.is_light_sleeping());
@@ -2033,23 +2044,25 @@ pub(crate) mod tests {
         assert_eq!(engine.duration, 0.01);
         assert_eq!(engine.repeat_mode, RepeatMode::All);
         assert!(!engine.enter_light_sleep());
-        engine.seek_absolute(0.007);
-        assert!(!engine.is_light_sleeping());
-        assert!(engine.file_loaded);
-        assert!(engine.paused);
-        assert!(!engine.is_playing);
-        assert_eq!(engine.position, 0.007);
-        assert_eq!(unsafe { fp_ma_eq_is_allocated() }, 1);
-        assert!(
-            (engine.backend.as_ref().unwrap().lock().unwrap().position() - 0.007).abs()
-                < 1.0 / 48000.0
-        );
-        assert!(engine.enter_light_sleep());
+        if has_audio_device {
+            engine.seek_absolute(0.007);
+            assert!(!engine.is_light_sleeping());
+            assert!(engine.file_loaded);
+            assert!(engine.paused);
+            assert!(!engine.is_playing);
+            assert_eq!(engine.position, 0.007);
+            assert_eq!(unsafe { fp_ma_eq_is_allocated() }, 1);
+            assert!(
+                (engine.backend.as_ref().unwrap().lock().unwrap().position() - 0.007).abs()
+                    < 1.0 / 48000.0
+            );
+            assert!(engine.enter_light_sleep());
+        }
         engine.stop();
         assert!(!engine.is_light_sleeping());
         assert!(engine.current_url.is_empty());
         drop(engine);
-        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -168,6 +168,15 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
+    #[cfg(test)]
+    pub(crate) fn headless() -> Self {
+        assert!(!ENGINE_IN_USE.swap(true, Ordering::AcqRel));
+        Self {
+            eof_pending: Box::new(AtomicBool::new(false)),
+            volume: AtomicU32::new(1.0_f32.to_bits()),
+        }
+    }
+
     pub fn with_volume(volume: f32) -> Result<Self, String> {
         ENGINE_IN_USE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
