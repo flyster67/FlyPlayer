@@ -32,6 +32,15 @@ mod ffi {
         pub fn fp_ma_start() -> i32;
         pub fn fp_ma_stop() -> i32;
         pub fn fp_ma_set_volume(volume: f32);
+        pub fn fp_ma_set_eq(coeffs: *const crate::eq::BiquadCoeffs, preamp_gain: f32) -> i32;
+        pub fn fp_ma_clear_eq();
+        pub fn fp_ma_eq_is_allocated() -> i32;
+        pub fn fp_ma_test_volume_ramp(
+            start: f32,
+            target: f32,
+            output: *mut f32,
+            frames: u32,
+        ) -> i32;
         pub fn fp_ma_set_eof_callback(
             callback: Option<extern "C" fn(*mut c_void)>,
             userdata: *mut c_void,
@@ -159,20 +168,21 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    pub fn new() -> Result<Self, String> {
+    pub fn with_volume(volume: f32) -> Result<Self, String> {
         ENGINE_IN_USE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "A miniaudio engine is already active".to_string())?;
 
         let engine = Self {
             eof_pending: Box::new(AtomicBool::new(false)),
-            volume: AtomicU32::new(1.0_f32.to_bits()),
+            volume: AtomicU32::new(clamp_volume(volume).to_bits()),
         };
         engine.initialize_device()?;
         Ok(engine)
     }
 
     pub fn initialize_device(&self) -> Result<(), String> {
+        unsafe { ffi::fp_ma_set_volume(self.volume()) };
         check_status(unsafe { ffi::fp_ma_init() }, "initialization")
             .map_err(|e| format!("{e}. Check the audio output and press Play to retry."))?;
         unsafe {
@@ -273,6 +283,16 @@ impl AudioEngine {
         self.volume.store(volume.to_bits(), Ordering::Release);
     }
 
+    pub fn set_eq(&mut self, config: &crate::eq::EqConfig) {
+        if let Some((coeffs, preamp)) = crate::eq::compute_eq_biquads(config, SAMPLE_RATE as f64) {
+            if unsafe { ffi::fp_ma_set_eq(coeffs.as_ptr(), preamp) } != 0 {
+                unsafe { ffi::fp_ma_clear_eq() };
+            }
+        } else {
+            unsafe { ffi::fp_ma_clear_eq() };
+        }
+    }
+
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Acquire))
     }
@@ -364,6 +384,40 @@ mod tests {
             ) -> i32;
         }
         assert!(!ENGINE_IN_USE.swap(true, Ordering::AcqRel));
+        for (start, target) in [(0.0, 1.0), (1.0, 0.0), (0.2, 0.8), (0.8, 0.2)] {
+            let mut output = vec![0.0; 600 * 2];
+            assert_eq!(
+                unsafe { ffi::fp_ma_test_volume_ramp(start, target, output.as_mut_ptr(), 600) },
+                0
+            );
+            let mut previous = start;
+            for (frame, samples) in output.chunks_exact(2).enumerate() {
+                assert_eq!(samples[0], samples[1]);
+                assert!((samples[0] - previous).abs() <= (target - start).abs() / 576.0 + 1e-6);
+                if target > start {
+                    assert!(samples[0] >= previous);
+                } else {
+                    assert!(samples[0] <= previous);
+                }
+                if frame >= 575 {
+                    assert_eq!(samples[0], target);
+                }
+                previous = samples[0];
+            }
+        }
+        let mut config = crate::eq::EqConfig::default();
+        assert_eq!(unsafe { ffi::fp_ma_eq_is_allocated() }, 0);
+        config.enabled = true;
+        config.bands = crate::eq::EqPreset::Rock.bands();
+        let (coeffs, preamp) = crate::eq::compute_eq_biquads(&config, SAMPLE_RATE as f64).unwrap();
+        assert_eq!(unsafe { ffi::fp_ma_set_eq(coeffs.as_ptr(), preamp) }, 0);
+        assert_eq!(unsafe { ffi::fp_ma_eq_is_allocated() }, 1);
+        assert_eq!(unsafe { ffi::fp_ma_set_eq(coeffs.as_ptr(), preamp) }, 0);
+        unsafe { ffi::fp_ma_clear_eq() };
+        assert_eq!(unsafe { ffi::fp_ma_eq_is_allocated() }, 0);
+        assert_eq!(unsafe { ffi::fp_ma_set_eq(coeffs.as_ptr(), preamp) }, 0);
+        unsafe { ffi::fp_ma_uninit() };
+        assert_eq!(unsafe { ffi::fp_ma_eq_is_allocated() }, 0);
         let mut backend = AudioEngine {
             eof_pending: Box::new(AtomicBool::new(true)),
             volume: AtomicU32::new(1.0_f32.to_bits()),
@@ -402,6 +456,7 @@ mod tests {
             assert!(!backend.device_lost());
         }
         drop(backend);
+        crate::audio_engine::tests::light_sleep_native_wake();
     }
 
     #[test]

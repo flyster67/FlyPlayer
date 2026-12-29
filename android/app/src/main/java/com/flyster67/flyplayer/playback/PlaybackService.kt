@@ -3,8 +3,12 @@ package com.flyster67.flyplayer.playback
 import android.app.PendingIntent
 import android.content.Intent
 import android.media.audiofx.LoudnessEnhancer
+import android.media.audiofx.Equalizer
+import android.media.audiofx.BassBoost
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -47,6 +51,11 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var loudnessEnabled: Boolean = false
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var equalizer: Equalizer? = null
+    private var bassBoost: BassBoost? = null
+    private var eqConfig = EqConfig()
+    private lateinit var lightSleep: LightSleepController
+    private val idleHandler = Handler(Looper.getMainLooper())
     @OptIn(UnstableApi::class)
     private var currentAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var consecutiveErrors = 0
@@ -61,6 +70,12 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         Online.initCacheDir(cacheDir)
         loudnessEnabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_LOUDNESS_NORM, false)
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        eqConfig = EqConfig(
+            prefs.getBoolean("eqEnabled", false), prefs.getString("eqPreset", "Flat") ?: "Flat",
+            List(5) { prefs.getFloat("eqBand$it", 0f) },
+            prefs.getBoolean("bassBoostEnabled", false), prefs.getInt("bassBoostAmount", 0),
+        ).clamped()
         val defaultSources = DefaultMediaSourceFactory(this)
         // YouTube/SoundCloud items carry the page URL; the stream is looked up only when the song is about to play.
         val sources = object : MediaSource.Factory by defaultSources {
@@ -95,6 +110,19 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         timer = SleepTimer(player, sleep)
+        timer?.changeVolume(prefs.getFloat("volume", 1f))
+        lightSleep = LightSleepController(
+            schedule = { delay, runnable -> idleHandler.postDelayed(runnable, delay); Unit },
+            cancel = { idleHandler.removeCallbacksAndMessages(null) },
+            capture = { SleepSnapshot(player.currentMediaItem?.mediaId, player.currentMediaItemIndex, player.currentPosition) },
+            onEnterSleep = {
+                releaseEqEffects()
+                releaseLoudnessEnhancer()
+                prewarmGeneration.incrementAndGet()
+                player.stop()
+            },
+        )
+        lightSleep.onEnabledChanged(prefs.getBoolean(PREF_AUTO_SLEEP, true))
         player.addListener(playerListener(player))
         player.addAnalyticsListener(object : AnalyticsListener {
             override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
@@ -107,10 +135,12 @@ class PlaybackService : MediaSessionService() {
             override fun onAudioSessionIdChanged(eventTime: AnalyticsListener.EventTime, audioSessionId: Int) {
                 currentAudioSessionId = audioSessionId
                 applyLoudnessEnhancer(audioSessionId, loudnessEnabled)
+                applyEqEffects()
             }
         })
         currentAudioSessionId = player.audioSessionId
         applyLoudnessEnhancer(currentAudioSessionId, loudnessEnabled)
+        applyEqEffects()
 
         val openApp = PendingIntent.getActivity(
             this,
@@ -122,6 +152,62 @@ class PlaybackService : MediaSessionService() {
             .setSessionActivity(openApp)
             .setCallback(RestoreUriCallback())
             .build()
+    }
+
+    private fun releaseEqEffects() {
+        try { equalizer?.release() } catch (_: Throwable) { }
+        equalizer = null
+        try { bassBoost?.release() } catch (_: Throwable) { }
+        bassBoost = null
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun applyEqEffects() {
+        releaseEqEffects()
+        val sessionId = currentAudioSessionId
+        if (lightSleep.isSleeping || sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
+        if (eqConfig.needsEqualizerEffect()) {
+            try {
+                val effect = Equalizer(0, sessionId)
+                equalizer = effect
+                val frequencies = IntArray(effect.numberOfBands.toInt()) { effect.getCenterFreq(it.toShort()) / 1000 }
+                val range = effect.bandLevelRange
+                eqConfig.mapToDeviceBands(frequencies, range[0], range[1]).forEachIndexed { index, level ->
+                    effect.setBandLevel(index.toShort(), level)
+                }
+                effect.enabled = true
+            } catch (_: Throwable) {
+                try { equalizer?.release() } catch (_: Throwable) { }
+                equalizer = null
+            }
+        }
+        if (eqConfig.needsBassBoostEffect()) {
+            try {
+                val effect = BassBoost(0, sessionId)
+                bassBoost = effect
+                effect.setStrength((eqConfig.bassBoostAmount * 10).coerceIn(0, 1000).toShort())
+                effect.enabled = true
+            } catch (_: Throwable) {
+                try { bassBoost?.release() } catch (_: Throwable) { }
+                bassBoost = null
+            }
+        }
+    }
+
+    private fun wakePlayer(player: Player, restore: Boolean = true) {
+        val saved = lightSleep.onUserActionWake() ?: return
+        if (restore && saved.mediaIndex in 0 until player.mediaItemCount &&
+            player.currentMediaItemIndex == saved.mediaIndex &&
+            player.getMediaItemAt(saved.mediaIndex).mediaId == saved.mediaId
+        ) player.seekTo(saved.mediaIndex, saved.positionMs)
+        if (player.mediaItemCount > 0) player.prepare()
+        applyLoudnessEnhancer(currentAudioSessionId, loudnessEnabled)
+        applyEqEffects()
+    }
+
+    private fun updateLightSleep(player: Player) {
+        if (player.playWhenReady && lightSleep.isSleeping) wakePlayer(player)
+        lightSleep.onPlaybackStateChanged(player.isPlaying || player.playbackState == Player.STATE_BUFFERING, player.playWhenReady)
     }
 
     private fun releaseLoudnessEnhancer() {
@@ -136,7 +222,7 @@ class PlaybackService : MediaSessionService() {
     @OptIn(UnstableApi::class)
     private fun applyLoudnessEnhancer(sessionId: Int, enabled: Boolean) {
         releaseLoudnessEnhancer()
-        if (!enabled || sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
+        if (!enabled || lightSleep.isSleeping || sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
         try {
             val enhancer = LoudnessEnhancer(sessionId)
             loudnessEnhancer = enhancer
@@ -191,13 +277,16 @@ class PlaybackService : MediaSessionService() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED) timer?.onTrackEnd()
+            updateLightSleep(player)
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             timer?.onPlayWhenReadyChanged(playWhenReady)
+            updateLightSleep(player)
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            updateLightSleep(player)
             if (isPlaying) {
                 consecutiveErrors = 0
                 scheduleNextPrewarm(player)
@@ -245,6 +334,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        if (::lightSleep.isInitialized) lightSleep.destroy()
+        releaseEqEffects()
         timer?.set(SleepTimerOption.Off)
         timer = null
         releaseLoudnessEnhancer()
@@ -267,6 +358,9 @@ class PlaybackService : MediaSessionService() {
         ): MediaSession.ConnectionResult {
             val commands = super.onConnect(session, controller).availableSessionCommands.buildUpon()
                 .add(SessionCommand(ACTION_SET_LOUDNESS_NORM, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_SET_AUTO_SLEEP, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_SET_JAM_ACTIVE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_SET_EQ, Bundle.EMPTY))
                 .build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(commands)
@@ -279,6 +373,29 @@ class PlaybackService : MediaSessionService() {
             customCommand: SessionCommand,
             args: Bundle,
         ): ListenableFuture<SessionResult> {
+            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            when (customCommand.customAction) {
+                ACTION_SET_AUTO_SLEEP -> {
+                    val enabled = args.getBoolean("enabled", true)
+                    prefs.edit().putBoolean(PREF_AUTO_SLEEP, enabled).apply()
+                    lightSleep.onEnabledChanged(enabled)
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                ACTION_SET_JAM_ACTIVE -> {
+                    lightSleep.onJamActiveChanged(args.getBoolean("active", false))
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                ACTION_SET_EQ -> {
+                    eqConfig = EqConfig(args.getBoolean("eqEnabled"), args.getString("eqPreset") ?: "Flat",
+                        args.getFloatArray("eqBands")?.toList() ?: List(5) { 0f },
+                        args.getBoolean("bassBoostEnabled"), args.getInt("bassBoostAmount")).clamped()
+                    prefs.edit().putBoolean("eqEnabled", eqConfig.enabled).putString("eqPreset", eqConfig.preset)
+                        .putBoolean("bassBoostEnabled", eqConfig.bassBoostEnabled).putInt("bassBoostAmount", eqConfig.bassBoostAmount)
+                        .also { editor -> eqConfig.bands.forEachIndexed { index, gain -> editor.putFloat("eqBand$index", gain) } }.apply()
+                    applyEqEffects()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+            }
             if (customCommand.customAction != ACTION_SET_LOUDNESS_NORM) {
                 return super.onCustomCommand(session, controller, customCommand, args)
             }
@@ -287,6 +404,23 @@ class PlaybackService : MediaSessionService() {
                 .putBoolean(PREF_LOUDNESS_NORM, loudnessEnabled).apply()
             applyLoudnessEnhancer(currentAudioSessionId, loudnessEnabled)
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onPlayerCommandRequest(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            playerCommand: Int,
+        ): Int {
+            when (playerCommand) {
+                Player.COMMAND_PLAY_PAUSE, Player.COMMAND_PREPARE -> wakePlayer(session.player)
+                Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD,
+                Player.COMMAND_SET_MEDIA_ITEM, Player.COMMAND_CHANGE_MEDIA_ITEMS -> wakePlayer(session.player, restore = false)
+            }
+            return SessionResult.RESULT_SUCCESS
         }
 
         override fun onAddMediaItems(
@@ -310,6 +444,10 @@ class PlaybackService : MediaSessionService() {
             .setAllowCrossProtocolRedirects(true)
 
         const val ACTION_SET_LOUDNESS_NORM = "flyplayer.SET_LOUDNESS_NORM"
+        const val ACTION_SET_AUTO_SLEEP = "flyplayer.SET_AUTO_SLEEP"
+        const val ACTION_SET_JAM_ACTIVE = "flyplayer.SET_JAM_ACTIVE"
+        const val ACTION_SET_EQ = "flyplayer.SET_EQ"
+        const val PREF_AUTO_SLEEP = "autoSleep"
         const val EXTRA_LOUDNESS_ENABLED = "enabled"
         const val PREFS_NAME = "flyplayer"
         const val PREF_LOUDNESS_NORM = "loudness_norm"

@@ -25,6 +25,7 @@ internal data class SleepState(
 internal class SleepTimer(private val player: Player, private val state: MutableStateFlow<SleepState>) : Runnable {
     private val handler = Handler(Looper.getMainLooper())
     private var baseVolume: Float? = null
+    private var uiVolume = 1f
 
     fun set(option: SleepTimerOption, expired: Boolean = false) {
         handler.removeCallbacks(this)
@@ -32,7 +33,7 @@ internal class SleepTimer(private val player: Player, private val state: Mutable
         state.value = SleepState(option, deadline = duration?.plus(SystemClock.elapsedRealtime()),
             expirations = state.value.expirations + if (expired) 1 else 0, expired = expired)
         if (expired) player.pause()
-        baseVolume?.let { player.volume = it }
+        baseVolume?.let { player.volume = perceptualVolumeGain(it) }
         baseVolume = null
         if (duration != null) run()
     }
@@ -46,8 +47,9 @@ internal class SleepTimer(private val player: Player, private val state: Mutable
         if (!ready && baseVolume != null && !state.value.expired) set(SleepTimerOption.Off)
     }
 
-    fun changeVolume(volume: Float) {
-        if (baseVolume != null) baseVolume = volume else player.volume = volume
+    fun changeVolume(uiVolume: Float) {
+        this.uiVolume = if (uiVolume.isFinite()) uiVolume.coerceIn(0f, 1f) else 0f
+        if (baseVolume != null) baseVolume = this.uiVolume else player.volume = perceptualVolumeGain(this.uiVolume)
     }
 
     override fun run() {
@@ -59,9 +61,9 @@ internal class SleepTimer(private val player: Player, private val state: Mutable
         }
         state.value = state.value.copy(remainingSec = ((remaining + 999) / 1000).toInt())
         if (remaining <= SLEEP_FADE_MS) {
-            val base = baseVolume ?: player.volume.also { baseVolume = it }
+            val base = baseVolume ?: uiVolume.also { baseVolume = it }
             val interval = SLEEP_FADE_MS / SLEEP_FADE_STEPS
-            player.volume = computeSleepFadeVolume(base, ((SLEEP_FADE_MS - remaining) / interval).toInt(), SLEEP_FADE_STEPS)
+            player.volume = perceptualVolumeGain(computeSleepFadeVolume(base, ((SLEEP_FADE_MS - remaining) / interval).toInt(), SLEEP_FADE_STEPS))
             handler.postDelayed(this, minOf(interval, remaining))
         } else {
             handler.postDelayed(this, minOf(1_000L, remaining - SLEEP_FADE_MS))

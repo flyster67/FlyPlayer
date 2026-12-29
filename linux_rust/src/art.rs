@@ -115,6 +115,13 @@ impl Drop for ArtManager {
 }
 
 impl ArtManager {
+    pub fn evict_except(&self, keep_url: Option<&str>) {
+        self.cache
+            .lock()
+            .unwrap()
+            .entries
+            .retain(|(url, _)| Some(url.as_str()) == keep_url);
+    }
     pub fn new(on_art: Arc<dyn Fn(ArtResult) + Send + Sync>) -> Self {
         Self::with_cache_dir(default_cache_dir(), on_art)
     }
@@ -166,7 +173,8 @@ impl ArtManager {
                             let Ok(guard) = rx_ref.lock() else { break };
                             guard.recv()
                         };
-                        let Ok((url, include_cover, gen)) = job else { break };
+                        let Ok((url, include_cover, gen)) = job else { break;
+                        };
 
                         let is_stale = |url: &str| {
                             url_gens_ref

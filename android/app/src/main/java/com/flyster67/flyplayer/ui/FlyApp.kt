@@ -135,6 +135,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import java.util.Locale
+import com.flyster67.flyplayer.playback.EqConfig
+import com.flyster67.flyplayer.playback.EqPreset
 
 private const val SWIPE_THRESHOLD_PX = 120f
 
@@ -174,6 +178,7 @@ private sealed interface Modal {
     data object Settings : Modal
     data object Jam : Modal
     data object SleepTimer : Modal
+    data object Equalizer : Modal
     data class TagEditor(val track: Track) : Modal
 }
 
@@ -373,7 +378,7 @@ fun FlyApp(vm: PlayerViewModel) {
                             LibraryCard(vm, source, settings.displayName, query, { query = it }, playlistQuery, { playlistQuery = it }, hasAudio, permanentlyDenied, actions, Modifier.weight(5f).fillMaxSize())
                             Box(Modifier.weight(4f).fillMaxSize().glassCard(fillAlpha = maxOf(theme.opacity * 0.50f, 0.12f))) {
                                 NowPlaying(vm, art, ambient, onAddToPlaylist = actions.onPick,
-                                    onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onSleepTimer = { modal = Modal.SleepTimer }, onCollapse = null)
+                                    onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onSleepTimer = { modal = Modal.SleepTimer }, onEqualizer = { modal = Modal.Equalizer }, onCollapse = null)
                             }
                         }
                     } else {
@@ -392,7 +397,7 @@ fun FlyApp(vm: PlayerViewModel) {
                     ) {
                         Box(Modifier.fillMaxSize().padding(12.dp).glassCard(fillAlpha = maxOf(theme.opacity * 0.50f, 0.12f))) {
                             NowPlaying(vm, art, ambient, onAddToPlaylist = actions.onPick,
-                                onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onSleepTimer = { modal = Modal.SleepTimer }, onCollapse = { expanded = false })
+                                onLyrics = { vm.openLyrics(it); modal = Modal.Lyrics(it) }, onQueue = { modal = Modal.Queue }, onSleepTimer = { modal = Modal.SleepTimer }, onEqualizer = { modal = Modal.Equalizer }, onCollapse = { expanded = false })
                         }
                     }
                 }
@@ -1174,7 +1179,7 @@ private fun PlayButton(vm: PlayerViewModel, size: Int) {
 /** Desktop right glass card. [onCollapse] is null in the wide side-by-side layout. */
 @Composable
 private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, onAddToPlaylist: (Track) -> Unit,
-    onLyrics: (Track) -> Unit, onQueue: () -> Unit, onSleepTimer: () -> Unit, onCollapse: (() -> Unit)?) {
+    onLyrics: (Track) -> Unit, onQueue: () -> Unit, onSleepTimer: () -> Unit, onEqualizer: () -> Unit, onCollapse: (() -> Unit)?) {
     val theme = LocalFlyTheme.current
     val position = rememberPositionMs(vm)
     var dragFraction by remember { mutableFloatStateOf(-1f) }
@@ -1263,6 +1268,9 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
             GlassButton(onClick = onQueue, modifier = Modifier.height(32.dp), contentDescription = "Queue") {
                 GlassText("Queue")
             }
+            GlassButton(onClick = onEqualizer, active = vm.uiSettings.toEqConfig().isActive(), modifier = Modifier.height(32.dp), contentDescription = "Equalizer") {
+                GlassText("EQ")
+            }
             val sleepActive = vm.sleepTimerOption != SleepTimerOption.Off
             val sleepLabel = when {
                 vm.sleepTimerOption == SleepTimerOption.EndOfTrack -> "End"
@@ -1346,8 +1354,9 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(VolumeIcon, contentDescription = null, tint = theme.border.a(0.68f), modifier = Modifier.size(15.dp))
+                val displayVol = (if (volumeDrag >= 0f) volumeDrag else vm.volume).coerceIn(0f, 1f)
                 HairlineSlider(
-                    value = if (volumeDrag >= 0f) volumeDrag else vm.volume,
+                    value = displayVol,
                     onMove = { value ->
                         volumeDrag = value
                         vm.changeVolume(value)
@@ -1359,6 +1368,7 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
                     modifier = Modifier.width(128.dp),
                     label = "Volume",
                 )
+                Text("${(displayVol * 100f).roundToInt()}%", color = theme.border, fontSize = 11.sp.scaled(theme.fontScale), fontFamily = theme.fontFamily)
                 GlassButton(
                     onClick = { current?.let(onAddToPlaylist) },
                     modifier = Modifier.widthIn(min = 96.dp).height(30.dp),
@@ -1546,6 +1556,7 @@ private fun ModalHost(vm: PlayerViewModel, modal: Modal, settings: UiSettings, o
         Modal.Stats -> StatsModal(vm, onClose)
         Modal.Jam -> JamModal(vm, onClose)
         Modal.SleepTimer -> SleepTimerModal(vm, onClose)
+        Modal.Equalizer -> EqualizerModal(vm, onClose)
         is Modal.TagEditor -> TagEditorModal(vm, modal.track, onClose)
     }
 }
@@ -1594,6 +1605,9 @@ private fun SettingsModal(draft: UiSettings, onPreview: (UiSettings) -> Unit, on
             SettingChoices("Loudness Normalization", listOf(false, true), draft.loudnessNorm, { if (it) "On" else "Off" }) {
                 onPreview(draft.copy(loudnessNorm = it))
             }
+            SettingChoices("Auto Light Sleep", listOf(true, false), draft.autoSleep, { if (it) "On" else "Off" }) {
+                onPreview(draft.copy(autoSleep = it))
+            }
             SettingChoices("YouTube Radio Autoplay", listOf(false, true), draft.radioAutoplay, { if (it) "On" else "Off" }) {
                 onPreview(draft.copy(radioAutoplay = it))
             }
@@ -1616,6 +1630,40 @@ private fun <T> SettingChoices(title: String, choices: List<T>, selected: T, lab
                 GlassText(label(choice), if (choice == selected) theme.accent else theme.border)
             }
         }
+    }
+}
+
+@Composable
+private fun EqualizerModal(vm: PlayerViewModel, onClose: () -> Unit) {
+    val theme = LocalFlyTheme.current
+    val config = vm.uiSettings.toEqConfig()
+    GlassModal(onDismiss = onClose, maxWidth = 420.dp) {
+        ModalTitle("Equalizer")
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            SettingChoices("Equalizer", listOf(true, false), config.enabled, { if (it) "On" else "Off" }) {
+                vm.updateEq(config.copy(enabled = it))
+            }
+            SettingChoices("Preset", EqPreset.entries, EqPreset.entries.find { it.label == config.preset }, { it?.label ?: "Custom" }) { preset ->
+                if (preset != null) vm.updateEq(config.copy(preset = preset.label, bands = preset.bands))
+            }
+            listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz").forEachIndexed { index, label ->
+                Text("$label: ${String.format(Locale.US, "%+.1f", config.bands[index])} dB", color = theme.border, fontFamily = theme.fontFamily)
+                val update: (Float) -> Unit = { fraction ->
+                    val latest = vm.uiSettings.toEqConfig()
+                    val bands = latest.bands.toMutableList().apply { set(index, fraction * 24f - 12f) }
+                    vm.updateEq(latest.copy(preset = "Custom", bands = bands))
+                }
+                HairlineSlider((config.bands[index] + 12f) / 24f, update, update, Modifier.fillMaxWidth(), "$label gain (-12 to +12 dB)")
+            }
+            SettingChoices("Bass Boost", listOf(true, false), config.bassBoostEnabled, { if (it) "On" else "Off" }) {
+                vm.updateEq(config.copy(bassBoostEnabled = it))
+            }
+            Text("Bass Boost: ${config.bassBoostAmount}%", color = theme.border, fontFamily = theme.fontFamily)
+            val updateBass: (Float) -> Unit = { vm.updateEq(vm.uiSettings.toEqConfig().copy(bassBoostAmount = (it * 100f).roundToInt())) }
+            HairlineSlider(config.bassBoostAmount / 100f, updateBass, updateBass, Modifier.fillMaxWidth(), "Bass Boost (0 to 100%)")
+            Text("Pre-amp: ${String.format(Locale.US, "%.1f", config.preampHeadroomDb())} dB", color = theme.accent, fontFamily = theme.fontFamily)
+        }
+        ModalButtons("Reset", { vm.updateEq(EqConfig()) }, "Close", onClose)
     }
 }
 

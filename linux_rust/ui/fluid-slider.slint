@@ -1,6 +1,7 @@
 export component FluidSlider inherits Rectangle {
     in-out property <float> value: 0.0;
     in property <float> maximum: 100.0;
+    in property <float> wheel-step: 0.0;
     in property <color> fill-color;
     in property <color> glass-color;
     in property <bool> center-out: false;
@@ -63,6 +64,19 @@ export component FluidSlider inherits Rectangle {
     }
 
     touch := TouchArea {
+        scroll-event(ev) => {
+            if (root.wheel-step > 0 && root.maximum > 0) {
+                if (ev.delta-y > 0px) {
+                    root.value = clamp(root.value + root.wheel-step, 0.0, root.maximum);
+                } else if (ev.delta-y < 0px) {
+                    root.value = clamp(root.value - root.wheel-step, 0.0, root.maximum);
+                }
+                root.moved(root.value);
+                root.released(root.value);
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
         enabled: root.maximum > 0;
         mouse-cursor: self.enabled ? pointer : default;
         moved => {

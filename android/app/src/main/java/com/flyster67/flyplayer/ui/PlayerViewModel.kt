@@ -334,6 +334,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 uiSettings = cleaned
                 prefs.edit().putBoolean(PlaybackService.PREF_LOUDNESS_NORM, cleaned.loudnessNorm).apply()
                 sendLoudnessCommand(controller, cleaned.loudnessNorm)
+                syncAudioSettings(controller)
                 if (viewModelScope.isActive) onSaved()
             }
         }
@@ -345,6 +346,42 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         runCatching {
             player.sendCustomCommand(SessionCommand(PlaybackService.ACTION_SET_LOUDNESS_NORM, Bundle.EMPTY), args)
         }
+    }
+
+    fun updateEq(config: com.flyster67.flyplayer.playback.EqConfig) {
+        val clean = config.clamped()
+        val settings = uiSettings.copy(eqEnabled = clean.enabled, eqPreset = clean.preset, eqBands = clean.bands,
+            bassBoostEnabled = clean.bassBoostEnabled, bassBoostAmount = clean.bassBoostAmount)
+        uiSettings = settings
+        syncAudioSettings(controller)
+        saveScope.launch {
+            saveLock.withLock { commit("equalizer") { uiSettingsStore.save(settings) } }
+        }
+    }
+
+    private fun syncAudioSettings(player: MediaController?) {
+        val config = uiSettings.toEqConfig()
+        prefs.edit().putBoolean(PlaybackService.PREF_AUTO_SLEEP, uiSettings.autoSleep)
+            .putBoolean("eqEnabled", config.enabled).putString("eqPreset", config.preset)
+            .putBoolean("bassBoostEnabled", config.bassBoostEnabled).putInt("bassBoostAmount", config.bassBoostAmount)
+            .also { editor -> config.bands.forEachIndexed { index, gain -> editor.putFloat("eqBand$index", gain) } }.apply()
+        sendAudioCommand(player, PlaybackService.ACTION_SET_AUTO_SLEEP, Bundle().apply { putBoolean("enabled", uiSettings.autoSleep) })
+        sendAudioCommand(player, PlaybackService.ACTION_SET_EQ, Bundle().apply {
+            putBoolean("eqEnabled", config.enabled)
+            putString("eqPreset", config.preset)
+            putFloatArray("eqBands", config.bands.toFloatArray())
+            putBoolean("bassBoostEnabled", config.bassBoostEnabled)
+            putInt("bassBoostAmount", config.bassBoostAmount)
+        })
+        syncJamActive()
+    }
+
+    private fun sendAudioCommand(player: MediaController?, action: String, args: Bundle) {
+        runCatching { player?.sendCustomCommand(SessionCommand(action, Bundle.EMPTY), args) }
+    }
+
+    private fun syncJamActive() {
+        sendAudioCommand(controller, PlaybackService.ACTION_SET_JAM_ACTIVE, Bundle().apply { putBoolean("active", jamRole != JamRole.Idle) })
     }
 
     private val localMetadata = LocalMetadataStore(app.filesDir)
@@ -477,7 +514,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var durationMs by mutableLongStateOf(0L)
         private set
-    var volume by mutableFloatStateOf(prefs.getFloat("volume", 1f))
+    var volume by mutableFloatStateOf(prefs.getFloat("volume", 1f).let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f })
         private set
 
     private val controllerFuture = MediaController.Builder(
@@ -580,6 +617,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             PlaybackService.timer?.changeVolume(volume)
             controller = connected
             sendLoudnessCommand(connected, uiSettings.loudnessNorm)
+            syncAudioSettings(connected)
             sync(connected)
             pendingDeepLinkJamCode?.let { code ->
                 pendingDeepLinkJamCode = null
@@ -1145,6 +1183,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val relay = uiSettings.jamRelayUrl.ifBlank { DEFAULT_JAM_RELAY_URL }
         val code = jamClient.host(relay, jamInbox())
         jamRole = JamRole.Host
+        syncJamActive()
         jamRoomCode = code
         publishJamState()
         return code
@@ -1168,6 +1207,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         jamClient.leave()
         playbackGeneration.incrementAndGet()
         jamRole = JamRole.Idle
+        syncJamActive()
         jamRoomCode = null
         jamStatus = ""
         jamError = null
@@ -1202,6 +1242,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (jamClient.isCurrent(inbox)) when (event) {
                 is JamEvent.Connected -> {
                     jamRole = event.role
+                    syncJamActive()
                     jamRoomCode = event.code
                     jamError = null
                 }
@@ -1437,6 +1478,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 publishJamState(player, paused = true)
             }
         } else {
+            if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()
             player.play()
             if (jamClient.role() == JamRole.Host && !applyingRemoteJam) {
                 publishJamState(player, paused = false)
@@ -1455,6 +1497,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun seekTo(positionMs: Long) {
         val player = controller ?: return
         player.seekTo(positionMs)
+        if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()
         persistSession(player, explicitPosSec = positionMs.coerceAtLeast(0L) / 1000.0)
         if (jamRole == JamRole.Host && !applyingRemoteJam) {
             publishJamState(player, posSecs = positionMs.coerceAtLeast(0L) / 1000.0)
@@ -1462,7 +1505,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun changeVolume(value: Float) {
-        volume = value.coerceIn(0f, 1f)
+        volume = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
         PlaybackService.timer?.changeVolume(volume)
         prefs.edit().putFloat("volume", volume).apply()
     }
@@ -1853,6 +1896,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         persistSession()
         jamClient.leave()
+        jamRole = JamRole.Idle
+        syncJamActive()
         radioJob?.cancel()
         radioJob = null
         cancelSpeculativePrewarm()

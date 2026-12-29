@@ -602,7 +602,17 @@ data class UiSettings(
     val loudnessNorm: Boolean = false,
     val radioAutoplay: Boolean = false,
     val jamRelayUrl: String = "",
+    val autoSleep: Boolean = true,
+    val eqEnabled: Boolean = false,
+    val eqPreset: String = "Flat",
+    val eqBands: List<Float> = listOf(0f, 0f, 0f, 0f, 0f),
+    val bassBoostEnabled: Boolean = false,
+    val bassBoostAmount: Int = 0,
 ) {
+    fun toEqConfig() = com.flyster67.flyplayer.playback.EqConfig(
+        eqEnabled, eqPreset, eqBands, bassBoostEnabled, bassBoostAmount,
+    ).clamped()
+
     fun effectiveAccentHex(): String = if (customAccentHex.isNotBlank()) {
         normalizeHexColor(customAccentHex, themePreset.accentHex)
     } else {
@@ -626,6 +636,15 @@ class UiSettingsStore(private val file: File) {
             loudnessNorm = json.optBoolean("loudnessNorm", defaults.loudnessNorm),
             radioAutoplay = json.optBoolean("radioAutoplay", defaults.radioAutoplay),
             jamRelayUrl = json.optString("jamRelayUrl", defaults.jamRelayUrl).trim(),
+            autoSleep = json.optBoolean("autoSleep", true),
+            eqEnabled = json.optBoolean("eqEnabled", false),
+            eqPreset = json.optString("eqPreset", "Flat"),
+            eqBands = List(5) { index ->
+                (json.optJSONArray("eqBands")?.optDouble(index, 0.0) ?: 0.0).toFloat()
+                    .let { if (it.isFinite()) it.coerceIn(-12f, 12f) else 0f }
+            },
+            bassBoostEnabled = json.optBoolean("bassBoostEnabled", false),
+            bassBoostAmount = json.optInt("bassBoostAmount", 0).coerceIn(0, 100),
         ).also { loadFailed = false }
     } catch (_: Exception) {
         loadFailed = true
@@ -645,6 +664,12 @@ class UiSettingsStore(private val file: File) {
             .put("loudnessNorm", settings.loudnessNorm)
             .put("radioAutoplay", settings.radioAutoplay)
             .put("jamRelayUrl", settings.jamRelayUrl.trim())
+            .put("autoSleep", settings.autoSleep)
+            .put("eqEnabled", settings.eqEnabled)
+            .put("eqPreset", settings.eqPreset)
+            .put("eqBands", JSONArray(settings.toEqConfig().bands))
+            .put("bassBoostEnabled", settings.bassBoostEnabled)
+            .put("bassBoostAmount", settings.toEqConfig().bassBoostAmount)
         writeJson(file, json.toString(2))
     }
 }

@@ -439,6 +439,12 @@ fn same_local_path(left: &str, right: &str) -> bool {
 }
 
 pub struct AudioEngine {
+    light_sleeping: bool,
+    sleep_resume_url: String,
+    sleep_resume_position: f64,
+    sleep_resume_duration: f64,
+    eq_config: crate::eq::EqConfig,
+    pub activity_generation: u64,
     backend: Option<Arc<Mutex<audio_miniaudio::AudioEngine>>>,
     generation: Arc<AtomicU64>,
     loaders: Arc<Mutex<LoaderQueue>>,
@@ -469,7 +475,8 @@ pub struct AudioEngine {
     on_wakeup: Arc<dyn Fn() + Send + Sync>,
     tick: TickControl,
     tick_thread: Option<JoinHandle<()>>,
-    loader: Option<mpsc::Sender<()>>,
+    loader: Option<()>,
+    loader_control: Option<mpsc::Sender<()>>,
     file_loaded: bool,
     pcm_seek_offset: f64,
     pub repeat_mode: RepeatMode,
@@ -486,6 +493,12 @@ impl AudioEngine {
     pub fn new<F: Fn() + Send + Sync + 'static>(on_wakeup: F) -> Result<Self, String> {
         let (event_tx, event_rx) = mpsc::channel();
         Ok(Self {
+            light_sleeping: false,
+            sleep_resume_url: String::new(),
+            sleep_resume_position: 0.0,
+            sleep_resume_duration: 0.0,
+            eq_config: crate::eq::EqConfig::default(),
+            activity_generation: 0,
             backend: None,
             generation: Arc::new(AtomicU64::new(0)),
             loaders: Arc::default(),
@@ -517,6 +530,7 @@ impl AudioEngine {
             tick: Arc::new((Mutex::new(TickState::default()), Condvar::new())),
             tick_thread: None,
             loader: None,
+            loader_control: None,
             file_loaded: false,
             pcm_seek_offset: 0.0,
             repeat_mode: RepeatMode::Off,
@@ -553,10 +567,18 @@ impl AudioEngine {
 
     fn initialize_backend(&mut self) -> Result<(), String> {
         if let Some(backend) = &self.backend {
-            return backend.lock().unwrap().initialize_device();
+            let mut backend = backend.lock().unwrap();
+            backend.set_volume(crate::eq::perceptual_volume_gain(
+                self.volume as f32 / 100.0,
+            ));
+            backend.initialize_device()?;
+            backend.set_eq(&self.eq_config);
+            return Ok(());
         }
-        let mut backend = audio_miniaudio::AudioEngine::new()?;
-        backend.set_volume(self.volume as f32 / 100.0);
+        let mut backend = audio_miniaudio::AudioEngine::with_volume(
+            crate::eq::perceptual_volume_gain(self.volume as f32 / 100.0),
+        )?;
+        backend.set_eq(&self.eq_config);
         let tick = Arc::clone(&self.tick);
         let on_wakeup = Arc::clone(&self.on_wakeup);
         let tick_thread = thread::Builder::new()
@@ -594,6 +616,110 @@ impl AudioEngine {
         self.mutating_file
             .as_deref()
             .is_some_and(|p| same_local_path(p, path))
+    }
+
+    pub fn set_eq(&mut self, config: &crate::eq::EqConfig) {
+        self.eq_config = config.clone();
+        if !self.light_sleeping {
+            if let Some(backend) = &self.backend {
+                backend.lock().unwrap().set_eq(config);
+            }
+        }
+    }
+
+    pub fn is_light_sleeping(&self) -> bool {
+        self.light_sleeping
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        !self.paused && self.autoplay_on_load && self.loader.is_some()
+    }
+
+    pub fn enter_light_sleep(&mut self) -> bool {
+        if self.light_sleeping || self.is_playing || self.autoplay_on_load || self.is_buffering() {
+            return false;
+        }
+        self.sleep_resume_url = self.current_url.clone();
+        self.sleep_resume_position = self.position;
+        self.sleep_resume_duration = self.duration;
+        self.cancel_pending();
+        self.cancel_gapless();
+        if let Some(backend) = &self.backend {
+            backend.lock().unwrap().release_device();
+        }
+        self.file_loaded = false;
+        self.is_playing = false;
+        self.autoplay_on_load = false;
+        self.light_sleeping = true;
+        trim_allocator();
+        true
+    }
+
+    pub fn wake_from_light_sleep(&mut self, resume_play: bool, seek_to: Option<f64>) -> bool {
+        if !self.light_sleeping {
+            return false;
+        }
+        self.light_sleeping = false;
+        self.current_url = self.sleep_resume_url.clone();
+        self.position = self.sleep_resume_position;
+        self.duration = self.sleep_resume_duration;
+        if self.current_url.is_empty() {
+            return true;
+        }
+        let target = seek_to
+            .filter(|position| position.is_finite())
+            .unwrap_or(self.position)
+            .max(0.0);
+        let target = if self.duration > 0.0 {
+            target.min(self.duration)
+        } else {
+            target
+        };
+        self.position = target;
+        self.paused = !resume_play;
+        self.autoplay_on_load = resume_play;
+        if let Err(error) = self.initialize_backend() {
+            self.light_sleeping = true;
+            self.autoplay_on_load = false;
+            self.load_events()
+                .send(EngineEvent::Update(AudioUpdate::Error(error)));
+            return true;
+        }
+        let url = self.current_url.clone();
+        if audio_ffmpeg::is_native_miniaudio_ext(&url) && !self.loudness_norm {
+            let result = {
+                let mut backend = self.backend.as_ref().unwrap().lock().unwrap();
+                backend
+                    .load_file(&url)
+                    .and_then(|()| backend.seek_seconds(target, resume_play))
+            };
+            if let Err(error) = result {
+                self.autoplay_on_load = false;
+                self.load_events()
+                    .send(EngineEvent::Update(AudioUpdate::Error(error)));
+                return true;
+            }
+            self.file_loaded = true;
+            self.is_playing = resume_play;
+            self.set_ticking(resume_play, false);
+            self.load_events()
+                .send(EngineEvent::Update(AudioUpdate::PlayState(resume_play)));
+            if !resume_play {
+                self.load_events()
+                    .send(EngineEvent::Update(AudioUpdate::Paused));
+            }
+        } else {
+            self.pcm_seek_offset = target;
+            self.backend.as_ref().unwrap().lock().unwrap().pcm_reset();
+            self.spawn_loader(target, self.duration <= 0.0, LoadTier::Fast);
+            if resume_play {
+                self.load_events()
+                    .send(EngineEvent::Update(AudioUpdate::Buffering(true)));
+            }
+        }
+        self.load_events()
+            .send(EngineEvent::Update(AudioUpdate::Position(target)));
+        true
     }
 
     /// Disarm the matching slot on the UI thread. Its handles and worker are
@@ -922,6 +1048,8 @@ impl AudioEngine {
         if source_url.trim().is_empty() || self.file_is_mutating(source_url) {
             return;
         }
+        self.light_sleeping = false;
+        self.activity_generation = self.activity_generation.wrapping_add(1);
         // A failed prebuffer has no PCM to hand off, but its URL must not be reopened.
         let forbidden = self.gapless.as_ref().and_then(|slot| {
             if slot.source_url == source_url
@@ -1340,7 +1468,10 @@ impl AudioEngine {
             }
         });
         match LoaderQueue::submit(&self.loaders, job) {
-            Ok(()) => self.loader = Some(cancel),
+            Ok(()) => {
+                self.loader = Some(());
+                self.loader_control = Some(cancel);
+            }
             Err(error) => self
                 .load_events()
                 .send(EngineEvent::Update(AudioUpdate::Error(format!(
@@ -1354,6 +1485,10 @@ impl AudioEngine {
     }
 
     pub fn set_paused(&mut self, paused: bool) {
+        self.activity_generation = self.activity_generation.wrapping_add(1);
+        if !paused && self.wake_from_light_sleep(true, None) {
+            return;
+        }
         if self.current_url.is_empty() {
             return;
         }
@@ -1427,6 +1562,7 @@ impl AudioEngine {
         self.set_ticking(false, false);
         self.loaders.lock().unwrap().pending = None;
         self.loader = None;
+        self.loader_control = None;
         retire_stream(self.handoff_stream.take());
         self.resolved_stream = Arc::new(Mutex::new(resolved));
         self.stream_spawned = Arc::new(AtomicBool::new(false));
@@ -1440,6 +1576,9 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
+        self.light_sleeping = false;
+        self.sleep_resume_url.clear();
+        self.activity_generation = self.activity_generation.wrapping_add(1);
         self.reset_track(false);
     }
 
@@ -1472,6 +1611,10 @@ impl AudioEngine {
 
     pub fn seek_absolute(&mut self, seconds: f64) {
         if self.current_url.is_empty() || !seconds.is_finite() {
+            return;
+        }
+        self.activity_generation = self.activity_generation.wrapping_add(1);
+        if self.wake_from_light_sleep(!self.paused, Some(seconds)) {
             return;
         }
         self.cancel_gapless();
@@ -1535,7 +1678,9 @@ impl AudioEngine {
             backend
                 .lock()
                 .unwrap()
-                .set_volume(self.volume as f32 / 100.0);
+                .set_volume(crate::eq::perceptual_volume_gain(
+                    self.volume as f32 / 100.0,
+                ));
         }
     }
 
@@ -1667,6 +1812,7 @@ impl AudioEngine {
             }
             match event {
                 EngineEvent::FileLoaded => {
+                    self.loader = None;
                     if let Some(idx) = self
                         .resolved_stream
                         .lock()
@@ -1848,8 +1994,99 @@ impl Drop for AudioEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn light_sleep_native_wake() {
+        extern "C" {
+            fn fp_ma_eq_is_allocated() -> i32;
+        }
+        let path = std::env::temp_dir().join(format!("fp-sleep-{}.wav", std::process::id()));
+        std::fs::write(&path, short_wav()).unwrap();
+        let mut engine = AudioEngine::new(|| {}).unwrap();
+        engine.current_url = path.to_string_lossy().into_owned();
+        engine.duration = 0.01;
+        engine.position = 0.005;
+        engine.paused = true;
+        engine.repeat_mode = RepeatMode::All;
+        let eq = crate::eq::EqConfig {
+            enabled: true,
+            bands: crate::eq::EqPreset::Rock.bands(),
+            ..Default::default()
+        };
+        engine.set_eq(&eq);
+        engine.initialize_backend().unwrap();
+        engine
+            .backend
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .load_file(path.to_str().unwrap())
+            .unwrap();
+        engine.file_loaded = true;
+        assert_eq!(unsafe { fp_ma_eq_is_allocated() }, 1);
+        assert!(engine.enter_light_sleep());
+        assert!(engine.is_light_sleeping());
+        assert_eq!(unsafe { fp_ma_eq_is_allocated() }, 0);
+        assert_eq!(engine.position, 0.005);
+        assert_eq!(engine.duration, 0.01);
+        assert_eq!(engine.repeat_mode, RepeatMode::All);
+        assert!(!engine.enter_light_sleep());
+        engine.seek_absolute(0.007);
+        assert!(!engine.is_light_sleeping());
+        assert!(engine.file_loaded);
+        assert!(engine.paused);
+        assert!(!engine.is_playing);
+        assert_eq!(engine.position, 0.007);
+        assert_eq!(unsafe { fp_ma_eq_is_allocated() }, 1);
+        assert!(
+            (engine.backend.as_ref().unwrap().lock().unwrap().position() - 0.007).abs()
+                < 1.0 / 48000.0
+        );
+        assert!(engine.enter_light_sleep());
+        engine.stop();
+        assert!(!engine.is_light_sleeping());
+        assert!(engine.current_url.is_empty());
+        drop(engine);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn sleep_suppression_and_stopped_wake_are_lazy() {
+        let mut engine = AudioEngine::new(|| {}).unwrap();
+        engine.is_playing = true;
+        assert!(!engine.enter_light_sleep());
+        engine.is_playing = false;
+        engine.autoplay_on_load = true;
+        assert!(!engine.enter_light_sleep());
+        engine.autoplay_on_load = false;
+        assert!(engine.enter_light_sleep());
+        assert!(engine.backend.is_none());
+        assert!(engine.wake_from_light_sleep(false, None));
+        assert!(engine.backend.is_none());
+        assert!(!engine.wake_from_light_sleep(false, None));
+    }
+
+    #[test]
+    fn light_sleep_cancels_paused_loader_but_not_active_buffering() {
+        let mut engine = AudioEngine::new(|| {}).unwrap();
+        engine.paused = false;
+        engine.autoplay_on_load = true;
+        engine.loader = Some(());
+        let generation = engine.generation.load(Ordering::Acquire);
+        assert!(engine.is_buffering());
+        assert!(!engine.enter_light_sleep());
+        assert!(engine.loader.is_some());
+        assert_eq!(engine.generation.load(Ordering::Acquire), generation);
+
+        engine.paused = true;
+        engine.autoplay_on_load = false;
+        assert!(!engine.is_buffering());
+        assert!(engine.enter_light_sleep());
+        assert!(engine.loader.is_none());
+        assert_eq!(engine.generation.load(Ordering::Acquire), generation + 1);
+    }
 
     // Model an in-flight load without opening a device or starting subprocesses.
     fn loading_engine() -> AudioEngine {

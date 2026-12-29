@@ -210,6 +210,13 @@ pub struct AppConfig {
     pub local_folders: Vec<String>,
     pub slider_center_out: bool,
     pub loudness_norm: bool,
+    pub auto_sleep: bool,
+    pub eq_enabled: bool,
+    pub eq_preset: String,
+    pub eq_bands: [f32; 5],
+    pub eq_bass_boost: bool,
+    pub eq_bass_boost_amount: i32,
+    pub volume: Option<i32>,
     pub radio_autoplay: bool,
     pub jam_relay_url: String,
 }
@@ -242,6 +249,13 @@ impl Default for AppConfig {
             local_folders: Vec::new(),
             slider_center_out: false,
             loudness_norm: false,
+            auto_sleep: true,
+            eq_enabled: false,
+            eq_preset: "Flat".into(),
+            eq_bands: [0.0; 5],
+            eq_bass_boost: false,
+            eq_bass_boost_amount: 0,
+            volume: None,
             radio_autoplay: false,
             jam_relay_url: String::new(),
         }
@@ -249,6 +263,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn eq_config(&self) -> crate::eq::EqConfig {
+        crate::eq::EqConfig {
+            enabled: self.eq_enabled,
+            preset: self.eq_preset.clone(),
+            bands: self.eq_bands,
+            bass_boost: self.eq_bass_boost,
+            bass_boost_amount: self.eq_bass_boost_amount,
+        }
+    }
     pub fn load_or_create(path: &Path) -> io::Result<AppConfig> {
         #[cfg(windows)]
         let legacy = Some(env::current_exe()?.with_file_name("config.config"));
@@ -337,7 +360,13 @@ impl AppConfig {
              # Continue with radio when the queue ends\n\
              radio_autoplay = {}\n\
              # Jam relay URL (optional)\n\
-             jam_relay_url = {}\n",
+             jam_relay_url = {}\n\
+             auto_sleep = {}\n\
+             eq_enabled = {}\n\
+             eq_preset = {}\n\
+             eq_bands = {}\n\
+             eq_bass_boost = {}\n\
+             eq_bass_boost_amount = {}\n{}",
             config.opacity,
             config.background_mode.as_str(),
             config.wallpaper_path,
@@ -365,6 +394,13 @@ impl AppConfig {
             config.loudness_norm,
             config.radio_autoplay,
             config.jam_relay_url,
+            config.auto_sleep,
+            config.eq_enabled,
+            config.eq_preset,
+            config.eq_bands.map(|gain| gain.to_string()).join(","),
+            config.eq_bass_boost,
+            config.eq_bass_boost_amount,
+            config.volume.map(|volume| format!("volume = {volume}\n")).unwrap_or_default(),
         )
     }
 
@@ -383,6 +419,12 @@ impl AppConfig {
     }
 
     pub fn clamp(&mut self) {
+        self.eq_bands = self.eq_bands.map(crate::eq::clamp_db);
+        self.eq_bass_boost_amount = self.eq_bass_boost_amount.clamp(0, 100);
+        self.eq_preset = crate::eq::EqPreset::from_name(&self.eq_preset)
+            .name()
+            .into();
+        self.volume = self.volume.map(|volume| volume.clamp(0, 100));
         let ice = GLASS_THEME_PRESETS[0];
         self.bg_hex = normalize_hex_color(&self.bg_hex, ice.bg_hex);
         self.card_hex = normalize_hex_color(&self.card_hex, ice.card_hex);
@@ -531,10 +573,10 @@ pub fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
     }
 }
 
-/// Clamps a volume scalar into the audible `0.01..=1.0` range.
+/// Clamps a volume scalar into the `0.0..=1.0` range, including mute.
 pub fn clamp_volume_scalar(v: f32) -> f32 {
     if v.is_finite() {
-        v.clamp(0.01, 1.0)
+        v.clamp(0.0, 1.0)
     } else {
         1.0
     }
@@ -733,6 +775,25 @@ fn parse_config(bytes: &[u8]) -> io::Result<AppConfig> {
                 }
             }
             "jam_relay_url" => config.jam_relay_url = value.into(),
+            "auto_sleep" => config.auto_sleep = value.parse().unwrap_or(config.auto_sleep),
+            "eq_enabled" => config.eq_enabled = value.parse().unwrap_or(config.eq_enabled),
+            "eq_preset" => config.eq_preset = value.into(),
+            "eq_bands" => {
+                if let Ok(values) = value
+                    .split(',')
+                    .map(|part| part.trim().parse::<f32>())
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    if let Ok(bands) = values.try_into() {
+                        config.eq_bands = bands;
+                    }
+                }
+            }
+            "eq_bass_boost" => config.eq_bass_boost = value.parse().unwrap_or(config.eq_bass_boost),
+            "eq_bass_boost_amount" => {
+                config.eq_bass_boost_amount = value.parse().unwrap_or(config.eq_bass_boost_amount)
+            }
+            "volume" => config.volume = value.parse::<i32>().ok(),
             _ => {}
         }
     }
@@ -772,6 +833,39 @@ impl ConfigWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_sleep_eq_and_optional_volume_roundtrip() {
+        let dir = temp_dir("sleep-eq");
+        let path = dir.join("config.config");
+        let config = AppConfig {
+            auto_sleep: false,
+            eq_enabled: true,
+            eq_preset: "Custom".into(),
+            eq_bands: [-12.0, -2.5, 0.0, 4.5, 12.0],
+            eq_bass_boost: true,
+            eq_bass_boost_amount: 67,
+            volume: Some(0),
+            ..Default::default()
+        };
+        config.save(&path).unwrap();
+        let reloaded = AppConfig::load_or_create(&path).unwrap();
+        assert_eq!(reloaded, config);
+        assert_eq!(reloaded.eq_config().bass_boost_amount, 67);
+        fs::write(
+            &path,
+            "eq_bands = NaN,-99,99,inf,1\neq_bass_boost_amount = 999\nvolume = 125\n",
+        )
+        .unwrap();
+        let clamped = AppConfig::load_or_create(&path).unwrap();
+        assert_eq!(clamped.eq_bands, [0.0, -12.0, 12.0, 0.0, 1.0]);
+        assert_eq!(clamped.eq_bass_boost_amount, 100);
+        assert_eq!(clamped.volume, Some(100));
+        assert!(clamped.auto_sleep);
+        fs::write(&path, "eq_bands = 1,2,3\nvolume = invalid\n").unwrap();
+        assert_eq!(AppConfig::load_or_create(&path).unwrap().eq_bands, [0.0; 5]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1265,7 +1359,7 @@ mod tests {
 
     #[test]
     fn volume_clamping() {
-        assert_eq!(clamp_volume_scalar(0.0), 0.01);
+        assert_eq!(clamp_volume_scalar(0.0), 0.0);
         assert_eq!(clamp_volume_scalar(1.5), 1.0);
         assert_eq!(clamp_volume_scalar(f32::NAN), 1.0);
         assert_eq!(volume_to_mpv(0.5), 50);

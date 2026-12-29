@@ -9,6 +9,7 @@ mod cache;
 mod config;
 mod discord_rpc;
 mod download;
+mod eq;
 // Both platform parsers are compiled, but only one is used on each OS.
 #[allow(dead_code)]
 mod fonts;
@@ -40,11 +41,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use slint::winit_030::WinitWindowAccessor;
 use slint::{
     Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode,
     VecModel,
 };
-use slint::winit_030::WinitWindowAccessor;
 
 use crate::art::{ArtManager, ArtResult};
 use crate::audio_engine::{AudioEngine, AudioUpdate};
@@ -111,6 +112,10 @@ const SLEEP_FADE_STEP_MS: u64 = 150;
 const SLEEP_FADE_STEPS: u8 = 20;
 
 struct AppState {
+    auto_sleep_timer: Rc<Timer>,
+    auto_sleep_gen: u64,
+    auto_sleep_signature: Option<(bool, bool, bool, bool, bool, u64)>,
+    auto_sleep_preview: Option<bool>,
     config: AppConfig,
     watcher: ConfigWatcher,
     storage: Storage,
@@ -478,9 +483,7 @@ fn home_thumb(state: &AppState, track: &Track) -> Option<Image> {
         return Some(img.clone());
     }
     let art = state.art.get_cached(&track.art_url)?;
-    (!art.thumb_rgba.is_empty()).then(|| {
-        rgba_to_slint_image(&art.thumb_rgba, art.thumb_w, art.thumb_h)
-    })
+    (!art.thumb_rgba.is_empty()).then(|| rgba_to_slint_image(&art.thumb_rgba, art.thumb_w, art.thumb_h))
 }
 
 fn matches_wrapped(track: &Track, top: &stats::WrappedTrack) -> bool {
@@ -991,6 +994,7 @@ fn sync_settings_to_ui(ui: &AppWindow, cfg: &AppConfig) {
     ui.set_cfg_discord_client_id(cfg.discord_client_id.as_str().into());
     ui.set_cfg_slider_center_out(cfg.slider_center_out);
     ui.set_cfg_loudness_norm(cfg.loudness_norm);
+    ui.set_cfg_auto_sleep(cfg.auto_sleep);
     ui.set_cfg_radio_autoplay(cfg.radio_autoplay);
     ui.set_cfg_jam_relay_url(cfg.jam_relay_url.as_str().into());
 }
@@ -1001,6 +1005,9 @@ fn clear_settings_fonts(state: &mut AppState, ui: &AppWindow) {
 }
 
 fn apply_saved_settings(state: &mut AppState, ui: &AppWindow) {
+    state.auto_sleep_preview = None;
+    state.audio.set_eq(&state.config.eq_config());
+    sync_eq_ui(ui, &state.config);
     state.audio.set_loudness_norm(state.config.loudness_norm);
     if !state.config.start_on_home && ui.get_active_tab() == "home" {
         ui.set_active_tab("library".into());
@@ -1052,6 +1059,7 @@ fn read_settings_from_ui(ui: &AppWindow, config: &AppConfig) -> AppConfig {
         discord_client_id: ui.get_cfg_discord_client_id().trim().to_string(),
         slider_center_out: ui.get_cfg_slider_center_out(),
         loudness_norm: ui.get_cfg_loudness_norm(),
+        auto_sleep: ui.get_cfg_auto_sleep(),
         radio_autoplay: ui.get_cfg_radio_autoplay(),
         jam_relay_url: ui.get_cfg_jam_relay_url().trim().to_string(),
         ..config.clone()
@@ -1298,9 +1306,7 @@ fn apply_queue_to_ui(state: &mut AppState, ui: &AppWindow, tracks: Vec<Track>, a
     }
 
     // Recompute active playing highlight if current track is in the visible list
-    let playing_idx = state.current_track.as_ref().and_then(|cur| {
-        state.queue.iter().position(|t| t.identity_eq(cur))
-    });
+    let playing_idx = state.current_track.as_ref().and_then(|cur| state.queue.iter().position(|t| t.identity_eq(cur)));
     state.playing_index = playing_idx;
     state.prewarm_triggered_url.clear();
     if append {
@@ -2075,7 +2081,8 @@ fn start_save_to_local(state: &AppState, ui: &AppWindow, track: Track) {
         },
         move |res| {
             let _ = slint::invoke_from_event_loop(move || {
-                let Some(ui) = weak_done.upgrade() else { return };
+                let Some(ui) = weak_done.upgrade() else { return;
+                };
                 ui.set_saving_to_local(false);
                 match res {
                     Ok(saved_track) => {
@@ -2386,6 +2393,106 @@ fn with_global_state<F: FnOnce(&Rc<RefCell<AppState>>)>(f: F) {
     GLOBAL_STATE.with(|slot| {
         if let Some(rc) = slot.borrow().as_ref() {
             f(rc);
+            reconcile_auto_sleep(rc);
+        }
+    });
+}
+
+pub fn should_arm_auto_sleep(
+    enabled: bool,
+    is_playing: bool,
+    is_buffering: bool,
+    jam_active: bool,
+    already_sleeping: bool,
+) -> bool {
+    enabled && !is_playing && !is_buffering && !jam_active && !already_sleeping
+}
+
+fn reconcile_auto_sleep(rc: &Rc<RefCell<AppState>>) {
+    let Ok(mut state) = rc.try_borrow_mut() else {
+        return;
+    };
+    let signature = (
+        state.auto_sleep_preview.unwrap_or(state.config.auto_sleep),
+        state.audio.is_playing,
+        state.audio.is_buffering(),
+        state.jam.role() != jam::JamRole::Idle,
+        state.audio.is_light_sleeping(),
+        state.audio.activity_generation,
+    );
+    if state.auto_sleep_signature == Some(signature) {
+        return;
+    }
+    state.auto_sleep_signature = Some(signature);
+    state.auto_sleep_timer.stop();
+    state.auto_sleep_gen = state.auto_sleep_gen.wrapping_add(1);
+    if !should_arm_auto_sleep(
+        signature.0,
+        signature.1,
+        signature.2,
+        signature.3,
+        signature.4,
+    ) {
+        return;
+    }
+    let generation = state.auto_sleep_gen;
+    let weak = Rc::downgrade(rc);
+    state
+        .auto_sleep_timer
+        .start(TimerMode::SingleShot, Duration::from_secs(30), move || {
+            let Some(rc) = weak.upgrade() else { return };
+            let mut state = rc.borrow_mut();
+            if state.auto_sleep_gen != generation
+                || !should_arm_auto_sleep(
+                    state.auto_sleep_preview.unwrap_or(state.config.auto_sleep),
+                    state.audio.is_playing,
+                    state.audio.is_buffering(),
+                    state.jam.role() != jam::JamRole::Idle,
+                    state.audio.is_light_sleeping(),
+                )
+            {
+                return;
+            }
+            save_current_session(&state);
+            if state.audio.enter_light_sleep() {
+                let keep = state
+                    .current_track
+                    .as_ref()
+                    .map(|track| track.art_url.clone());
+                state
+                    .art_cache
+                    .retain(|url, _| Some(url.as_str()) == keep.as_deref());
+                state.art.evict_except(keep.as_deref());
+                types::trim_allocator();
+            }
+        });
+}
+
+fn sync_eq_ui(ui: &AppWindow, config: &AppConfig) {
+    let eq = config.eq_config();
+    ui.set_eq_active(eq.is_active());
+    ui.set_eq_enabled(eq.enabled);
+    ui.set_eq_preset(eq.preset.as_str().into());
+    ui.set_eq_bands(Rc::new(VecModel::from(eq.bands.to_vec())).into());
+    ui.set_eq_bass_boost(eq.bass_boost);
+    ui.set_eq_bass_amount(eq.bass_boost_amount as f32);
+    ui.set_eq_preamp(eq.preamp_db());
+}
+
+fn edit_eq(ui: &AppWindow, edit: impl FnOnce(&mut AppConfig)) {
+    with_global_state(|rc| {
+        let mut state = rc.borrow_mut();
+        let mut config = state.config.clone();
+        edit(&mut config);
+        config.clamp();
+        match config.save(&state.watcher.path) {
+            Ok(()) => {
+                state.watcher.mark_synced();
+                state.audio.set_eq(&config.eq_config());
+                state.config = config;
+                sync_eq_ui(ui, &state.config);
+            }
+            Err(error) => persistence_error(ui, &format!("Cannot save equalizer: {error}")),
         }
     });
 }
@@ -3200,9 +3307,13 @@ fn main() {
     })
     .expect("Failed to initialize audio engine");
 
-    let initial_vol = config::volume_to_mpv(config::load_volume());
+    let initial_vol = config
+        .volume
+        .unwrap_or_else(|| config::volume_to_mpv(config::load_volume()));
     audio.set_volume(initial_vol);
     audio.set_loudness_norm(config.loudness_norm);
+    audio.set_eq(&config.eq_config());
+    sync_eq_ui(&ui, &config);
     ui.set_volume(initial_vol as f32);
 
     let weak_art = ui.as_weak();
@@ -3381,6 +3492,10 @@ fn main() {
         sleep_pre_fade_vol: None,
         sleep_fade_step: 0,
         sleep_gen: 0,
+        auto_sleep_timer: Rc::new(Timer::default()),
+        auto_sleep_gen: 0,
+        auto_sleep_signature: None,
+        auto_sleep_preview: None,
         radio_played_ids: HashSet::new(),
         radio_fetching: false,
         radio_gen: 0,
@@ -3439,6 +3554,7 @@ fn main() {
     }));
 
     GLOBAL_STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+    reconcile_auto_sleep(&state);
 
     {
         let mut s = state.borrow_mut();
@@ -3589,7 +3705,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(top) = s.home_top_tracks.get(idx as usize) else { return };
+                let Some(top) = s.home_top_tracks.get(idx as usize) else { return;
+                };
                 if let Some(track) = find_wrapped(&s, top).cloned() {
                     play_home_track(&mut s, &ui, track);
                     return;
@@ -3958,8 +4075,10 @@ fn main() {
         ui.on_track_selected(move |idx| {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(idx) = usize::try_from(idx) else { return };
-                let Some(track) = s.queue.get(idx).cloned() else { return };
+                let Ok(idx) = usize::try_from(idx) else { return;
+                };
+                let Some(track) = s.queue.get(idx).cloned() else { return;
+                };
                 maybe_speculative_prewarm(&mut s, track);
             });
         });
@@ -3969,8 +4088,10 @@ fn main() {
         ui.on_track_hovered(move |idx| {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(idx) = usize::try_from(idx) else { return };
-                let Some(track) = s.queue.get(idx).cloned() else { return };
+                let Ok(idx) = usize::try_from(idx) else { return;
+                };
+                let Some(track) = s.queue.get(idx).cloned() else { return;
+                };
                 maybe_speculative_prewarm(&mut s, track);
             });
         });
@@ -3985,7 +4106,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = s.queue.get(i).cloned() else { return };
+                let Some(track) = s.queue.get(i).cloned() else { return;
+                };
                 clear_search_suggestions(&mut s, &ui, &stimer);
                 open_artist_for_track(&mut s, &ui, &track);
             });
@@ -4025,7 +4147,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(top) = s.home_top_tracks.get(idx as usize) else { return };
+                let Some(top) = s.home_top_tracks.get(idx as usize) else { return;
+                };
                 let matched = find_wrapped(&s, top).cloned();
                 let artist = top.artist.clone();
                 let source = if is_local_track_source(&top.source) {
@@ -4049,7 +4172,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(track) = s.home_recent_tracks.get(idx as usize).cloned() else { return };
+                let Some(track) = s.home_recent_tracks.get(idx as usize).cloned() else { return;
+                };
                 clear_search_suggestions(&mut s, &ui, &stimer);
                 open_artist_for_track(&mut s, &ui, &track);
             });
@@ -4062,7 +4186,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(track) = s.current_track.clone() else { return };
+                let Some(track) = s.current_track.clone() else { return;
+                };
                 clear_search_suggestions(&mut s, &ui, &stimer);
                 open_artist_for_track(&mut s, &ui, &track);
             });
@@ -4151,7 +4276,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = s.artist_tracks.get(i).cloned() else { return };
+                let Some(track) = s.artist_tracks.get(i).cloned() else { return;
+                };
                 maybe_speculative_prewarm(&mut s, track);
             });
         });
@@ -4163,7 +4289,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = s.artist_tracks.get(i).cloned() else { return };
+                let Some(track) = s.artist_tracks.get(i).cloned() else { return;
+                };
                 toggle_and_sync_favorite(&mut s, &ui, &track);
             });
         });
@@ -4175,7 +4302,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = s.artist_tracks.get(i).cloned() else { return };
+                let Some(track) = s.artist_tracks.get(i).cloned() else { return;
+                };
                 let title = track.title.clone();
                 s.up_next.push_back(track);
                 refresh_up_next_ui(&s, &ui);
@@ -4191,7 +4319,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(idx) = usize::try_from(idx) else { return };
+                let Ok(idx) = usize::try_from(idx) else { return;
+                };
                 let queue_len = s.queue.len();
                 if idx < queue_len {
                     s.playing_playlist_id = None;
@@ -4210,7 +4339,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = s.queue.get(i).cloned() else { return };
+                let Some(track) = s.queue.get(i).cloned() else { return;
+                };
                 toggle_and_sync_favorite(&mut s, &ui, &track);
             });
         });
@@ -4244,7 +4374,8 @@ fn main() {
             let weak_done = weak.clone();
             if let Err(err) = extractor.start(input_path, move |res| {
                 let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = weak_done.upgrade() else { return };
+                    let Some(ui) = weak_done.upgrade() else { return;
+                    };
                     ui.set_mp4_extracting(false);
                     match res {
                         Ok(mp3_track) => {
@@ -4252,9 +4383,7 @@ fn main() {
                             with_global_state(|rc| {
                                 let mut s = rc.borrow_mut();
                                 restart_pending_scan(&mut s, &ui);
-                                let already = s.local_tracks.iter().any(|t| {
-                                    t.url == mp3_track.url || t.identity_eq(&mp3_track)
-                                });
+                                let already = s.local_tracks.iter().any(|t| t.url == mp3_track.url || t.identity_eq(&mp3_track));
                                 if !already {
                                     s.local_tracks.push(mp3_track);
                                 }
@@ -4284,7 +4413,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(pi) = playlist_storage_index(&s, pidx) else { return };
+                let Some(pi) = playlist_storage_index(&s, pidx) else { return;
+                };
                 let Some(id) = s.storage.playlists().get(pi).map(|p| p.id.clone()) else {
                     return;
                 };
@@ -4366,8 +4496,10 @@ fn main() {
                 let (Ok(pi), Ok(ti)) = (usize::try_from(pidx), usize::try_from(tidx)) else {
                     return;
                 };
-                let Some(card) = s.playlist_cards_model.row_data(pi) else { return };
-                let Some(row) = card.tracks.row_data(ti) else { return };
+                let Some(card) = s.playlist_cards_model.row_data(pi) else { return;
+                };
+                let Some(row) = card.tracks.row_data(ti) else { return;
+                };
                 let Some(track) = s.storage.playlists().iter()
                     .find(|pl| pl.id == card.id.as_str())
                     .and_then(|pl| pl.tracks.iter().find(|t| row_matches_track(&row, t)))
@@ -4474,7 +4606,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(pi) = playlist_storage_index(&s, pidx) else { return };
+                let Some(pi) = playlist_storage_index(&s, pidx) else { return;
+                };
                 let Some(pl_id) = s.storage.playlists().get(pi).map(|p| p.id.clone()) else {
                     return;
                 };
@@ -4540,7 +4673,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(pi) = playlist_storage_index(&s, pidx) else { return };
+                let Some(pi) = playlist_storage_index(&s, pidx) else { return;
+                };
                 let q = ui.get_search_query().to_string();
                 let Some((pl_id, tracks)) = s.storage.playlists().get(pi).map(|pl| {
                     let sort_mode = s
@@ -4625,7 +4759,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(cur) = s.current_track.clone() else { return };
+                let Some(cur) = s.current_track.clone() else { return;
+                };
                 toggle_and_sync_favorite(&mut s, &ui, &cur);
             });
         });
@@ -4739,7 +4874,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(idx) = playlist_storage_index(&s, pidx) else { return };
+                let Some(idx) = playlist_storage_index(&s, pidx) else { return;
+                };
                 if let Some(true) = playlist_result(&ui, s.storage.rename_playlist(idx, name.as_str())) {
                     refresh_playlist_names(&mut s, &ui);
                     if s.active_source == SourceMode::Playlists {
@@ -4758,7 +4894,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 s.pending_rename = capture_local_row(&s.queue, idx, &ui);
-                let Some(file) = &s.pending_rename else { return };
+                let Some(file) = &s.pending_rename else { return;
+                };
                 ui.set_rename_track_mode(true);
                 ui.set_modal_is_rename(false);
                 ui.set_rename_track_index(idx);
@@ -4774,7 +4911,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(file) = s.pending_rename.take() else { return };
+                let Some(file) = s.pending_rename.take() else { return;
+                };
                 if !file.matches_row(s.queue.get(idx as usize)) || file.revalidate().is_err() {
                     set_status(&ui, local::FILE_CHANGED, true);
                     return;
@@ -4791,7 +4929,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 s.pending_delete = capture_local_row(&s.queue, idx, &ui);
-                let Some(file) = &s.pending_delete else { return };
+                let Some(file) = &s.pending_delete else { return;
+                };
                 ui.set_delete_track_index(idx);
                 ui.set_delete_track_title(file.track.title.as_str().into());
                 ui.set_show_delete_modal(true);
@@ -4980,7 +5119,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Some(idx) = playlist_storage_index(&s, pidx) else { return };
+                let Some(idx) = playlist_storage_index(&s, pidx) else { return;
+                };
                 let deleted_id = s.storage.playlists().get(idx).map(|p| p.id.clone());
                 if let Some(true) = playlist_result(&ui, s.storage.delete_playlist(idx)) {
                     if let Some(id) = deleted_id {
@@ -5006,7 +5146,8 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                let Ok(pidx) = usize::try_from(pl_idx) else { return };
+                let Ok(pidx) = usize::try_from(pl_idx) else { return;
+                };
                 let q = if s.active_source == SourceMode::Playlists {
                     ui.get_search_query().to_string()
                 } else {
@@ -5468,7 +5609,8 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let Ok(i) = usize::try_from(idx) else { return };
-                let Some(track) = s.queue.get(i).cloned() else { return };
+                let Some(track) = s.queue.get(i).cloned() else { return;
+                };
                 let title = track.title.clone();
                 s.up_next.push_back(track);
                 refresh_up_next_ui(&s, &ui);
@@ -5956,7 +6098,8 @@ fn main() {
         let weak = ui.as_weak();
         ui.on_cfg_apply_theme_preset(move |idx| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(preset) = GLASS_THEME_PRESETS.get(idx as usize) else { return };
+            let Some(preset) = GLASS_THEME_PRESETS.get(idx as usize) else { return;
+            };
             ui.set_cfg_bg_hex(preset.bg_hex.into());
             ui.set_cfg_card_hex(preset.card_hex.into());
             ui.set_cfg_border_hex(preset.border_hex.into());
@@ -6014,6 +6157,7 @@ fn main() {
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
                 let preview = read_settings_from_ui(&ui, &s.config);
+                s.auto_sleep_preview = Some(preview.auto_sleep);
                 sync_settings_previews(&ui, &preview);
                 let ambient = current_ambient_rgb(&s);
                 apply_theme(&ui, &preview, ambient, &mut s.loaded_wallpaper_path);
@@ -6102,6 +6246,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return };
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
+                s.auto_sleep_preview = None;
                 clear_settings_fonts(&mut s, &ui);
                 let ambient = current_ambient_rgb(&s);
                 let s = &mut *s;
@@ -6152,6 +6297,76 @@ fn main() {
         });
         EventResult::Propagate
     });
+
+    {
+        let weak = ui.as_weak();
+        ui.on_open_eq_modal(move || {
+            if let Some(ui) = weak.upgrade() {
+                with_global_state(|rc| sync_eq_ui(&ui, &rc.borrow().config));
+                ui.set_show_eq_modal(true);
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_close_eq_modal(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_show_eq_modal(false);
+            }
+            types::trim_allocator();
+        });
+        let weak = ui.as_weak();
+        ui.on_eq_toggle_enabled(move |enabled| {
+            if let Some(ui) = weak.upgrade() {
+                edit_eq(&ui, |config| config.eq_enabled = enabled);
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_eq_select_preset(move |name| {
+            if let Some(ui) = weak.upgrade() {
+                edit_eq(&ui, |config| {
+                    let preset = eq::EqPreset::from_name(&name);
+                    config.eq_preset = preset.name().into();
+                    config.eq_bands = preset.bands();
+                });
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_eq_band_changed(move |band, gain| {
+            if let Some(ui) = weak.upgrade() {
+                edit_eq(&ui, |config| {
+                    if let Some(value) = config.eq_bands.get_mut(band as usize) {
+                        *value = eq::clamp_db(gain);
+                        config.eq_preset = eq::EqPreset::Custom.name().into();
+                    }
+                });
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_eq_toggle_bass_boost(move |enabled| {
+            if let Some(ui) = weak.upgrade() {
+                edit_eq(&ui, |config| config.eq_bass_boost = enabled);
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_eq_bass_boost_changed(move |amount| {
+            if let Some(ui) = weak.upgrade() {
+                edit_eq(&ui, |config| {
+                    config.eq_bass_boost_amount = amount.round() as i32
+                });
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_eq_reset(move || {
+            if let Some(ui) = weak.upgrade() {
+                edit_eq(&ui, |config| {
+                    config.eq_enabled = false;
+                    config.eq_preset = "Flat".into();
+                    config.eq_bands = [0.0; 5];
+                    config.eq_bass_boost = false;
+                    config.eq_bass_boost_amount = 0;
+                });
+            }
+        });
+    }
 
     // Listening Stats (Mini-Wrapped) modal
     {
@@ -6668,6 +6883,35 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    #[test]
+    fn auto_sleep_suppression_and_generation_cancellation() {
+        for enabled in [false, true] {
+            for playing in [false, true] {
+                for buffering in [false, true] {
+                    for jam in [false, true] {
+                        for sleeping in [false, true] {
+                            assert_eq!(
+                                should_arm_auto_sleep(enabled, playing, buffering, jam, sleeping),
+                                enabled && !playing && !buffering && !jam && !sleeping
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let generation = 5_u64;
+        let mut current_generation = generation;
+        assert!(
+            current_generation == generation
+                && should_arm_auto_sleep(true, false, false, false, false)
+        );
+        current_generation = current_generation.wrapping_add(1);
+        assert!(
+            !(current_generation == generation
+                && should_arm_auto_sleep(true, false, false, false, false))
+        );
+    }
+
     fn init_test_platform() -> Rc<Cell<Duration>> {
         use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 
@@ -7051,17 +7295,23 @@ mod tests {
         let count = cancellations.clone();
         ui.on_cancelled(move || count.set(count.get() + 1));
 
-        let press = |x| ui.window().dispatch_event(WindowEvent::PointerPressed {
+        let press = |x| {
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
             position: slint::LogicalPosition::new(x, 20.0),
             button: PointerEventButton::Left,
-        });
-        let move_to = |x| ui.window().dispatch_event(WindowEvent::PointerMoved {
+        })
+        };
+        let move_to = |x| {
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
             position: slint::LogicalPosition::new(x, 20.0),
-        });
-        let release = |x| ui.window().dispatch_event(WindowEvent::PointerReleased {
+        })
+        };
+        let release = |x| {
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
             position: slint::LogicalPosition::new(x, 20.0),
             button: PointerEventButton::Left,
-        });
+        })
+        };
 
         press(6.0);
         assert!(ui.get_dragging());
@@ -7259,14 +7509,18 @@ mod tests {
         let harness = slider_harness::SliderHarness::new().unwrap();
         harness.set_center_out(true);
         harness.show().unwrap();
-        let press = |x| harness.window().dispatch_event(WindowEvent::PointerPressed {
+        let press = |x| {
+            harness.window().dispatch_event(WindowEvent::PointerPressed {
             position: slint::LogicalPosition::new(x, 20.0),
             button: PointerEventButton::Left,
-        });
-        let release = |x| harness.window().dispatch_event(WindowEvent::PointerReleased {
+        })
+        };
+        let release = |x| {
+            harness.window().dispatch_event(WindowEvent::PointerReleased {
             position: slint::LogicalPosition::new(x, 20.0),
             button: PointerEventButton::Left,
-        });
+        })
+        };
         harness.set_maximum(200.0);
         press(6.0);
         release(6.0);

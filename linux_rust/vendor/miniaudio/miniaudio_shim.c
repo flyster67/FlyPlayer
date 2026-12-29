@@ -23,7 +23,8 @@ enum {
     FP_MA_CHANNELS = 2,
     FP_MA_RING_FRAMES = 65536,
     FP_MA_PREFIX_FRAMES = 16384,
-    FP_MA_REBUFFER_FRAMES = 12288
+    FP_MA_REBUFFER_FRAMES = 12288,
+    FP_MA_VOLUME_RAMP_FRAMES = 576
 };
 
 typedef void (*fp_ma_eof_callback)(void*);
@@ -39,7 +40,7 @@ static ma_decoder* fp_decoder;
 /* One bounded successor. Control fills it before publishing ready. Only the
    callback consumes it, including while the UI is still observing old EOF. */
 static ma_pcm_rb fp_prefix;
-static float fp_prefix_samples[FP_MA_PREFIX_FRAMES * FP_MA_CHANNELS];
+static float* fp_prefix_samples;
 static ma_atomic_bool32 fp_ready;
 static ma_atomic_bool32 fp_draining;
 static ma_atomic_bool32 fp_transition;
@@ -61,6 +62,71 @@ static int fp_wants_playback(void)
     return ma_atomic_bool32_get(&fp_playing);
 }
 static ma_atomic_float fp_volume = { 1.0f };
+static float fp_current_gain = 1.0f;
+static float fp_ramp_target = 1.0f;
+static float fp_ramp_start = 1.0f;
+static ma_uint32 fp_ramp_remaining;
+
+typedef struct { double b0, b1, b2, a0, a1, a2; } fp_biquad_coeffs;
+typedef struct {
+    ma_biquad bands[5];
+    union { double alignment; uint8_t bytes[64]; } heap[5];
+    float preamp_gain;
+} fp_eq_state;
+static fp_eq_state* fp_eq;
+static ma_atomic_bool32 fp_eq_active;
+static ma_atomic_spinlock fp_eq_lock;
+
+void fp_ma_clear_eq(void)
+{
+    ma_atomic_bool32_set(&fp_eq_active, MA_FALSE);
+    ma_atomic_spinlock_lock(&fp_eq_lock);
+    free(fp_eq);
+    fp_eq = NULL;
+    ma_atomic_spinlock_unlock(&fp_eq_lock);
+}
+
+int32_t fp_ma_set_eq(const fp_biquad_coeffs* coeffs, float preamp_gain)
+{
+    unsigned band;
+    ma_bool32 fresh;
+    if (coeffs == NULL) { fp_ma_clear_eq(); return 0; }
+    ma_atomic_spinlock_lock(&fp_eq_lock);
+    fresh = fp_eq == NULL;
+    if (fresh) fp_eq = (fp_eq_state*)calloc(1, sizeof(*fp_eq));
+    if (!fp_eq) { ma_atomic_spinlock_unlock(&fp_eq_lock); return -1; }
+    for (band = 0; band < 5; ++band) {
+        const fp_biquad_coeffs* coeff = &coeffs[band];
+        ma_biquad_config config = ma_biquad_config_init(ma_format_f32, 2,
+            coeff->b0, coeff->b1, coeff->b2, coeff->a0, coeff->a1, coeff->a2);
+        size_t heap_size;
+        ma_result result = ma_biquad_get_heap_size(&config, &heap_size);
+        if (result == MA_SUCCESS && heap_size <= sizeof(fp_eq->heap[band])) {
+            result = fresh ? ma_biquad_init_preallocated(&config, fp_eq->heap[band].bytes, &fp_eq->bands[band])
+                           : ma_biquad_reinit(&config, &fp_eq->bands[band]);
+        } else { result = MA_INVALID_ARGS; }
+        if (result != MA_SUCCESS) {
+            ma_atomic_bool32_set(&fp_eq_active, MA_FALSE);
+            free(fp_eq);
+            fp_eq = NULL;
+            ma_atomic_spinlock_unlock(&fp_eq_lock);
+            return result;
+        }
+    }
+    fp_eq->preamp_gain = preamp_gain;
+    ma_atomic_bool32_set(&fp_eq_active, MA_TRUE);
+    ma_atomic_spinlock_unlock(&fp_eq_lock);
+    return 0;
+}
+
+int32_t fp_ma_eq_is_allocated(void)
+{
+    int32_t allocated;
+    ma_atomic_spinlock_lock(&fp_eq_lock);
+    allocated = fp_eq != NULL;
+    ma_atomic_spinlock_unlock(&fp_eq_lock);
+    return allocated;
+}
 
 /* Publish the callback/userdata pair atomically, including its lifetime. */
 static ma_atomic_spinlock fp_callback_lock;
@@ -132,10 +198,16 @@ static void fp_data_callback(ma_device* device, void* output, const void* input,
         ma_uint32 remaining = frame_count - done;
         ma_int32 mode;
         if (ma_atomic_bool32_get(&fp_draining)) {
-            done += fp_read_ring(&fp_prefix, out, remaining);
-            if (!ma_pcm_rb_available_read(&fp_prefix)) {
-                ma_atomic_bool32_set(&fp_draining, MA_FALSE);
+            ma_atomic_spinlock_lock(&fp_callback_lock);
+            if (fp_prefix_samples && ma_atomic_bool32_get(&fp_draining)) {
+                done += fp_read_ring(&fp_prefix, out, remaining);
             }
+            if (!fp_prefix_samples || !ma_pcm_rb_available_read(&fp_prefix)) {
+                ma_atomic_bool32_set(&fp_draining, MA_FALSE);
+                free(fp_prefix_samples);
+                fp_prefix_samples = NULL;
+            }
+            ma_atomic_spinlock_unlock(&fp_callback_lock);
             continue;
         }
         /* Adoption publishes the continuation before clearing EOF. */
@@ -167,8 +239,40 @@ static void fp_data_callback(ma_device* device, void* output, const void* input,
             break;
         }
     }
+    if (ma_atomic_bool32_get(&fp_eq_active)) {
+        unsigned band;
+        ma_atomic_spinlock_lock(&fp_eq_lock);
+        if (fp_eq) {
+            if (fp_eq->preamp_gain != 1.0f) {
+                for (i = 0; i < (size_t)frame_count * 2; ++i) samples[i] *= fp_eq->preamp_gain;
+            }
+            for (band = 0; band < 5; ++band)
+                ma_biquad_process_pcm_frames(&fp_eq->bands[band], samples, samples, frame_count);
+        }
+        ma_atomic_spinlock_unlock(&fp_eq_lock);
+    }
     volume = ma_atomic_float_get(&fp_volume);
-    for (i = 0; i < (size_t)frame_count * FP_MA_CHANNELS; ++i) samples[i] *= volume;
+    if (volume != fp_ramp_target) {
+        fp_ramp_start = fp_current_gain;
+        fp_ramp_target = volume;
+        fp_ramp_remaining = FP_MA_VOLUME_RAMP_FRAMES;
+    }
+    if (fp_ramp_remaining) {
+        for (i = 0; i < frame_count; ++i) {
+            if (fp_ramp_remaining) {
+                if (--fp_ramp_remaining == 0) {
+                    fp_current_gain = fp_ramp_target;
+                } else {
+                    float t = (float)(FP_MA_VOLUME_RAMP_FRAMES - fp_ramp_remaining) / (float)FP_MA_VOLUME_RAMP_FRAMES;
+                    fp_current_gain = fp_ramp_start + (fp_ramp_target - fp_ramp_start) * t;
+                }
+            }
+            samples[i * 2] *= fp_current_gain;
+            samples[i * 2 + 1] *= fp_current_gain;
+        }
+    } else if (fp_current_gain != 1.0f) {
+        for (i = 0; i < (size_t)frame_count * 2; ++i) samples[i] *= fp_current_gain;
+    }
 }
 
 static void fp_notification_callback(const ma_device_notification* notification)
@@ -210,6 +314,8 @@ static ma_result fp_init_locked(void)
     if (fp_initialized) {
         return MA_SUCCESS;
     }
+    fp_ramp_start = fp_current_gain = fp_ramp_target = ma_atomic_float_get(&fp_volume);
+    fp_ramp_remaining = 0;
     result = ma_mutex_init(&fp_decoder_mutex);
     if (result != MA_SUCCESS) {
         return result;
@@ -304,19 +410,33 @@ int32_t fp_ma_prepare_prefix(const float* samples, uint32_t frames)
 {
     void* destination;
     ma_uint32 count = frames;
+    int32_t result = 0;
+    ma_atomic_spinlock_lock(&fp_control_lock);
+    ma_atomic_spinlock_lock(&fp_callback_lock);
     if (!frames || frames > FP_MA_PREFIX_FRAMES || ma_atomic_bool32_get(&fp_ready) ||
-        ma_atomic_bool32_get(&fp_draining) || ma_atomic_bool32_get(&fp_eof)) return 0;
+        ma_atomic_bool32_get(&fp_draining) || ma_atomic_bool32_get(&fp_eof)) goto end;
+    if (!fp_prefix_samples) fp_prefix_samples = (float*)malloc(FP_MA_PREFIX_FRAMES * FP_MA_CHANNELS * sizeof(float));
+    if (!fp_prefix_samples) goto end;
     if (ma_pcm_rb_init(ma_format_f32, FP_MA_CHANNELS, FP_MA_PREFIX_FRAMES,
-                       fp_prefix_samples, NULL, &fp_prefix) != MA_SUCCESS) return 0;
-    if (ma_pcm_rb_acquire_write(&fp_prefix, &count, &destination) != MA_SUCCESS || count != frames) return 0;
+                       fp_prefix_samples, NULL, &fp_prefix) != MA_SUCCESS) goto end;
+    if (ma_pcm_rb_acquire_write(&fp_prefix, &count, &destination) != MA_SUCCESS || count != frames) goto end;
     memcpy(destination, samples, frames * FP_MA_CHANNELS * sizeof(float));
-    if (ma_pcm_rb_commit_write(&fp_prefix, count) != MA_SUCCESS) return 0;
+    if (ma_pcm_rb_commit_write(&fp_prefix, count) != MA_SUCCESS) goto end;
     ma_atomic_bool32_set(&fp_ready, MA_TRUE);
-    return 1;
+    result = 1;
+end:
+    if (!result && !ma_atomic_bool32_get(&fp_ready) && !ma_atomic_bool32_get(&fp_draining)) {
+        free(fp_prefix_samples);
+        fp_prefix_samples = NULL;
+    }
+    ma_atomic_spinlock_unlock(&fp_callback_lock);
+    ma_atomic_spinlock_unlock(&fp_control_lock);
+    return result;
 }
 
 void fp_ma_cancel_prefix(void)
 {
+    ma_atomic_spinlock_lock(&fp_control_lock);
     ma_atomic_spinlock_lock(&fp_callback_lock);
     ma_atomic_bool32_set(&fp_ready, MA_FALSE);
     if (ma_atomic_bool32_exchange(&fp_transition, MA_FALSE)) {
@@ -324,7 +444,11 @@ void fp_ma_cancel_prefix(void)
         ma_atomic_uint64_set(&fp_played_frames, ma_atomic_uint64_get(&fp_previous_frames));
         ma_atomic_bool32_set(&fp_playing, MA_FALSE);
     }
+    ma_atomic_bool32_set(&fp_draining, MA_FALSE);
+    free(fp_prefix_samples);
+    fp_prefix_samples = NULL;
     ma_atomic_spinlock_unlock(&fp_callback_lock);
+    ma_atomic_spinlock_unlock(&fp_control_lock);
 }
 
 int32_t fp_ma_transitioned(void)
@@ -393,6 +517,14 @@ void fp_ma_uninit(void)
     ma_atomic_int32_set(&fp_mode, FP_MA_MODE_NONE);
     ma_atomic_bool32_set(&fp_playing, MA_FALSE);
     ma_atomic_bool32_set(&fp_device_lost, MA_FALSE);
+    fp_free_ring_locked();
+    ma_atomic_spinlock_lock(&fp_callback_lock);
+    free(fp_prefix_samples);
+    fp_prefix_samples = NULL;
+    ma_atomic_spinlock_unlock(&fp_callback_lock);
+    fp_ma_clear_eq();
+    fp_ramp_start = fp_current_gain = fp_ramp_target = ma_atomic_float_get(&fp_volume);
+    fp_ramp_remaining = 0;
     fp_clear_progress();
     fp_ma_set_eof_callback(NULL, NULL);
     ma_atomic_spinlock_unlock(&fp_control_lock);
@@ -627,6 +759,29 @@ int32_t fp_ma_test_disconnect(void)
 
 /* Device-free callback fixture used by the Rust tests. The caller holds the
    singleton and supplies complete stereo frames. */
+int32_t fp_ma_test_volume_ramp(float start_gain, float target_gain, float* output, uint32_t frames)
+{
+    uint32_t frame;
+    float pcm[2] = { 1.0f, 1.0f };
+    if (fp_initialized || !output || !fp_ensure_ring_locked()) return -1;
+    fp_ma_clear_eq();
+    fp_clear_progress();
+    ma_atomic_int32_set(&fp_mode, FP_MA_MODE_PCM);
+    ma_atomic_bool32_set(&fp_playing, MA_TRUE);
+    fp_ramp_start = fp_current_gain = fp_ramp_target = start_gain;
+    fp_ramp_remaining = 0;
+    ma_atomic_float_set(&fp_volume, target_gain);
+    for (frame = 0; frame < frames; ++frame) {
+        ma_atomic_bool32_set(&fp_pcm_rebuffering, MA_FALSE);
+        fp_ma_pcm_push(pcm, 2);
+        fp_data_callback(NULL, output + frame * 2, NULL, 1);
+    }
+    fp_ma_uninit();
+    ma_atomic_float_set(&fp_volume, 1.0f);
+    fp_ramp_start = fp_current_gain = fp_ramp_target = 1.0f;
+    return 0;
+}
+
 int32_t fp_ma_test_render(float* output, uint32_t split, uint32_t first_frames, int32_t cancel)
 {
     float first[16], next[16];

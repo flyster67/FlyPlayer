@@ -19,6 +19,7 @@ import com.flyster67.flyplayer.data.UiSettingsStore
 import com.flyster67.flyplayer.playback.PlaybackService
 import com.flyster67.flyplayer.playback.SleepState
 import com.flyster67.flyplayer.playback.SleepTimer
+import com.flyster67.flyplayer.playback.perceptualVolumeGain
 import com.flyster67.flyplayer.ui.SleepTimerOption
 import com.flyster67.flyplayer.ui.shouldPause
 import java.lang.reflect.Proxy
@@ -230,7 +231,7 @@ class HardeningTest {
         timer.changeVolume(0.4f)
         timer.set(SleepTimerOption.Off)
         looper.idleFor(2, TimeUnit.SECONDS)
-        assertEquals(0.4f, volume, 0f)
+        assertEquals(perceptualVolumeGain(0.4f), volume, 0f)
         assertTrue(ready)
         assertEquals(SleepState(), state.value)
     }
@@ -238,14 +239,15 @@ class HardeningTest {
     @Test fun monotonicExpiryFadesRestoresAndBlocksIdleRadio() {
         val state = MutableStateFlow(SleepState())
         val timer = SleepTimer(player(), state)
+        timer.changeVolume(0.8f)
         val looper = shadowOf(Looper.getMainLooper())
         timer.set(SleepTimerOption.Min15)
         looper.idleFor(899, TimeUnit.SECONDS)
-        assertTrue(volume in 0.01f..0.79f)
+        assertTrue(volume > 0f && volume < perceptualVolumeGain(0.8f))
         playback = Player.STATE_ENDED
         ready = false
         looper.idleFor(1, TimeUnit.SECONDS)
-        assertEquals(0.8f, volume, 0f)
+        assertEquals(perceptualVolumeGain(0.8f), volume, 0f)
         assertEquals(1L, state.value.expirations)
         assertTrue(state.value.blocksRadio(SystemClock.elapsedRealtime()))
         ready = true

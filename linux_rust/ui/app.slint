@@ -884,6 +884,23 @@ export component AppWindow inherits Window {
     in-out property <string> cfg-discord-client-id: "";
     in-out property <int> cfg-discord-rpc-status: 0;
     in-out property <bool> cfg-loudness-norm: false;
+    in-out property <bool> cfg-auto-sleep: true;
+    in-out property <bool> show-eq-modal: false;
+    in property <bool> eq-active: false;
+    in property <bool> eq-enabled: false;
+    in property <string> eq-preset: "Flat";
+    in property <[float]> eq-bands: [0, 0, 0, 0, 0];
+    in property <bool> eq-bass-boost: false;
+    in property <float> eq-bass-amount: 0;
+    in property <float> eq-preamp: 0;
+    callback open-eq-modal();
+    callback close-eq-modal();
+    callback eq-toggle-enabled(bool);
+    callback eq-select-preset(string);
+    callback eq-band-changed(int, float);
+    callback eq-toggle-bass-boost(bool);
+    callback eq-bass-boost-changed(float);
+    callback eq-reset();
     in-out property <bool> cfg-radio-autoplay: false;
     in-out property <string> cfg-jam-relay-url: "";
     in-out property <bool> cfg-slider-center-out: false;
@@ -1092,13 +1109,18 @@ export component AppWindow inherits Window {
         || root.show-delete-modal || root.show-spotify-done-modal
         || root.show-queue-overlay || root.show-lyrics-drawer || root.show-artist-view
         || root.show-stats-modal || root.show-tag-editor-modal
-        || root.show-jam-modal || root.show-sleep-popover;
+        || root.show-jam-modal || root.show-sleep-popover || root.show-eq-modal;
 
     forward-focus: key-handler;
 
     key-handler := FocusScope {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
+                if (root.show-eq-modal) {
+                    root.close-eq-modal();
+                    key-handler.focus();
+                    return accept;
+                }
                 // Reverse paint order. The enclosing scope owns keyboard focus for all overlays.
                 if (root.show-sleep-popover) {
                     root.close-sleep-popover();
@@ -2620,12 +2642,22 @@ export component AppWindow inherits Window {
                                 }
 
                                 FluidSlider {
-                                    width: 128px;
+                                    width: 132px;
                                     y: (parent.height - self.height) / 2;
                                     value <=> root.volume;
                                     maximum: 100.0;
+                                    center-out: false;
+                                    wheel-step: 1.0;
                                     moved(v) => { root.volume-changed(v); }
                                     released(v) => { root.volume-changed(v); }
+                                }
+                                Text {
+                                    width: 34px;
+                                    text: Math.round(root.volume) + "%";
+                                    color: #FFFFFF;
+                                    font-size: 11px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
                                 }
                             }
 
@@ -2634,6 +2666,13 @@ export component AppWindow inherits Window {
                                 height: 30px;
                                 spacing: 6px;
                                 alignment: center;
+
+                                GlassButton {
+                                    width: 38px; height: 30px;
+                                    active: root.eq-active;
+                                    clicked => { root.open-eq-modal(); }
+                                    Text { text: "EQ"; color: #FFFFFF; horizontal-alignment: center; vertical-alignment: center; }
+                                }
 
                                 GlassButton {
                                     width: 78px; height: 30px; border-radius: 9px;
@@ -3565,6 +3604,87 @@ export component AppWindow inherits Window {
             // =================================================================
             // Lightweight Glass Overlay: In-App Settings Modal
             // =================================================================
+            if !root.mini-mode && root.show-eq-modal : Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.38);
+                TouchArea { clicked => { root.close-eq-modal(); } }
+                Rectangle {
+                    width: min(470px, parent.width - 24px);
+                    height: 430px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.bg-color.with-alpha(max(Theme.opacity, 0.90));
+                    border-width: 1px;
+                    border-color: Theme.border-color.with-alpha(0.22);
+                    TouchArea {}
+                    VerticalLayout {
+                        padding: 16px; spacing: 10px;
+                        Text { text: "Equalizer"; color: #FFFFFF; font-size: 16px; font-weight: 700; }
+                        CheckBox {
+                            text: "Enabled";
+                            checked: root.eq-enabled;
+                            toggled => { root.eq-toggle-enabled(self.checked); }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            for preset in ["Flat", "Bass Boost", "Vocal", "Rock", "Acoustic", "Late Night"] : GlassButton {
+                                height: 30px;
+                                active: root.eq-preset == preset;
+                                clicked => { root.eq-select-preset(preset); }
+                                Text { text: preset; color: #FFFFFF; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        for label[index] in ["60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz"] : HorizontalLayout {
+                            height: 28px; spacing: 8px;
+                            Text { width: 62px; text: label; color: #FFFFFF; vertical-alignment: center; }
+                            FluidSlider {
+                                horizontal-stretch: 1;
+                                maximum: 24;
+                                value: root.eq-bands[index] + 12;
+                                center-out: false;
+                                wheel-step: 0.5;
+                                moved(value) => { root.eq-band-changed(index, value - 12); }
+                                released(value) => { root.eq-band-changed(index, value - 12); }
+                            }
+                            Text { width: 48px; text: Math.round(root.eq-bands[index] * 10) / 10 + " dB"; color: #FFFFFF; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            CheckBox {
+                                text: "Bass Boost";
+                                checked: root.eq-bass-boost;
+                                toggled => { root.eq-toggle-bass-boost(self.checked); }
+                            }
+                            FluidSlider {
+                                horizontal-stretch: 1;
+                                maximum: 100;
+                                value: root.eq-bass-amount;
+                                center-out: false;
+                                wheel-step: 1;
+                                moved(value) => { root.eq-bass-boost-changed(value); }
+                                released(value) => { root.eq-bass-boost-changed(value); }
+                            }
+                            Text { width: 34px; text: Math.round(root.eq-bass-amount) + "%"; color: #FFFFFF; vertical-alignment: center; }
+                        }
+                        Text { text: "Pre-amp: " + Math.round(root.eq-preamp * 10) / 10 + " dB"; color: #FFFFFF; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            GlassButton {
+                                height: 30px;
+                                clicked => { root.eq-reset(); }
+                                Text { text: "Reset"; color: #FFFFFF; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            GlassButton {
+                                height: 30px;
+                                clicked => { root.close-eq-modal(); }
+                                Text { text: "Close"; color: #FFFFFF; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+            }
+
             if !root.mini-mode && root.show-settings-modal : Rectangle {
                 width: 100%; height: 100%;
                 background: #000000.with-alpha(0.38);
@@ -4097,6 +4217,12 @@ export component AppWindow inherits Window {
                                         color: #FFFFFF;
                                         font-size: 12px;
                                         font-weight: 600;
+                                    }
+                                    CheckBox {
+                                        height: 24px;
+                                        text: "Auto Light Sleep (30s idle)";
+                                        checked <=> root.cfg-auto-sleep;
+                                        toggled => { root.preview-settings(); }
                                     }
                                     CheckBox {
                                         height: 24px;
