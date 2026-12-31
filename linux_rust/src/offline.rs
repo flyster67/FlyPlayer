@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io;
+#[cfg(test)]
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,8 +13,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::search::{self, ResolvedStream};
-use crate::types::{hide_window, trim_allocator, Playlist, Track};
+use crate::types::{ trim_allocator, Playlist, Track};
 
+#[cfg(test)]
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn default_offline_dir() -> PathBuf {
@@ -110,14 +113,6 @@ fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    #[cfg(windows)]
-    let _ = dir;
-    Ok(())
-}
-
 impl OfflineStore {
     pub fn load(dir: PathBuf) -> Self {
         Self {
@@ -149,14 +144,27 @@ impl OfflineStore {
 
     fn load_index(&self) -> Index {
         let dir = &self.dir;
-        let loaded = match fs::read(dir.join("offline_index.json")) {
-            Ok(bytes) => serde_json::from_slice::<Index>(&bytes).ok().filter(|i| i.version == 1),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Index::default()),
-            Err(_) => None,
-        };
         // An unreadable or newer index cannot establish that audio is unreferenced.
-        let trusted = loaded.is_some();
-        let mut index = loaded.unwrap_or(Index { version: 0, entries: HashMap::new() });
+        let (trusted, mut index) = match crate::fs_safe::load_json_strict_with(
+            &dir.join("offline_index.json"),
+            |bytes| {
+                let index: Index = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+                if index.version != 1 {
+                    return Err("Unsupported offline index version".into());
+                }
+                Ok(index)
+            },
+        ) {
+            crate::fs_safe::LoadOutcome::Loaded(index) => (true, index),
+            crate::fs_safe::LoadOutcome::Missing => (true, Index::default()),
+            crate::fs_safe::LoadOutcome::Corrupt(_) => (
+                false,
+                Index {
+                    version: 0,
+                    entries: HashMap::new(),
+                },
+            ),
+        };
         index.entries.retain(|key, entry| {
             entry.hash == stable_hash(key)
                 && safe_ext(&entry.ext).is_some()
@@ -197,27 +205,13 @@ impl OfflineStore {
         if index.version != 1 {
             return Err(io::Error::other("Unreadable offline index. Restore it or clear the offline cache first."));
         }
-        fs::create_dir_all(&self.dir)?;
-        let temp = self.dir.join(format!(
-            "offline_index.{}.{}.tmp",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
-            serde_json::to_writer(&mut file, index)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, self.dir.join("offline_index.json"))?;
-            sync_dir(&self.dir)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
+        crate::fs_safe::atomic_write_json(
+            &self.dir.join("offline_index.json"),
+            index,
+            false,
+            false,
+        )?;
+        crate::fs_safe::sync_dir(&self.dir)
     }
 
     pub fn lookup_local_path(&self, key: &str) -> Option<PathBuf> {
@@ -277,7 +271,7 @@ impl OfflineStore {
         playlists.insert(playlist_id.into());
         OpenOptions::new().write(true).open(staged)?.sync_all()?;
         fs::rename(staged, self.dir.join(&file_name))?;
-        sync_dir(&self.dir)?;
+        crate::fs_safe::sync_dir(&self.dir)?;
         next.entries.insert(
             key.into(),
             OfflineEntry {
@@ -328,7 +322,7 @@ impl OfflineStore {
         for name in removed {
             remove_file(&self.dir.join(name))?;
         }
-        sync_dir(&self.dir)
+        crate::fs_safe::sync_dir(&self.dir)
     }
 
     pub fn clear_all(&mut self) -> io::Result<()> {
@@ -352,7 +346,7 @@ impl OfflineStore {
                 remove_file(&path)?;
             }
         }
-        sync_dir(&self.dir)
+        crate::fs_safe::sync_dir(&self.dir)
     }
 
     pub fn clear_background(&self, on_done: impl FnOnce(io::Result<()>) + Send + 'static) {
@@ -476,13 +470,7 @@ impl OfflineDownloadManager {
     pub fn cancel(&self) {
         self.canceled.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(pid) = *self
-            .active_pid
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-        {
-            crate::download::kill_pid(pid);
-        }
+        crate::child_guard::cancel_async(&self.active_pid);
     }
 
     #[cfg(test)]
@@ -649,7 +637,7 @@ impl OfflineDownloadManager {
 impl Drop for OfflineDownloadManager {
     fn drop(&mut self) {
         self.cancel();
-        crate::download::finish_cancellations();
+        crate::child_guard::finish_cancellations();
     }
 }
 
@@ -708,28 +696,20 @@ fn stream_http(
     let expected = response
         .header("Content-Length")
         .and_then(|value| value.parse::<u64>().ok());
-    let mut reader = response.into_reader();
-    let mut file = File::create(part).map_err(|error| error.to_string())?;
-    let mut buffer = [0u8; 16 * 1024];
-    let mut received = 0u64;
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Download cancelled".into());
+    crate::fs_safe::download_to_file_verified(
+        &mut response.into_reader(),
+        part,
+        expected,
+        None,
+        Some(cancel),
+    )
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof && error.to_string() == "Incomplete download" {
+            "Incomplete audio download".into()
+        } else {
+            error.to_string()
         }
-        let size = reader
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
-        if size == 0 {
-            break;
-        }
-        file.write_all(&buffer[..size])
-            .map_err(|error| error.to_string())?;
-        received += size as u64;
-    }
-    if received == 0 || expected.is_some_and(|expected| expected != received) {
-        return Err("Incomplete audio download".into());
-    }
-    file.sync_all().map_err(|error| error.to_string())?;
+    })?;
     Ok(ext.into())
 }
 
@@ -762,12 +742,19 @@ fn fallback_download(
     cancel: &AtomicBool,
     active_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Result<String, String> {
+    fallback_download_with_command(track, part, cancel, active_pid, &mut Command::new("yt-dlp"))
+}
+
+fn fallback_download_with_command(
+    track: &Track,
+    part: &Path,
+    cancel: &AtomicBool,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    command: &mut Command,
+) -> Result<String, String> {
     let stage = part.with_extension("ytdlp.part");
     fs::create_dir(&stage).map_err(|error| error.to_string())?;
     let result = (|| {
-        let mut command = Command::new("yt-dlp");
-        crate::download::own_process_group(&mut command);
-        hide_window(&mut command);
         command
             .args([
                 "--ignore-config",
@@ -787,33 +774,33 @@ fn fallback_download(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut active = active_pid.lock().unwrap_or_else(|error| error.into_inner());
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Download cancelled".into());
-        }
-        let mut child = command.spawn().map_err(|error| error.to_string())?;
-        *active = Some(child.id());
-        drop(active);
+        let mut child = crate::child_guard::ChildGuard::spawn(
+            command,
+            Some(Arc::clone(active_pid)),
+            Some(&|| cancel.load(Ordering::SeqCst)),
+            crate::child_guard::StderrMode::Null,
+        )
+        .map_err(|error| {
+            if cancel.load(Ordering::SeqCst) {
+                "Download cancelled".into()
+            } else {
+                error.to_string()
+            }
+        })?;
         let mut terminated = false;
         let status = loop {
-            let mut active = active_pid.lock().unwrap_or_else(|error| error.into_inner());
             if cancel.load(Ordering::SeqCst) && !terminated {
-                crate::download::kill_pid(child.id());
+                crate::child_guard::cancel_async(active_pid);
                 terminated = true;
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    *active = None;
                     break Ok(status);
                 }
                 Ok(None) => {
-                    drop(active);
                     thread::sleep(Duration::from_millis(40));
                 }
                 Err(error) => {
-                    crate::download::kill_pid(child.id());
-                    let _ = child.wait();
-                    *active = None;
                     break Err(error.to_string());
                 }
             }
@@ -874,6 +861,91 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn fallback_precancelled_download_cleans_stage_without_spawning() {
+        let dir = TestDir::new();
+        let part = dir.0.join("audio.part");
+        let active_pid = Arc::new(Mutex::new(None));
+        assert_eq!(
+            fallback_download(&track("cancel"), &part, &AtomicBool::new(true), &active_pid),
+            Err("Download cancelled".into())
+        );
+        assert_eq!(*active_pid.lock().unwrap(), None);
+        assert!(!part.exists());
+        assert!(!part.with_extension("ytdlp.part").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_cancellation_reaps_child_and_removes_staged_download() {
+        let dir = TestDir::new();
+        let part = dir.0.join("audio.part");
+        let stage = part.with_extension("ytdlp.part");
+        let cancel = AtomicBool::new(false);
+        let active_pid = Arc::new(Mutex::new(None));
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "printf partial > \"$1/audio.mp3\"; exec sleep 30",
+                "fake-yt-dlp",
+            ])
+            .arg(&stage);
+        let (result, pid, staged) = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                fallback_download_with_command(
+                    &track("cancel"),
+                    &part,
+                    &cancel,
+                    &active_pid,
+                    &mut command,
+                )
+            });
+            let start = std::time::Instant::now();
+            while !stage.join("audio.mp3").exists() && start.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let pid = *active_pid.lock().unwrap();
+            let staged = stage.join("audio.mp3").exists();
+            cancel.store(true, Ordering::SeqCst);
+            (worker.join().unwrap(), pid, staged)
+        });
+        assert!(staged, "fake yt-dlp must start writing before cancellation");
+        let pid = pid.expect("running download must publish its PID");
+        assert_eq!(result, Err("Download cancelled".into()));
+        assert_eq!(*active_pid.lock().unwrap(), None);
+        assert!(!part.exists());
+        assert!(!stage.exists());
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_failed_download_preserves_error_and_cleans_stage() {
+        let dir = TestDir::new();
+        let part = dir.0.join("audio.part");
+        let active_pid = Arc::new(Mutex::new(None));
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 1"]);
+        assert_eq!(
+            fallback_download_with_command(
+                &track("failed"),
+                &part,
+                &AtomicBool::new(false),
+                &active_pid,
+                &mut command,
+            ),
+            Err("yt-dlp download failed".into())
+        );
+        assert_eq!(*active_pid.lock().unwrap(), None);
+        assert!(!part.exists());
+        assert!(!part.with_extension("ytdlp.part").exists());
     }
 
     fn track(name: &str) -> Track {

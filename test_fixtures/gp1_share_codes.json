@@ -1,0 +1,38 @@
+{
+  "playlist_name": "Shared Fixture Mix",
+  "remote_tracks": [
+    {
+      "id": "abc12345678",
+      "title": "Fixture Sky",
+      "artist": "Fixture Artist",
+      "url": "https://www.youtube.com/watch?v=abc12345678",
+      "art_url": "https://i.ytimg.com/vi/abc12345678/hqdefault.jpg",
+      "duration": 123,
+      "source": "YouTube"
+    },
+    {
+      "id": "sc-101",
+      "title": "Fixture River",
+      "artist": "Fixture Producer",
+      "url": "https://soundcloud.com/fixture-artist/fixture-track",
+      "art_url": "https://example.test/art/fixture.jpg",
+      "duration": 234,
+      "source": "SoundCloud"
+    }
+  ],
+  "matched_local": {
+    "id": "fixture-local",
+    "title": "Fixture Local",
+    "content": "flyplayer-shared-fixture-local-audio-bytes-v1",
+    "byte_size": 45,
+    "expected_fingerprint": "542cce70a575f3b6"
+  },
+  "unmatched_local": {
+    "title": "Missing\u0007\nLocal\tTrack",
+    "byte_size": 999,
+    "fingerprint": "0123456789abcdef",
+    "expected_sanitized_name": "MissingLocalTrack",
+    "expected_desktop_skip_notice": "Did not transfer song: (MissingLocalTrack)---- because it was local"
+  },
+  "forbidden_path_fragment": "/private/user/music/secret.mp3"
+}

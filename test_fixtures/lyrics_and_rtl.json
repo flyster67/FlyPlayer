@@ -1,0 +1,125 @@
+{
+  "clean_metadata_cases": [
+    {
+      "title": "  Fixture Song  ",
+      "artist": " Fixture Artist ",
+      "expected_title": "Fixture Song",
+      "expected_artist": "Fixture Artist"
+    },
+    {
+      "title": "Fixture Song (Official Music Video) [HD]",
+      "artist": "Fixture Artist - Topic",
+      "expected_title": "Fixture Song",
+      "expected_artist": "Fixture Artist"
+    },
+    {
+      "title": "Fixture Artist - Fixture Song [Lyrics]",
+      "artist": "Unknown Artist",
+      "expected_title": "Fixture Song",
+      "expected_artist": "Fixture Artist"
+    },
+    {
+      "title": "Fixture Song (Live)",
+      "artist": "Fixture ArtistVEVO",
+      "expected_title": "Fixture Song (Live)",
+      "expected_artist": "Fixture Artist"
+    },
+    {
+      "title": "Fixture Song (feat. Guest)",
+      "artist": "Fixture Artist",
+      "expected_title": "Fixture Song",
+      "expected_artist": "Fixture Artist"
+    },
+    {
+      "title": "Fixture Song | Official Audio",
+      "artist": "Local",
+      "expected_title": "Fixture Song",
+      "expected_artist": ""
+    },
+    {
+      "title": "שיר בדיקה",
+      "artist": "אמן בדיקה",
+      "expected_title": "שיר בדיקה",
+      "expected_artist": "אמן בדיקה"
+    }
+  ],
+  "lrc_sample": "[00:10.00]Fixture first line\n[00:25.50]שורת בדיקה\n[00:40.00]Fixture final line",
+  "expected_lines": [
+    {
+      "time_secs": 10.0,
+      "text": "Fixture first line",
+      "is_rtl": false
+    },
+    {
+      "time_secs": 25.5,
+      "text": "שורת בדיקה",
+      "is_rtl": true
+    },
+    {
+      "time_secs": 40.0,
+      "text": "Fixture final line",
+      "is_rtl": false
+    }
+  ],
+  "active_index_cases": [
+    {
+      "position_secs": 0.0,
+      "expected_index": -1
+    },
+    {
+      "position_secs": 9.99,
+      "expected_index": -1
+    },
+    {
+      "position_secs": 10.0,
+      "expected_index": 0
+    },
+    {
+      "position_secs": 25.5,
+      "expected_index": 1
+    },
+    {
+      "position_secs": 45.0,
+      "expected_index": 2
+    }
+  ],
+  "rtl_text_cases": [
+    {
+      "text": "שלום",
+      "expected": true
+    },
+    {
+      "text": "مرحبا",
+      "expected": true
+    },
+    {
+      "text": "!? 123 🎵 שלום",
+      "expected": true
+    },
+    {
+      "text": "!? 123 🎵 Fixture",
+      "expected": false
+    },
+    {
+      "text": "!? 123 🎵",
+      "expected": false
+    }
+  ],
+  "rtl_track_cases": [
+    {
+      "title": "123 🎵",
+      "artist": "אמן",
+      "expected": true
+    },
+    {
+      "title": "Fixture",
+      "artist": "אמן",
+      "expected": false
+    },
+    {
+      "title": "שלום",
+      "artist": "Artist",
+      "expected": true
+    }
+  ]
+}

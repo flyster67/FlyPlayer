@@ -3,19 +3,19 @@
 //! buffers immediately on completion for zero passive RAM overhead.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
-use crate::audio_ffmpeg::read_capped_and_drain;
-use crate::local::{move_unique, sanitize_track_title, track_from_local_path, StagingDir};
-use crate::types::{hide_window, trim_allocator, Track};
+use crate::child_guard::{
+    cancel_async, configure_command, finish_cancellations, ChildGuard, StderrMode, DEFAULT_STDERR_CAP,
+};
+use crate::local::{sanitize_track_title, track_from_local_path, StagingDir};
+use crate::types::{trim_allocator, Track};
 
-const STDERR_CAP: usize = 16 * 1024;
 const AUDIO_EXTS: &[&str] = &[
     "mp3", "m4a", "mp4", "opus", "ogg", "webm", "flac", "wav", "aac", "mkv", "mka",
 ];
@@ -48,11 +48,7 @@ impl SaveToLocalManager {
 
     pub fn cancel(&self) {
         self.canceled.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.active_pid.lock() {
-            if let Some(pid) = *guard {
-                kill_pid(pid);
-            }
-        }
+        cancel_async(&self.active_pid);
     }
 
     pub fn start<S, D>(
@@ -114,7 +110,7 @@ impl Drop for SaveToLocalManager {
 
 fn has_ffmpeg() -> bool {
     let mut cmd = Command::new("ffmpeg");
-    hide_window(&mut cmd);
+    configure_command(&mut cmd);
     cmd.arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -154,7 +150,7 @@ fn run_download(
     let temp_arg = format!("temp:{}", staging.display());
     let home_arg = format!("home:{}", staging.display());
     let mut cmd = Command::new("yt-dlp");
-    hide_window(&mut cmd);
+    configure_command(&mut cmd);
     cmd.args([
         "--ignore-config",
         "--no-playlist",
@@ -207,50 +203,15 @@ fn run_download(
         .and_then(|e| e.to_str())
         .unwrap_or("mp3");
     let stem = build_stem(track);
-    let final_path = move_unique(&staged_file, target_dir, &stem, ext)
+    let filename = if ext.is_empty() {
+        stem
+    } else {
+        format!("{stem}.{ext}")
+    };
+    let final_path = crate::fs_safe::publish_no_clobber(&staged_file, &target_dir.join(filename))
         .map_err(|e| format!("Failed to move downloaded file: {e}"))?;
 
     Ok(track_from_local_path(&final_path))
-}
-
-struct ChildGuard {
-    child: Child,
-    active_pid: Arc<Mutex<Option<u32>>>,
-}
-
-impl ChildGuard {
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            let mut active = self
-                .active_pid
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            if let Some(status) = self.child.try_wait()? {
-                if *active == Some(self.child.id()) {
-                    *active = None;
-                }
-                return Ok(status);
-            }
-            drop(active);
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let mut active = self
-            .active_pid
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if self.child.try_wait().ok().flatten().is_none() {
-            kill_pid(self.child.id());
-        }
-        if *active == Some(self.child.id()) {
-            *active = None;
-        }
-        let _ = self.child.wait();
-    }
 }
 
 fn run_cancellable_command(
@@ -259,57 +220,36 @@ fn run_cancellable_command(
     active_pid: &Arc<Mutex<Option<u32>>>,
     mut on_line: impl FnMut(&str),
 ) -> Result<(ExitStatus, Vec<u8>), String> {
-    let mut guard = active_pid.lock().unwrap_or_else(|err| err.into_inner());
-    if canceled.load(Ordering::SeqCst) {
-        return Err("Download cancelled".to_string());
-    }
-    own_process_group(cmd);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("yt-dlp unavailable: {e}"))?;
-    *guard = Some(child.id());
-    drop(guard);
-
-    let mut child = ChildGuard {
-        child,
-        active_pid: Arc::clone(active_pid),
-    };
-    let stdout = child.child.stdout.take();
-    let stderr = child.child.stderr.take();
-
-    thread::scope(|scope| {
-        let stderr_handle = thread::Builder::new()
-            .name("save-local-stderr".into())
-            .stack_size(128 * 1024)
-            .spawn_scoped(scope, move || match stderr {
-                Some(pipe) => read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default(),
-                None => Vec::new(),
-            })
-            .map_err(|e| format!("Failed to start stderr reader: {e}"))?;
-
-        if let Some(stdout) = stdout {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if canceled.load(Ordering::SeqCst) {
-                    break;
-                }
-                on_line(&line);
-            }
-        }
+    let mut child = ChildGuard::spawn(
+        cmd,
+        Some(Arc::clone(active_pid)),
+        Some(&|| canceled.load(Ordering::SeqCst)),
+        StderrMode::Head(DEFAULT_STDERR_CAP),
+    )
+    .map_err(|e| {
         if canceled.load(Ordering::SeqCst) {
-            if let Ok(guard) = active_pid.lock() {
-                if let Some(pid) = *guard {
-                    kill_pid(pid);
-                }
-            }
+            "Download cancelled".to_string()
+        } else {
+            format!("yt-dlp unavailable: {e}")
         }
-        let status = child
-            .wait()
-            .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
-        drop(child);
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
-        Ok((status, stderr_bytes))
-    })
+    })?;
+    if let Some(stdout) = child.take_stdout() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if canceled.load(Ordering::SeqCst) {
+                break;
+            }
+            on_line(&line);
+        }
+    }
+    if canceled.load(Ordering::SeqCst) {
+        cancel_async(active_pid);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
+    let stderr_bytes = child.finish_stderr().unwrap_or_default();
+    drop(child);
+    Ok((status, stderr_bytes))
 }
 
 fn find_staged_audio(staging: &Path) -> Option<PathBuf> {
@@ -336,93 +276,11 @@ fn parse_progress_line(line: &str) -> Option<&str> {
     trimmed.split_whitespace().find(|tok| tok.ends_with('%'))
 }
 
-#[cfg(unix)]
-static TERMINATING_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-
-pub(crate) fn finish_cancellations() {
-    #[cfg(unix)]
-    {
-        let mut groups = TERMINATING_GROUPS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for pid in groups.drain(..) {
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn kill_pid(pid: u32) {
-    let mut groups = TERMINATING_GROUPS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if groups.contains(&pid) {
-        return;
-    }
-    unsafe {
-        if libc::kill(-(pid as libc::pid_t), libc::SIGTERM) == -1 {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            return;
-        }
-    }
-    groups.push(pid);
-    drop(groups);
-    if thread::Builder::new()
-        .name("child-kill".into())
-        .stack_size(64 * 1024)
-        .spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            let mut groups = TERMINATING_GROUPS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(position) = groups.iter().position(|group| *group == pid) {
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-                groups.swap_remove(position);
-            }
-        })
-        .is_err()
-    {
-        finish_cancellations();
-    }
-}
-
-pub(crate) fn own_process_group(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) == -1 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = command;
-}
-
-#[cfg(windows)]
-pub(crate) fn kill_pid(pid: u32) {
-    let mut cmd = Command::new("taskkill");
-    hide_window(&mut cmd);
-    let _ = cmd
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::child_guard::{configure_command, finish_cancellations, kill_pid};
+    use std::time::Duration;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -542,7 +400,7 @@ mod tests {
         })
         .unwrap();
         assert!(status.success());
-        assert_eq!(stderr.len(), STDERR_CAP);
+        assert_eq!(stderr.len(), DEFAULT_STDERR_CAP);
         assert_eq!(lines, vec!["[download]  50.0% of 1MiB"]);
         assert!(active_pid.lock().unwrap().is_none());
     }
@@ -561,7 +419,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        own_process_group(&mut command);
+        configure_command(&mut command);
         let mut child = command.spawn().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
@@ -598,7 +456,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        own_process_group(&mut command);
+        configure_command(&mut command);
         let mut child = command.spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())

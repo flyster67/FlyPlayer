@@ -456,35 +456,32 @@ fn load_collection<T: serde::de::DeserializeOwned>(
             ),
         )
     };
-    let data = match fs::read(path) {
-        Ok(data) => data,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(Collection {
-                items: Vec::new(),
-                revision: None,
-            })
+    match crate::fs_safe::load_json_strict_with(path, |data| {
+        let value = match serde_json::from_slice(data).map_err(|err| err.to_string())? {
+            Value::Object(mut object) => keys
+                .iter()
+                .find_map(|key| object.remove(*key))
+                .ok_or_else(|| "missing collection".to_string())?,
+            value => value,
+        };
+        let entries: Vec<T> = serde_json::from_value(value).map_err(|err| err.to_string())?;
+        if !entries.iter().all(valid) {
+            return Err("invalid collection entry".into());
         }
-        Err(err) => return Err(failure(err.kind(), err.to_string())),
-    };
-    let invalid = |err: serde_json::Error| failure(io::ErrorKind::InvalidData, err.to_string());
-    let value = match serde_json::from_slice(&data).map_err(invalid)? {
-        Value::Object(mut object) => keys
-            .iter()
-            .find_map(|key| object.remove(*key))
-            .ok_or_else(|| failure(io::ErrorKind::InvalidData, "missing collection".into()))?,
-        value => value,
-    };
-    let entries: Vec<T> = serde_json::from_value(value).map_err(invalid)?;
-    if !entries.iter().all(valid) {
-        return Err(failure(
-            io::ErrorKind::InvalidData,
-            "invalid collection entry".into(),
-        ));
+        Ok(Collection {
+            items: entries,
+            revision: Some(revision(data)),
+        })
+    }) {
+        crate::fs_safe::LoadOutcome::Loaded(collection) => Ok(collection),
+        crate::fs_safe::LoadOutcome::Missing => Ok(Collection {
+            items: Vec::new(),
+            revision: None,
+        }),
+        crate::fs_safe::LoadOutcome::Corrupt(message) => {
+            Err(failure(io::ErrorKind::InvalidData, message))
+        }
     }
-    Ok(Collection {
-        items: entries,
-        revision: Some(revision(&data)),
-    })
 }
 
 // Process-local comparison only. Do not retain a second copy of the library while idle.
@@ -535,13 +532,13 @@ impl Staged {
     }
 
     fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
-        let path = path.with_extension(format!("json.{}.tmp", new_id()));
-        let mut file = fs::File::create_new(&path)?;
+        let (path, mut file) = crate::fs_safe::reserve_temp(path)?;
         let staged = Self {
             path,
             revision: revision(bytes),
         };
         file.write_all(bytes)?;
+        file.sync_all()?;
         Ok(staged)
     }
 }

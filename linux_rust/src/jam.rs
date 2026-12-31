@@ -136,6 +136,14 @@ impl Serialize for JamPayload {
     }
 }
 
+/// Keeps whichever Jam frame has the newer host timestamp (ties prefer incoming).
+pub fn select_newer_frame(current: Option<JamPayload>, incoming: JamPayload) -> JamPayload {
+    match current {
+        Some(prev) if prev.updated_at_ms > incoming.updated_at_ms => prev,
+        _ => incoming,
+    }
+}
+
 pub fn compute_target_position(payload: &JamPayload, now_ms: u64) -> f64 {
     let base = if payload.pos_secs.is_finite() {
         payload.pos_secs.max(0.0)
@@ -320,6 +328,7 @@ fn subscribe(room: &Room) {
         .build();
     let mut delay = 5;
     let mut retrying = false;
+    let mut last_ts: u64 = 0;
     while room.active() {
         match agent.get(&url).call() {
             Ok(response) => {
@@ -327,7 +336,7 @@ fn subscribe(room: &Room) {
                     room.emit(JamEvent::Status("Jam relay reconnected".into()));
                 }
                 let started = std::time::Instant::now();
-                let result = read_stream(room, response.into_reader());
+                let result = read_stream(room, response.into_reader(), &mut last_ts);
                 if started.elapsed() >= Duration::from_secs(10) {
                     delay = 5;
                 }
@@ -355,7 +364,7 @@ fn subscribe(room: &Room) {
     }
 }
 
-fn read_stream(room: &Room, stream: impl Read) -> io::Result<()> {
+fn read_stream(room: &Room, stream: impl Read, last_ts: &mut u64) -> io::Result<()> {
     #[derive(Deserialize)]
     struct Envelope {
         event: String,
@@ -393,8 +402,11 @@ fn read_stream(room: &Room, stream: impl Read) -> io::Result<()> {
         }) = serde_json::from_slice(&line)
         {
             if event == "message" {
-                if let Ok(payload) = serde_json::from_str(&message) {
-                    room.emit(JamEvent::State(payload));
+                if let Ok(payload) = serde_json::from_str::<JamPayload>(&message) {
+                    if payload.updated_at_ms >= *last_ts {
+                        *last_ts = payload.updated_at_ms;
+                        room.emit(JamEvent::State(payload));
+                    }
                 }
             }
         }
@@ -584,6 +596,65 @@ mod tests {
             assert!(!should_nudge_seek(pos, 0.0));
             assert!(!should_nudge_seek(0.0, pos));
         }
+    }
+
+    #[test]
+    fn newer_frame_selection_prefers_incoming_on_ties() {
+        let current = payload();
+        assert_eq!(select_newer_frame(None, current.clone()), current);
+        for timestamp in [999, 1000, 1001] {
+            let incoming = JamPayload {
+                title: "Incoming".into(),
+                updated_at_ms: timestamp,
+                ..current.clone()
+            };
+            let expected = if timestamp < current.updated_at_ms {
+                current.clone()
+            } else {
+                incoming.clone()
+            };
+            assert_eq!(select_newer_frame(Some(current.clone()), incoming), expected);
+        }
+    }
+
+    #[test]
+    fn guest_stream_preserves_timestamp_order_across_reconnects() {
+        let (sender, events) = mpsc::channel();
+        let room = Room {
+            role: JamRole::Guest,
+            code: "FPJAM-ABCD1234EFGH5678".into(),
+            endpoint: String::new(),
+            on_event: Box::new(move |event| sender.send(event).unwrap()),
+            generation: AtomicU64::new(0),
+        };
+        let mut last_ts = 0;
+        for timestamps in [[0, 1000, 999, 1000], [999, 1000, 1001, 1000]] {
+            let mut stream = Vec::new();
+            for timestamp in timestamps {
+                let frame = JamPayload {
+                    updated_at_ms: timestamp,
+                    ..payload()
+                };
+                writeln!(stream, "{}", json!({
+                    "event": "message",
+                    "message": serde_json::to_string(&frame).unwrap(),
+                }))
+                .unwrap();
+            }
+            read_stream(&room, stream.as_slice(), &mut last_ts).unwrap();
+        }
+        assert_eq!(last_ts, 1001);
+        let received: Vec<_> = events.try_iter().collect();
+        let expected: Vec<_> = [0, 1000, 1000, 1000, 1001]
+            .into_iter()
+            .map(|timestamp| {
+                JamEvent::State(JamPayload {
+                    updated_at_ms: timestamp,
+                    ..payload()
+                })
+            })
+            .collect();
+        assert_eq!(received, expected);
     }
 
     const WAIT: Duration = Duration::from_secs(5);

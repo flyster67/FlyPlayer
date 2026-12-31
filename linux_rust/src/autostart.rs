@@ -218,28 +218,7 @@ mod platform {
     }
 
     fn write_desktop_entry_atomic(path: &Path, contents: &str) -> io::Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(
-            ".flyplayer.desktop.{}.{seq}.tmp",
-            std::process::id()
-        ));
-        if let Err(err) = fs::write(&tmp, contents) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        crate::fs_safe::atomic_write_bytes(path, contents.as_bytes())
     }
 
     fn remove_desktop_entry(path: &Path) -> io::Result<()> {

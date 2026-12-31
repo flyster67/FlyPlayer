@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::env;
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -283,31 +284,23 @@ fn is_known_artist(name: &str) -> bool {
 }
 
 fn load_store(path: &Path) -> io::Result<StatsStore> {
-    match fs::read(path) {
+    match crate::fs_safe::load_json_strict_with(path, |data| {
         // Serde also accepts positional arrays for structs with defaults.
-        Ok(data) if data.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') => Err(
-            io::Error::new(io::ErrorKind::InvalidData, "expected a stats object"),
-        ),
-        Ok(data) => serde_json::from_slice(&data)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(StatsStore::default()),
-        Err(err) => Err(err),
+        if data.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err("expected a stats object".into());
+        }
+        serde_json::from_slice(data).map_err(|err| err.to_string())
+    }) {
+        crate::fs_safe::LoadOutcome::Missing => Ok(StatsStore::default()),
+        crate::fs_safe::LoadOutcome::Loaded(store) => Ok(store),
+        crate::fs_safe::LoadOutcome::Corrupt(msg) => {
+            Err(io::Error::new(io::ErrorKind::InvalidData, msg))
+        }
     }
 }
 
 fn write_store(path: &Path, store: &StatsStore) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let data = serde_json::to_vec_pretty(store).map_err(io::Error::other)?;
-    let temp = parent.join(format!(".stats.json.tmp.{}", std::process::id()));
-    let result = fs::write(&temp, data).and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+    crate::fs_safe::atomic_write_json(path, store, true, false)
 }
 
 #[cfg(test)]
@@ -877,19 +870,33 @@ mod tests {
 
     #[test]
     fn read_and_write_failures_retain_pending_counts_across_tracks() {
+        #[cfg(target_os = "linux")]
+        use std::os::unix::fs::symlink;
+
         let dir = TestDir::new();
-        let path = dir.path();
+        let parent = dir.0.join("store");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("stats.json");
         let mut tracker = ActivePlayTracker::new();
         fs::create_dir(&path).unwrap();
         play(&mut tracker, &track("First", "Artist", 40), 21, &path);
         fs::remove_dir(&path).unwrap();
-        let temp = dir
-            .0
-            .join(format!(".stats.json.tmp.{}", std::process::id()));
-        fs::create_dir(&temp).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            fs::remove_dir(&parent).unwrap();
+            symlink("/proc", &parent).unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::create_dir(&path).unwrap();
         play(&mut tracker, &track("Next", "Artist", 200), 35, &path);
-        assert!(!path.exists());
-        fs::remove_dir(&temp).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!path.exists());
+            fs::remove_file(&parent).unwrap();
+            fs::create_dir(&parent).unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::remove_dir(&path).unwrap();
         tracker.flush_remaining(&path);
         tracker.flush_remaining(&path);
         let store = load_store(&path).unwrap();
@@ -945,29 +952,19 @@ mod tests {
         fs::write(path.join("keep"), "untouched").unwrap();
         assert!(reset_stats(&path).is_err());
         assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "untouched");
-        assert!(!dir
-            .0
-            .join(format!(".stats.json.tmp.{}", std::process::id()))
-            .exists());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn failed_write_preserves_history_and_removes_temp_file() {
-        use std::os::unix::fs::symlink;
-
         let dir = TestDir::new();
-        let path = dir.path();
-        let mut tracker = ActivePlayTracker::new();
-        play(&mut tracker, &track("Preserved", "Artist", 200), 30, &path);
+        let path = dir.0.join("s".repeat(250));
+        fs::write(&path, br#"{"total_plays":5,"total_seconds":100}"#).unwrap();
         let before = fs::read(&path).unwrap();
-        let temp = dir
-            .0
-            .join(format!(".stats.json.tmp.{}", std::process::id()));
-        symlink("/dev/full", &temp).unwrap();
         assert!(reset_stats(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(fs::symlink_metadata(temp).is_err());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[test]

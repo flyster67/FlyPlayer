@@ -2,13 +2,16 @@
 
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::types::hide_window;
+#[cfg(test)]
+use crate::child_guard::{output_cancellable_capped, read_capped_and_drain};
+use crate::child_guard::{kill_active_pid, ChildGuard, StderrMode};
+use crate::fs_safe::TempJobDir;
 
 pub const FFMPEG_SAMPLE_RATE: u32 = 48_000;
 pub const FFMPEG_CHANNELS: u32 = 2;
@@ -410,7 +413,6 @@ pub(crate) fn probe_duration_cancellable(
         return None;
     }
     let mut probe = Command::new(resolve_ffprobe_bin());
-    hide_window(&mut probe);
     probe
         .args([
             "-v",
@@ -439,7 +441,6 @@ pub(crate) fn probe_duration_cancellable(
     }
 
     let mut ffmpeg = Command::new(resolve_ffmpeg_bin());
-    hide_window(&mut ffmpeg);
     ffmpeg
         .args(["-nostdin", "-hide_banner", "-i", input])
         .stdin(Stdio::null())
@@ -450,219 +451,17 @@ pub(crate) fn probe_duration_cancellable(
     parse_ffmpeg_duration_from_stderr(&String::from_utf8_lossy(&output.stderr))
 }
 
-#[cfg(unix)]
-fn kill_pid(pid: u32) {
-    crate::download::kill_pid(pid);
-}
-
-#[cfg(windows)]
-fn kill_pid(pid: u32) {
-    let mut command = Command::new("taskkill");
-    hide_window(&mut command);
-    let _ = command
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-pub(crate) fn kill_active_pid(active_pid: &Mutex<Option<u32>>) {
-    let active = active_pid.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(pid) = *active {
-        kill_pid(pid);
-    }
-}
-
-// yt-dlp uses fixed fragment names for stdout. Keep concurrent pipes isolated,
-// and remove leftovers only after the associated producer has been reaped.
-struct FragmentDir(PathBuf);
-
-impl FragmentDir {
-    fn reserve() -> io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let builder = &mut std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "flyplayer-stream-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-    }
-}
-
-impl Drop for FragmentDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Owns reaping even if thread creation fails or a consumer callback panics.
-struct ChildGuard {
-    child: Child,
-    _fragments: Option<FragmentDir>,
-    active_pid: Arc<Mutex<Option<u32>>>,
-}
-
-impl ChildGuard {
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        // Reap and clear the PID under the same lock used by stop().
-        let mut active = self
-            .active_pid
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let status = self.child.try_wait()?;
-        if status.is_some() && *active == Some(self.child.id()) {
-            *active = None;
-        }
-        Ok(status)
-    }
-
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(status);
-            }
-            thread::sleep(BACKPRESSURE_DELAY);
-        }
-    }
-
-    fn producer_exit_code(&mut self, cancel: &AtomicBool) -> Option<i32> {
-        // EOF can precede process exit. Don't hang if FFmpeg rejected a live stream.
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        while !cancel.load(Ordering::Acquire) {
-            if let Some(status) = self.try_wait().ok()? {
-                return status.code();
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(BACKPRESSURE_DELAY);
-        }
-        None
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let mut active = self
-            .active_pid
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if self.child.try_wait().ok().flatten().is_none() {
-            kill_pid(self.child.id());
-        }
-        if *active == Some(self.child.id()) {
-            *active = None;
-        }
-        let _ = self.child.wait();
-    }
-}
-
-/// Reads up to `cap` bytes into memory and drains the rest to EOF so the child
-/// never blocks on a full pipe or dies from SIGPIPE.
-pub(crate) fn read_capped_and_drain(mut reader: impl Read, cap: usize) -> io::Result<Vec<u8>> {
-    let mut kept = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => return Ok(kept),
-            Ok(count) => {
-                let take = count.min(cap.saturating_sub(kept.len()));
-                if take > 0 {
-                    kept.extend_from_slice(&buffer[..take]);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-/// Registers and reaps under the cancellation lock, including the spawn race.
-/// The owning worker must finish before reusing the PID slot for another job.
 pub(crate) fn output_cancellable(
     command: &mut Command,
     active_pid: &Arc<Mutex<Option<u32>>>,
     generation: Option<(&AtomicU64, u64)>,
 ) -> io::Result<Output> {
-    output_cancellable_capped(command, active_pid, generation, STDOUT_CAP, STDERR_CAP)
+    crate::child_guard::output_cancellable_capped(
+        command, active_pid, generation, STDOUT_CAP, STDERR_CAP,
+    )
 }
 
-pub(crate) fn output_cancellable_capped(
-    command: &mut Command,
-    active_pid: &Arc<Mutex<Option<u32>>>,
-    generation: Option<(&AtomicU64, u64)>,
-    stdout_cap: usize,
-    stderr_cap: usize,
-) -> io::Result<Output> {
-    let mut active = active_pid.lock().unwrap_or_else(|err| err.into_inner());
-    if generation.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "Audio load cancelled",
-        ));
-    }
-    crate::download::own_process_group(command);
-    let child = command.spawn()?;
-    *active = Some(child.id());
-    drop(active);
-    let mut child = ChildGuard {
-        _fragments: None,
-        child,
-        active_pid: Arc::clone(active_pid),
-    };
-    let stdout = child.child.stdout.take();
-    let stderr = child.child.stderr.take();
-    thread::scope(move |scope| {
-        let stdout_reader = match stdout {
-            Some(pipe) => match thread::Builder::new()
-                .name("fp-process-output".into())
-                .stack_size(128 * 1024)
-                .spawn_scoped(scope, move || read_capped_and_drain(pipe, stdout_cap))
-            {
-                Ok(reader) => Some(reader),
-                Err(err) => {
-                    drop(child);
-                    return Err(err);
-                }
-            },
-            None => None,
-        };
-        let stderr_result = match stderr {
-            Some(pipe) => read_capped_and_drain(pipe, stderr_cap),
-            None => Ok(Vec::new()),
-        };
-        if stderr_result.is_err() {
-            kill_active_pid(active_pid);
-        }
-        let status = child.wait();
-        drop(child);
-        let stdout = match stdout_reader {
-            Some(reader) => reader
-                .join()
-                .map_err(|_| io::Error::other("Process stdout reader panicked"))??,
-            None => Vec::new(),
-        };
-        Ok(Output {
-            status: status?,
-            stdout,
-            stderr: stderr_result?,
-        })
-    })
-}
-
+#[cfg(test)]
 fn drain_stderr(reader: impl Read) -> Result<String, String> {
     let kept = read_capped_and_drain(reader, STDERR_CAP)
         .map_err(|err| format!("Failed to read FFmpeg stderr: {err}"))?;
@@ -780,6 +579,12 @@ where
     }
 }
 
+#[derive(Default)]
+struct PipedProducer {
+    aux_child: Option<ChildGuard>,
+    _fragments: Option<TempJobDir>,
+}
+
 pub struct FfmpegPcmStream {
     cancel: Arc<AtomicBool>,
     active_pid: Arc<Mutex<Option<u32>>>,
@@ -805,8 +610,7 @@ impl FfmpegPcmStream {
     {
         let bin = resolve_ffmpeg_bin();
         let mut command = Command::new(&bin);
-        hide_window(&mut command);
-        let child = command
+        command
             .args(build_ffmpeg_args_with_headers(
                 &input,
                 start_sec,
@@ -814,10 +618,26 @@ impl FfmpegPcmStream {
             ))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("Failed to start FFmpeg ('{}'): {err}", bin.display()))?;
-        Self::spawn_reader(child, None, None, push_pcm, on_ready, on_eof, on_error)
+            .stderr(Stdio::piped());
+        let active_pid = Arc::new(Mutex::new(None));
+        let child = ChildGuard::spawn(
+            &mut command,
+            Some(Arc::clone(&active_pid)),
+            None,
+            StderrMode::Head(STDERR_CAP),
+        )
+        .map_err(|err| format!("Failed to start FFmpeg ('{}'): {err}", bin.display()))?;
+        Self::spawn_reader(
+            child,
+            active_pid,
+            Arc::new(Mutex::new(None)),
+            PipedProducer::default(),
+            None,
+            push_pcm,
+            on_ready,
+            on_eof,
+            on_error,
+        )
     }
 
     #[allow(dead_code)]
@@ -865,35 +685,44 @@ impl FfmpegPcmStream {
         FEof: FnOnce() + Send + 'static,
         FErr: FnOnce(StreamError) + Send + 'static,
     {
-        let fragments = FragmentDir::reserve()
+        let fragments = TempJobDir::new("stream")
             .map_err(|err| format!("Cannot create yt-dlp temporary directory: {err}"))?;
         let bin = resolve_bin("yt-dlp");
         let mut command = Command::new(&bin);
-        hide_window(&mut command);
-        crate::download::own_process_group(&mut command);
-        let child = command
+        command
             // Some fragment downloaders ignore -P when the output is stdout.
-            .current_dir(&fragments.0)
-            .args(build_ytdlp_pipe_args(&webpage_url, generic, seek_progress.is_some(), &fragments.0))
+            .current_dir(fragments.path())
+            .args(build_ytdlp_pipe_args(
+                &webpage_url,
+                generic,
+                seek_progress.is_some(),
+                fragments.path(),
+            ))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("Failed to start yt-dlp ('{}'): {err}", bin.display()))?;
-        let mut aux_child = ChildGuard {
+            .stderr(Stdio::piped());
+        let aux_pid = Arc::new(Mutex::new(None));
+        let mut producer = PipedProducer {
+            aux_child: Some(
+                ChildGuard::spawn(
+                    &mut command,
+                    Some(Arc::clone(&aux_pid)),
+                    None,
+                    StderrMode::ManualPipe,
+                )
+                .map_err(|err| format!("Failed to start yt-dlp ('{}'): {err}", bin.display()))?,
+            ),
             _fragments: Some(fragments),
-            active_pid: Arc::new(Mutex::new(Some(child.id()))),
-            child,
         };
-        let ytdlp_stdout = aux_child
-            .child
-            .stdout
-            .take()
+        let ytdlp_stdout = producer
+            .aux_child
+            .as_mut()
+            .and_then(ChildGuard::take_stdout)
             .ok_or_else(|| "yt-dlp stdout pipe unavailable".to_string())?;
+        let active_pid = Arc::new(Mutex::new(None));
         let bin = resolve_ffmpeg_bin();
         let child = {
             let mut command = Command::new(&bin);
-            hide_window(&mut command);
             command
                 .args(build_piped_ffmpeg_args_with_loudness(
                     start_sec,
@@ -901,16 +730,34 @@ impl FfmpegPcmStream {
                 ))
                 .stdin(Stdio::from(ytdlp_stdout))
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
+                .stderr(Stdio::piped());
+            ChildGuard::spawn(
+                &mut command,
+                Some(Arc::clone(&active_pid)),
+                None,
+                StderrMode::Head(STDERR_CAP),
+            )
                 .map_err(|err| format!("Failed to start FFmpeg ('{}'): {err}", bin.display()))?
         }; // Drop the parent's copy of the input pipe immediately after spawning.
-        Self::spawn_reader(child, Some(aux_child), seek_progress, push_pcm, on_ready, on_eof, on_error)
+        Self::spawn_reader(
+            child,
+            active_pid,
+            aux_pid,
+            producer,
+            seek_progress,
+            push_pcm,
+            on_ready,
+            on_eof,
+            on_error,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_reader<FPush, FReady, FEof, FErr>(
-        child: Child,
-        mut aux_child: Option<ChildGuard>,
+        mut child: ChildGuard,
+        active_pid: Arc<Mutex<Option<u32>>>,
+        aux_pid: Arc<Mutex<Option<u32>>>,
+        mut producer: PipedProducer,
         seek_progress: Option<Arc<AtomicU64>>,
         push_pcm: FPush,
         on_ready: FReady,
@@ -923,29 +770,13 @@ impl FfmpegPcmStream {
         FEof: FnOnce() + Send + 'static,
         FErr: FnOnce(StreamError) + Send + 'static,
     {
-        let active_pid = Arc::new(Mutex::new(Some(child.id())));
-        let aux_pid = aux_child
-            .as_ref()
-            .map(|child| Arc::clone(&child.active_pid))
-            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
-        let mut child = ChildGuard {
-            _fragments: None,
-            child,
-            active_pid: Arc::clone(&active_pid),
-        };
         let stdout = child
-            .child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| "FFmpeg stdout pipe unavailable".to_string())?;
-        let stderr = child
-            .child
-            .stderr
-            .take()
-            .ok_or_else(|| "FFmpeg stderr pipe unavailable".to_string())?;
-        let producer_reader = aux_child
+        let producer_reader = producer
+            .aux_child
             .as_mut()
-            .and_then(|aux| aux.child.stderr.take())
+            .and_then(ChildGuard::take_stderr)
             .map(|pipe| {
                 thread::Builder::new()
                     .name("fp-ytdlp-stderr".into())
@@ -962,46 +793,32 @@ impl FfmpegPcmStream {
             .name("fp-ffmpeg".into())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let stderr_reader = match thread::Builder::new()
-                    .name("fp-ffmpeg-stderr".into())
-                    .stack_size(128 * 1024)
-                    .spawn(move || drain_stderr(stderr))
-                {
-                    Ok(reader) => reader,
-                    Err(err) => {
-                        drop(child);
-                        drop(aux_child);
-                        if !cancel_ref.load(Ordering::Acquire) {
-                            on_error(StreamError::Other(format!(
-                                "Failed to start FFmpeg stderr reader: {err}"
-                            )));
-                        }
-                        return;
-                    }
-                };
                 let pcm = read_pcm(stdout, &cancel_ref, push_pcm, on_ready);
                 if pcm.is_err() || cancel_ref.load(Ordering::Acquire) {
                     kill_active_pid(&aux_pid_ref);
                     kill_active_pid(&pid_ref);
                 }
                 let status = child.wait();
+                let stderr = child
+                    .finish_stderr()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+                    .map_err(|err| format!("Failed to read FFmpeg stderr: {err}"));
                 drop(child);
-                let producer_code =
-                    if matches!(pcm, Ok(0)) {
-                        aux_child
-                            .as_mut()
-                            .and_then(|aux| aux.producer_exit_code(&cancel_ref))
-                    } else {
-                        None
-                    };
-                drop(aux_child);
+                let producer_code = if matches!(pcm, Ok(0)) {
+                    producer
+                        .aux_child
+                        .as_mut()
+                        .and_then(|aux| {
+                            aux.wait_with_timeout(Duration::from_millis(500), &cancel_ref)
+                        })
+                        .and_then(|status| status.code())
+                } else {
+                    None
+                };
+                drop(producer);
                 let producer_error = producer_reader
                     .and_then(|reader| reader.join().ok()?.ok())
                     .unwrap_or_default();
-                let stderr = stderr_reader
-                    .join()
-                    .map_err(|_| "FFmpeg stderr reader panicked".to_string())
-                    .and_then(|result| result);
                 if cancel_ref.load(Ordering::Acquire) {
                     return;
                 }
@@ -1046,8 +863,8 @@ impl FfmpegPcmStream {
 
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Release);
-        kill_active_pid(&self.aux_pid);
-        kill_active_pid(&self.active_pid);
+        crate::child_guard::cancel_async(&self.aux_pid);
+        crate::child_guard::cancel_async(&self.active_pid);
         if let Some(reader) = self.reader.take() {
             // A callback may drop its own stream; a thread cannot join itself.
             if reader.thread().id() != thread::current().id() {
@@ -1074,7 +891,6 @@ mod tests {
         let active_pid = Arc::new(Mutex::new(None));
         let generation = AtomicU64::new(2);
         let mut command = Command::new("flyplayer-process-must-not-be-launched");
-        hide_window(&mut command);
         let error =
             output_cancellable(&mut command, &active_pid, Some((&generation, 1))).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
@@ -1086,7 +902,6 @@ mod tests {
     fn cancellable_output_drains_both_pipes_and_clears_the_pid() {
         let active_pid = Arc::new(Mutex::new(None));
         let mut command = Command::new("sh");
-        hide_window(&mut command);
         command
             .args(["-c", "printf stdout; printf stderr >&2"])
             .stdin(Stdio::null())
@@ -1107,7 +922,6 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             let mut command = Command::new("cat");
-            hide_window(&mut command);
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -1133,39 +947,43 @@ mod tests {
     #[test]
     fn piped_stream_stop_and_drop_kill_and_reap_both_processes() {
         for stop_explicitly in [true, false] {
+            let active_pid = Arc::new(Mutex::new(None));
+            let aux_pid = Arc::new(Mutex::new(None));
+            let (stdin, _stdin) = std::os::unix::net::UnixStream::pair().unwrap();
             let mut command = Command::new("cat");
-            hide_window(&mut command);
-            crate::download::own_process_group(&mut command);
-            let child = command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            let mut aux_child = ChildGuard {
-                _fragments: None,
-                active_pid: Arc::new(Mutex::new(Some(child.id()))),
-                child,
-            };
-            // Keep the producer waiting for input until cancellation kills it.
-            let _stdin = aux_child.child.stdin.take().unwrap();
-            let stdout = aux_child.child.stdout.take().unwrap();
+            command
+                .stdin(Stdio::from(std::os::fd::OwnedFd::from(stdin)))
+                .stdout(Stdio::piped());
+            let mut aux_child = ChildGuard::spawn(
+                &mut command,
+                Some(Arc::clone(&aux_pid)),
+                None,
+                StderrMode::ManualPipe,
+            )
+            .unwrap();
+            let stdout = aux_child.take_stdout().unwrap();
             let child = {
                 let mut command = Command::new("cat");
-                hide_window(&mut command);
-                command
-                    .stdin(Stdio::from(stdout))
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap()
+                command.stdin(Stdio::from(stdout)).stdout(Stdio::piped());
+                ChildGuard::spawn(
+                    &mut command,
+                    Some(Arc::clone(&active_pid)),
+                    None,
+                    StderrMode::Head(STDERR_CAP),
+                )
+                .unwrap()
             };
             let callbacks = Arc::new(AtomicU64::new(0));
             let eof_callbacks = Arc::clone(&callbacks);
             let error_callbacks = Arc::clone(&callbacks);
             let mut stream = FfmpegPcmStream::spawn_reader(
                 child,
-                Some(aux_child),
+                active_pid,
+                aux_pid,
+                PipedProducer {
+                    aux_child: Some(aux_child),
+                    _fragments: None,
+                },
                 None,
                 |samples| samples.len(),
                 || panic!("An empty pipe must not announce readiness"),
@@ -1482,21 +1300,21 @@ mod tests {
 
     #[test]
     fn fragments_are_isolated_and_cleaned_on_drop() {
-        let dir = FragmentDir::reserve().unwrap();
-        let other = FragmentDir::reserve().unwrap();
-        let file = dir.0.join("--Frag18");
+        let dir = TempJobDir::new("stream").unwrap();
+        let other = TempJobDir::new("stream").unwrap();
+        let file = dir.path().join("--Frag18");
         std::fs::write(&file, b"fragment").unwrap();
         drop(dir);
         assert!(!file.exists());
-        assert!(other.0.is_dir());
+        assert!(other.path().is_dir());
     }
 
     #[test]
     fn ytdlp_pipe_args_select_audio_and_stdout() {
-        let dir = FragmentDir::reserve().unwrap();
+        let dir = TempJobDir::new("stream").unwrap();
         let url = "https://example.test/watch?v=123&list=456";
         assert_eq!(
-            build_ytdlp_pipe_args(url, false, false, &dir.0),
+            build_ytdlp_pipe_args(url, false, false, dir.path()),
             [
                 "--no-config",
                 "--no-cache-dir",
@@ -1509,16 +1327,16 @@ mod tests {
                 "bestaudio[ext=webm]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio/best",
                 "--no-part",
                 "-P",
-                &format!("temp:{}", dir.0.display()),
+                &format!("temp:{}", dir.path().display()),
                 "-o",
                 "-",
                 url,
             ]
         );
-        let seeking = build_ytdlp_pipe_args(url, false, true, &dir.0);
+        let seeking = build_ytdlp_pipe_args(url, false, true, dir.path());
         assert!(seeking.iter().any(|arg| arg == "download:fp:%(progress.downloaded_bytes)s"));
         assert!(!seeking.iter().any(|arg| arg == "--no-progress"));
-        let mut expected = build_ytdlp_pipe_args(url, false, false, &dir.0);
+        let mut expected = build_ytdlp_pipe_args(url, false, false, dir.path());
         expected[8] = "bestaudio/best".into();
         expected.splice(
             7..7,
@@ -1527,7 +1345,10 @@ mod tests {
                 "youtube:player_client=default,visionos,android_vr".into(),
             ],
         );
-        assert_eq!(build_ytdlp_pipe_args(url, true, false, &dir.0), expected);
+        assert_eq!(
+            build_ytdlp_pipe_args(url, true, false, dir.path()),
+            expected
+        );
     }
 
     #[cfg(unix)]
@@ -1543,7 +1364,10 @@ mod tests {
             (1, true, forbidden, true),
             (1, true, "ERROR: missing video id abc403xyz", false),
         ] {
-            let child = Command::new("sh")
+            let active_pid = Arc::new(Mutex::new(None));
+            let aux_pid = Arc::new(Mutex::new(None));
+            let mut command = Command::new("sh");
+            command
                 .args([
                     "-c",
                     "head -c 262144 /dev/zero >&2; echo >&2; \
@@ -1553,30 +1377,41 @@ mod tests {
                     detail,
                 ])
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut producer = ChildGuard {
-                _fragments: None,
-                active_pid: Arc::new(Mutex::new(Some(child.id()))),
-                child,
-            };
-            let decoder = Command::new("sh")
+                .stderr(Stdio::piped());
+            let mut producer = ChildGuard::spawn(
+                &mut command,
+                Some(Arc::clone(&aux_pid)),
+                None,
+                StderrMode::ManualPipe,
+            )
+            .unwrap();
+            let mut command = Command::new("sh");
+            command
                 .args([
                     "-c",
                     "cat; printf '%s' \"$1\"; echo invalid >&2; exit 1",
                     "decoder",
                     if pcm { "12345678" } else { "" },
                 ])
-                .stdin(producer.child.stdout.take().unwrap())
+                .stdin(producer.take_stdout().unwrap())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::piped());
+            let decoder = ChildGuard::spawn(
+                &mut command,
+                Some(Arc::clone(&active_pid)),
+                None,
+                StderrMode::Head(STDERR_CAP),
+            )
+            .unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let mut stream = FfmpegPcmStream::spawn_reader(
                 decoder,
-                Some(producer),
+                active_pid,
+                aux_pid,
+                PipedProducer {
+                    aux_child: Some(producer),
+                    _fragments: None,
+                },
                 None,
                 |samples| samples.len(),
                 || {},
@@ -1990,7 +1825,6 @@ mod tests {
     fn cancellable_output_caps_and_drains_large_stdout_and_stderr() {
         let active_pid = Arc::new(Mutex::new(None));
         let mut command = Command::new("sh");
-        hide_window(&mut command);
         command
             .args([
                 "-c",

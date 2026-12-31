@@ -942,7 +942,7 @@ mod imp {
     use std::sync::{mpsc, Arc};
     use std::thread::{self, JoinHandle};
 
-    type Hwnd = *mut c_void;
+    type Hwnd = isize;
     const WM_CLOSE: u32 = 0x10;
     const WM_TRAY: u32 = 0x8001;
 
@@ -1004,20 +1004,6 @@ mod imp {
     extern "system" {
         fn RegisterClassW(class: *const WindowClass) -> u16;
         fn UnregisterClassW(name: *const u16, instance: Hwnd) -> i32;
-        fn CreateWindowExW(
-            ex: u32,
-            class: *const u16,
-            title: *const u16,
-            style: u32,
-            x: i32,
-            y: i32,
-            width: i32,
-            height: i32,
-            parent: Hwnd,
-            menu: Hwnd,
-            instance: Hwnd,
-            param: *mut c_void,
-        ) -> Hwnd;
         fn DefWindowProcW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
         #[cfg_attr(target_pointer_width = "32", link_name = "SetWindowLongW")]
         fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
@@ -1028,7 +1014,6 @@ mod imp {
         fn DispatchMessageW(message: *const Message) -> isize;
         fn PostMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
         fn PostQuitMessage(code: i32);
-        fn DestroyWindow(hwnd: Hwnd) -> i32;
         fn DestroyIcon(icon: Hwnd) -> i32;
         fn LoadImageW(
             instance: Hwnd,
@@ -1098,16 +1083,16 @@ mod imp {
                         class_extra: 0,
                         window_extra: 0,
                         instance,
-                        icon: std::ptr::null_mut(),
-                        cursor: std::ptr::null_mut(),
-                        background: std::ptr::null_mut(),
+                        icon: 0,
+                        cursor: 0,
+                        background: 0,
                         menu: std::ptr::null(),
                         name: class_name.as_ptr(),
                     };
                     if RegisterClassW(&class) == 0 {
                         return;
                     }
-                    let hwnd = CreateWindowExW(
+                    let hwnd = crate::types::create_window_ex_w(
                         0,
                         class_name.as_ptr(),
                         class_name.as_ptr(),
@@ -1116,16 +1101,16 @@ mod imp {
                         0,
                         0,
                         0,
-                        -3isize as Hwnd,
-                        std::ptr::null_mut(),
+                        -3,
+                        0,
                         instance,
                         std::ptr::null_mut(),
                     );
-                    if hwnd.is_null() {
+                    if hwnd == 0 {
                         UnregisterClassW(class_name.as_ptr(), instance);
                         return;
                     }
-                    let broadcast = CreateWindowExW(
+                    let broadcast = crate::types::create_window_ex_w(
                         0,
                         class_name.as_ptr(),
                         class_name.as_ptr(),
@@ -1134,20 +1119,20 @@ mod imp {
                         0,
                         0,
                         0,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
+                        0,
+                        0,
                         instance,
                         std::ptr::null_mut(),
                     );
-                    if broadcast.is_null() {
-                        DestroyWindow(hwnd);
+                    if broadcast == 0 {
+                        crate::types::destroy_window(hwnd);
                         UnregisterClassW(class_name.as_ptr(), instance);
                         return;
                     }
                     let mut icon = LoadImageW(instance, 1usize as *const u16, 1, 32, 32, 0);
-                    if icon.is_null() {
+                    if icon == 0 {
                         icon = LoadImageW(
-                            std::ptr::null_mut(),
+                            0,
                             32512usize as *const u16,
                             1,
                             32,
@@ -1173,16 +1158,16 @@ mod imp {
                     });
                     let pointer = (&mut *context) as *mut Context as isize;
                     SetWindowLongPtrW(hwnd, -21, pointer);
-                    if !broadcast.is_null() {
+                    if broadcast != 0 {
                         SetWindowLongPtrW(broadcast, -21, pointer);
                     }
                     context.state.available.store(
-                        !icon.is_null() && Shell_NotifyIconW(0, &context.icon) != 0,
+                        icon != 0 && Shell_NotifyIconW(0, &context.icon) != 0,
                         Ordering::Release,
                     );
-                    if send.send(hwnd as isize).is_ok() {
+                    if send.send(hwnd).is_ok() {
                         let mut message: Message = std::mem::zeroed();
-                        while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                        while GetMessageW(&mut message, 0, 0, 0) > 0 {
                             TranslateMessage(&message);
                             DispatchMessageW(&message);
                         }
@@ -1190,12 +1175,12 @@ mod imp {
                     context.state.available.store(false, Ordering::Release);
                     Shell_NotifyIconW(2, &context.icon);
                     SetWindowLongPtrW(hwnd, -21, 0);
-                    if !broadcast.is_null() {
+                    if broadcast != 0 {
                         SetWindowLongPtrW(broadcast, -21, 0);
-                        DestroyWindow(broadcast);
+                        crate::types::destroy_window(broadcast);
                     }
-                    DestroyWindow(hwnd);
-                    if !icon.is_null() {
+                    crate::types::destroy_window(hwnd);
+                    if icon != 0 {
                         DestroyIcon(icon);
                     }
                     UnregisterClassW(class_name.as_ptr(), instance);
@@ -1222,7 +1207,7 @@ mod imp {
         }
         pub(super) fn shutdown(&mut self) {
             unsafe {
-                PostMessageW(self.hwnd as Hwnd, WM_CLOSE, 0, 0);
+                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             }
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -1271,7 +1256,7 @@ mod imp {
 
     unsafe fn popup(context: &Context) {
         let menu = CreatePopupMenu();
-        if menu.is_null() {
+        if menu == 0 {
             return;
         }
         for (id, label) in [

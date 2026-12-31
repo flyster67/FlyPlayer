@@ -6,6 +6,7 @@ mod audio_ffmpeg;
 mod audio_miniaudio;
 mod autostart;
 mod cache;
+mod child_guard;
 mod config;
 mod discord_rpc;
 mod download;
@@ -14,6 +15,9 @@ mod eq;
 // Both platform parsers are compiled, but only one is used on each OS.
 #[allow(dead_code)]
 mod fonts;
+mod fs_safe;
+#[cfg(test)]
+mod fixture_parity;
 mod jam;
 mod local;
 mod local_tag_write;
@@ -3309,7 +3313,7 @@ fn perform_graceful_shutdown(state: &mut AppState, ui: &AppWindow) {
     state.mpris.shutdown();
     state.smtc.shutdown();
     state.tray.shutdown();
-    download::finish_cancellations();
+    child_guard::finish_cancellations();
     let _ = slint::quit_event_loop();
 }
 

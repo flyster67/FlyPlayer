@@ -3,12 +3,12 @@
 use image::imageops::FilterType;
 use image::{GenericImageView, ImageFormat, RgbaImage};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufWriter, Read};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 const THUMB_SIZE: u32 = 46;
@@ -424,23 +424,12 @@ fn save_to_disk(dir: &Path, url: &str, thumb: &RgbaImage, cover: &RgbaImage) {
 }
 
 fn write_png_atomic(path: &Path, img: &RgbaImage) {
-    let Some(parent) = path.parent() else { return };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
-    let tmp = parent.join(format!(
-        ".{name}.tmp.{}.{:?}",
-        std::process::id(),
-        thread::current().id(),
-    ));
-    let Ok(file) = File::create(&tmp) else { return };
-    let mut writer = BufWriter::new(file);
-    if img.write_to(&mut writer, ImageFormat::Png).is_ok() {
-        drop(writer);
-        let _ = fs::rename(&tmp, path);
-    } else {
-        drop(writer);
-        let _ = fs::remove_file(&tmp);
+    let mut bytes = Vec::new();
+    if img
+        .write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)
+        .is_ok()
+    {
+        let _ = crate::fs_safe::atomic_write_bytes(path, &bytes);
     }
 }
 
@@ -566,6 +555,44 @@ mod tests {
     use super::*;
     use image::{DynamicImage, Rgba};
     use std::io::Cursor;
+
+    #[test]
+    fn png_atomic_write_replaces_complete_image_and_cleans_failed_rename() {
+        let job = crate::fs_safe::TempJobDir::new("art-atomic").unwrap();
+        let path = job.path().join("cover.png");
+        let first = RgbaImage::from_pixel(8, 6, Rgba([25, 110, 235, 255]));
+        write_png_atomic(&path, &first);
+        let original = fs::read(&path).unwrap();
+        #[cfg(unix)]
+        let original_file = fs::File::open(&path).unwrap();
+        assert_eq!(image::guess_format(&original).unwrap(), ImageFormat::Png);
+        assert_eq!(
+            image::load_from_memory(&original).unwrap().to_rgba8(),
+            first
+        );
+
+        let replacement = RgbaImage::from_pixel(4, 3, Rgba([220, 40, 50, 255]));
+        write_png_atomic(&path, &replacement);
+        assert_eq!(image::open(&path).unwrap().to_rgba8(), replacement);
+        #[cfg(unix)]
+        assert_eq!(
+            image::load(std::io::BufReader::new(original_file), ImageFormat::Png)
+                .unwrap()
+                .to_rgba8(),
+            first
+        );
+
+        let directory = job.path().join("directory.png");
+        fs::create_dir(&directory).unwrap();
+        write_png_atomic(&directory, &first);
+        assert!(directory.is_dir());
+        let mut names: Vec<_> = fs::read_dir(job.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["cover.png", "directory.png"]);
+    }
 
     #[test]
     fn resizes_and_roundtrips_png_with_dominant_ambient_rgb() {

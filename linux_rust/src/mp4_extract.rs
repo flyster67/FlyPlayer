@@ -1,11 +1,11 @@
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::audio_ffmpeg::read_capped_and_drain;
-use crate::types::{hide_window, trim_allocator, Track};
+use crate::child_guard::{ChildGuard, StderrMode};
+use crate::types::{trim_allocator, Track};
 
 const STDERR_CAP: usize = 4096;
 
@@ -59,19 +59,10 @@ impl Drop for BusyGuard {
 }
 
 fn reserve_part(dir: &Path) -> Result<PathBuf, String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let path = dir.join(format!(
-            ".flyplayer-mp3-{}-{}.part",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match File::create_new(&path) {
-            Ok(_) => return Ok(path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Cannot reserve MP3 output: {e}")),
-        }
-    }
+    let (path, file) = crate::fs_safe::reserve_temp(&dir.join("flyplayer-mp3.part"))
+        .map_err(|e| format!("Cannot reserve MP3 output: {e}"))?;
+    drop(file);
+    Ok(path)
 }
 
 fn extract_mp3(input: &Path) -> Result<PathBuf, String> {
@@ -88,8 +79,7 @@ pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, S
     let part_path = reserve_part(dir)?;
 
     let mut command = Command::new(ffmpeg_bin);
-    hide_window(&mut command);
-    let mut child = match command
+    command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(input)
         .args(["-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-q:a", "2"])
@@ -97,9 +87,8 @@ pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, S
         .arg(&part_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    let mut child = match ChildGuard::spawn(&mut command, None, None, StderrMode::Head(STDERR_CAP)) {
         Ok(child) => child,
         Err(err) => {
             let _ = fs::remove_file(&part_path);
@@ -112,21 +101,18 @@ pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, S
         }
     };
 
-    let stderr = match child.stderr.take() {
-        Some(stderr) => {
-            let buffer = read_capped_and_drain(stderr, STDERR_CAP).unwrap_or_default();
-            String::from_utf8_lossy(&buffer).trim().to_string()
-        }
-        None => String::new(),
-    };
-
     let status = match child.wait() {
         Ok(status) => status,
         Err(err) => {
+            drop(child);
             let _ = fs::remove_file(&part_path);
             return Err(format!("failed to wait for '{ffmpeg_bin}': {err}"));
         }
     };
+
+    let diagnostics = child.finish_stderr().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&diagnostics).trim().to_string();
+    drop(child);
 
     if !status.success() {
         let _ = fs::remove_file(&part_path);
@@ -149,7 +135,7 @@ pub fn extract_mp3_with_bin(ffmpeg_bin: &str, input: &Path) -> Result<PathBuf, S
         return Err("ffmpeg reported success but produced no output file".into());
     }
 
-    crate::local::move_unique(&part_path, dir, stem, "mp3").map_err(|err| {
+    crate::fs_safe::publish_no_clobber(&part_path, &dir.join(format!("{stem}.mp3"))).map_err(|err| {
         let _ = fs::remove_file(&part_path);
         format!("failed to finalize MP3 output: {err}")
     })

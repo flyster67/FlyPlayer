@@ -415,12 +415,7 @@ impl AppConfig {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension(format!("config.{}.tmp", std::process::id()));
-        fs::write(&tmp, self.to_ini())?;
-        fs::rename(&tmp, path)
+        crate::fs_safe::atomic_write_bytes(path, self.to_ini().as_bytes())
     }
 
     pub fn clamp(&mut self) {
@@ -617,14 +612,7 @@ pub fn load_volume_from(path: &Path) -> f32 {
 
 pub fn save_volume_to(path: &Path, scalar: f32) -> io::Result<()> {
     let scalar = clamp_volume_scalar(scalar);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, format!("{scalar}\n"))?;
-    fs::rename(&tmp, path)
+    crate::fs_safe::atomic_write_bytes(path, format!("{scalar}\n").as_bytes())
 }
 
 fn volume_config_path() -> PathBuf {

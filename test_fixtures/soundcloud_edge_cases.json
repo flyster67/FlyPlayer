@@ -1,0 +1,150 @@
+{
+  "full_progressive_over_preview": {
+    "resolve_json": {
+      "media": {
+        "transcodings": [
+          {
+            "url": "https://api.soundcloud.com/media/preview/fixture",
+            "snipped": true,
+            "format": {
+              "protocol": "progressive",
+              "mime_type": "audio/mpeg"
+            }
+          },
+          {
+            "url": "https://api.soundcloud.com/media/full/hls",
+            "snipped": false,
+            "format": {
+              "protocol": "hls",
+              "mime_type": "audio/mpeg"
+            }
+          },
+          {
+            "url": "https://api.soundcloud.com/media/full/fixture.mp3",
+            "snipped": false,
+            "format": {
+              "protocol": "progressive",
+              "mime_type": "audio/mpeg"
+            }
+          }
+        ]
+      }
+    },
+    "expected_url": "https://api.soundcloud.com/media/full/fixture.mp3"
+  },
+  "full_hls_over_preview": {
+    "resolve_json": {
+      "media": {
+        "transcodings": [
+          {
+            "url": "https://api.soundcloud.com/media/preview/fixture",
+            "snipped": true,
+            "format": {
+              "protocol": "progressive",
+              "mime_type": "audio/mpeg"
+            }
+          },
+          {
+            "url": "https://api.soundcloud.com/media/full/hls",
+            "snipped": false,
+            "format": {
+              "protocol": "hls",
+              "mime_type": "audio/mpeg"
+            }
+          }
+        ]
+      }
+    },
+    "expected_url": "https://api.soundcloud.com/media/full/hls"
+  },
+  "blocked_and_stub_collection": {
+    "collection_json": {
+      "collection": [
+        {
+          "kind": "track",
+          "id": 101,
+          "title": "Fixture River",
+          "permalink_url": "https://soundcloud.com/fixture-artist/fixture-track",
+          "duration": 234000,
+          "user": {
+            "username": "Fixture Producer"
+          }
+        },
+        {
+          "kind": "user",
+          "id": 201,
+          "title": "Not a track",
+          "permalink_url": "https://soundcloud.com/fixture-user"
+        },
+        {
+          "kind": "track",
+          "id": 102,
+          "sharing": "private",
+          "policy": "BLOCK"
+        },
+        {
+          "kind": "track",
+          "id": 103,
+          "title": "Missing URL"
+        },
+        {
+          "kind": "track",
+          "id": 101,
+          "title": "Fixture River",
+          "permalink_url": "https://soundcloud.com/fixture-artist/fixture-track",
+          "duration": 234000,
+          "user": {
+            "username": "Fixture Producer"
+          }
+        }
+      ]
+    },
+    "expected_urls": [
+      "https://soundcloud.com/fixture-artist/fixture-track"
+    ],
+    "set_json": {
+      "kind": "playlist",
+      "title": "Fixture Set",
+      "sharing": "public",
+      "tracks": [
+        {
+          "kind": "track",
+          "id": 101,
+          "title": "Fixture River",
+          "permalink_url": "https://soundcloud.com/fixture-artist/fixture-track",
+          "duration": 234000,
+          "user": {
+            "username": "Fixture Producer"
+          }
+        },
+        {
+          "kind": "track",
+          "id": 104,
+          "policy": "BLOCK",
+          "monetization_model": "SUB_HIGH_TIER"
+        },
+        {
+          "kind": "track",
+          "id": 105,
+          "policy": "MONETIZE",
+          "monetization_model": "SUB_HIGH_TIER"
+        }
+      ]
+    },
+    "expected_set_title": "Fixture Set",
+    "expected_set_urls": [
+      "https://soundcloud.com/fixture-artist/fixture-track"
+    ],
+    "expected_set_skipped": 2
+  },
+  "set_url_classification": {
+    "valid_set_urls": [
+      "https://soundcloud.com/user/sets/mix",
+      "https://on.soundcloud.com/shortToken123"
+    ],
+    "non_set_urls": [
+      "https://soundcloud.com/user/track",
+      "https://soundcloud.com.evil.test/user/sets/mix"
+    ]
+  }
+}

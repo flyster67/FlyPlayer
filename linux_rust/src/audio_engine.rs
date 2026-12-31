@@ -1484,7 +1484,7 @@ impl AudioEngine {
                     // Dropping the UI sender wakes us even during HTTP I/O. Process killing,
                     // loader join and the returned stream's reader join all stay off the UI.
                     let _ = cancelled.recv();
-                    audio_ffmpeg::kill_active_pid(&cancel_pid);
+                    crate::child_guard::cancel_async(&cancel_pid);
                     drop(loader.join());
                 }
                 Err(error) => control_events.send(EngineEvent::Update(AudioUpdate::Error(

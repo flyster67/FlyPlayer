@@ -1,11 +1,12 @@
 //! Streaming yt-dlp search engine and stream URL resolver.
 
-use crate::types::{hide_window, SourceMode, Track};
+use crate::child_guard::{ChildGuard, StderrMode};
+use crate::types::{SourceMode, Track};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -673,7 +674,7 @@ pub struct SearchManager {
     gen: Arc<AtomicU64>,
     loading: Arc<AtomicBool>,
     has_more: Arc<AtomicBool>,
-    active_child: Arc<Mutex<Option<Child>>>,
+    active_pid: Arc<Mutex<Option<u32>>>,
     cache: Arc<Mutex<PageLruCache>>,
     continuations: ContinuationStore,
     http_agent: Arc<std::sync::OnceLock<ureq::Agent>>,
@@ -700,7 +701,7 @@ impl SearchManager {
             gen: Arc::new(AtomicU64::new(0)),
             loading: Arc::new(AtomicBool::new(false)),
             has_more: Arc::new(AtomicBool::new(false)),
-            active_child: Arc::new(Mutex::new(None)),
+            active_pid: Arc::new(Mutex::new(None)),
             cache: Arc::new(Mutex::new(PageLruCache::new(MAX_CACHED_PAGES))),
             continuations: Arc::new(Mutex::new(Vec::new())),
             http_agent: Arc::new(std::sync::OnceLock::new()),
@@ -765,7 +766,7 @@ impl SearchManager {
     pub fn cancel(&mut self) {
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.loading.store(false, Ordering::SeqCst);
-        kill_child(&self.active_child);
+        crate::child_guard::cancel_async(&self.active_pid);
     }
 
     pub fn has_more(&self) -> bool {
@@ -822,7 +823,7 @@ impl SearchManager {
         let gen_ref = Arc::clone(&self.gen);
         let loading_ref = Arc::clone(&self.loading);
         let has_more_ref = Arc::clone(&self.has_more);
-        let child_ref = Arc::clone(&self.active_child);
+        let active_pid = Arc::clone(&self.active_pid);
         let cache_ref = Arc::clone(&self.cache);
         let continuations_ref = Arc::clone(&self.continuations);
         let http_agent_ref = Arc::clone(&self.http_agent);
@@ -961,7 +962,7 @@ impl SearchManager {
                 end,
                 replace_first,
                 &gen_ref,
-                &child_ref,
+                &active_pid,
                 &on_event,
             ) {
                 Ok(tracks) => tracks,
@@ -1017,7 +1018,7 @@ fn run_yt_dlp_stage(
     end: usize,
     replace_first: bool,
     gen_ref: &Arc<AtomicU64>,
-    child_ref: &Arc<Mutex<Option<Child>>>,
+    active_pid: &Arc<Mutex<Option<u32>>>,
     on_event: &Arc<dyn Fn(SearchEvent) + Send + Sync>,
 ) -> Result<Vec<Track>, Option<String>> {
     let primary_target = build_search_target(query, source, end);
@@ -1030,7 +1031,7 @@ fn run_yt_dlp_stage(
         end,
         replace_first,
         gen_ref,
-        child_ref,
+        active_pid,
         on_event,
     )?;
 
@@ -1053,7 +1054,7 @@ fn run_yt_dlp_stage(
             end,
             replace_first,
             gen_ref,
-            child_ref,
+            active_pid,
             on_event,
         )?;
         if !tracks.is_empty() {
@@ -1074,7 +1075,7 @@ fn run_yt_dlp_stage(
         end,
         replace_first,
         gen_ref,
-        child_ref,
+        active_pid,
         on_event,
     )
 }
@@ -1089,7 +1090,7 @@ fn run_yt_dlp_target(
     end: usize,
     replace_first: bool,
     gen_ref: &Arc<AtomicU64>,
-    child_ref: &Arc<Mutex<Option<Child>>>,
+    active_pid: &Arc<Mutex<Option<u32>>>,
     on_event: &Arc<dyn Fn(SearchEvent) + Send + Sync>,
 ) -> Result<Vec<Track>, Option<String>> {
     if gen_ref.load(Ordering::SeqCst) != gen {
@@ -1100,7 +1101,6 @@ fn run_yt_dlp_target(
     let end_s = end.to_string();
 
     let mut cmd = Command::new("yt-dlp");
-    hide_window(&mut cmd);
     cmd.env("PYTHONUNBUFFERED", "1").args([
         "--no-config",
         "--lazy-playlist",
@@ -1127,33 +1127,22 @@ fn run_yt_dlp_target(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Some(format!("Failed to start yt-dlp: {e}")))?;
-
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let mut child = ChildGuard::spawn(
+        &mut cmd,
+        Some(Arc::clone(active_pid)),
+        Some(&|| gen_ref.load(Ordering::SeqCst) != gen),
+        StderrMode::Head(STDERR_CAP),
+    )
+    .map_err(|error| {
+        if gen_ref.load(Ordering::SeqCst) != gen {
+            None
+        } else {
+            Some(format!("Failed to start yt-dlp: {error}"))
+        }
+    })?;
+    let Some(stdout) = child.take_stdout() else {
         return Err(Some("yt-dlp stdout pipe unavailable".to_string()));
     };
-    let stderr = child.stderr.take();
-
-    if let Ok(mut guard) = child_ref.lock() {
-        if gen_ref.load(Ordering::SeqCst) != gen {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(None);
-        }
-        if let Some(mut old) = guard.take() {
-            let _ = old.kill();
-            let _ = old.wait();
-        }
-        *guard = Some(child);
-    } else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(Some("yt-dlp process lock unavailable".to_string()));
-    }
 
     let (tx, rx) = mpsc::channel::<Track>();
     let gen_reader = Arc::clone(gen_ref);
@@ -1175,17 +1164,6 @@ fn run_yt_dlp_target(
             }
         })
         .map_err(|e| Some(format!("Failed to start yt-dlp reader: {e}")))?;
-    let stderr_handle = thread::Builder::new()
-        .name("fp-ytdlp-stderr".into())
-        .stack_size(128 * 1024)
-        .spawn(move || match stderr {
-            Some(pipe) => {
-                crate::audio_ffmpeg::read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default()
-            }
-            None => Vec::new(),
-        })
-        .ok();
-
     let mut all_tracks = Vec::new();
     let mut sent_count = 0usize;
     let mut batch = Vec::new();
@@ -1264,18 +1242,16 @@ fn run_yt_dlp_target(
     }
 
     drop(rx);
+    if gen_ref.load(Ordering::SeqCst) != gen {
+        drop(child);
+        let _ = reader_handle.join();
+        return Err(None);
+    }
+    let exit_status = child.wait().ok();
+    let stderr_bytes = child.finish_stderr().unwrap_or_default();
+    drop(child);
     let _ = reader_handle.join();
-
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-
-    let exit_status = child_ref
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take())
-        .and_then(|mut c| c.wait().ok());
 
     crate::types::trim_allocator();
 
@@ -1292,15 +1268,6 @@ fn run_yt_dlp_target(
     }
 
     Ok(all_tracks)
-}
-
-fn kill_child(slot: &Arc<Mutex<Option<Child>>>) {
-    if let Ok(mut guard) = slot.lock() {
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
 }
 
 fn is_http_url(query: &str) -> bool {
@@ -2941,18 +2908,7 @@ fn load_soundcloud_client_id_from(path: &Path) -> Option<String> {
 }
 
 fn save_soundcloud_client_id_to(path: &Path, client_id: &str) {
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, client_id)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .is_err()
-    {
-        let _ = std::fs::remove_file(tmp);
-    }
+    let _ = crate::fs_safe::atomic_write_bytes(path, client_id.as_bytes());
 }
 
 fn clear_soundcloud_client_id_at(path: &Path) {
@@ -3085,6 +3041,13 @@ fn append_soundcloud_client_id(next_href: &str, client_id: &str) -> String {
         format!("{next_href}?client_id={encoded_id}")
     }
 }
+
+#[cfg(test)]
+type SoundCloudTracksParser = fn(&[u8], usize) -> (Vec<Track>, Option<String>);
+
+#[cfg(test)]
+pub(crate) const FIXTURE_PARSE_SOUNDCLOUD_TRACKS_JSON: SoundCloudTracksParser =
+    parse_soundcloud_tracks_json;
 
 fn parse_soundcloud_tracks_json(bytes: &[u8], max_tracks: usize) -> (Vec<Track>, Option<String>) {
     let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
@@ -3281,9 +3244,7 @@ fn fetch_yt_dlp_artist_tracks(
         return Ok(Vec::new());
     }
     let mut cmd = Command::new("yt-dlp");
-    hide_window(&mut cmd);
-    let mut child = cmd
-        .env("PYTHONUNBUFFERED", "1")
+    cmd.env("PYTHONUNBUFFERED", "1")
         .args([
             "--no-config",
             "--flat-playlist",
@@ -3300,50 +3261,43 @@ fn fetch_yt_dlp_artist_tracks(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+        .stderr(Stdio::piped());
+    let mut child = match ChildGuard::spawn(
+        &mut cmd,
+        None,
+        Some(&|| current_gen.load(Ordering::SeqCst) != gen),
+        StderrMode::Head(STDERR_CAP),
+    )
+    {
+        Ok(child) => child,
+        Err(_) if current_gen.load(Ordering::SeqCst) != gen => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Failed to start yt-dlp: {error}")),
+    };
+    let stdout = child.take_stdout();
     let mut tracks = Vec::new();
-    let stderr_bytes = thread::scope(|scope| {
-        let stderr_handle = thread::Builder::new()
-            .name("fp-artist-stderr".into())
-            .stack_size(128 * 1024)
-            .spawn_scoped(scope, move || match stderr {
-                Some(pipe) => {
-                    crate::audio_ffmpeg::read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default()
-                }
-                None => Vec::new(),
-            })
-            .ok();
-
-        if let Some(stdout) = stdout {
-            for line in BufReader::new(stdout).lines() {
-                if current_gen.load(Ordering::SeqCst) != gen {
-                    let _ = child.kill();
+    if let Some(stdout) = stdout {
+        for line in BufReader::new(stdout).lines() {
+            if current_gen.load(Ordering::SeqCst) != gen {
+                crate::child_guard::kill_pid(child.id());
+                break;
+            }
+            let Ok(line) = line else { break };
+            if let Some(track) = parse_track_json(&line, source_str) {
+                tracks.push(track);
+                if tracks.len() >= MAX_ARTIST_TRACKS {
+                    crate::child_guard::kill_pid(child.id());
                     break;
-                }
-                let Ok(line) = line else { break };
-                if let Some(track) = parse_track_json(&line, source_str) {
-                    tracks.push(track);
-                    if tracks.len() >= MAX_ARTIST_TRACKS {
-                        let _ = child.kill();
-                        break;
-                    }
                 }
             }
         }
-        if current_gen.load(Ordering::SeqCst) != gen {
-            let _ = child.kill();
-        }
-        let status = child.wait().ok();
-        let err = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        (status, err)
-    });
+    }
+    if current_gen.load(Ordering::SeqCst) != gen {
+        crate::child_guard::kill_pid(child.id());
+    }
+    let status = child.wait().ok();
+    let err = child.finish_stderr().unwrap_or_default();
+    drop(child);
+    let stderr_bytes = (status, err);
 
     crate::types::trim_allocator();
     if current_gen.load(Ordering::SeqCst) != gen {
@@ -4069,8 +4023,6 @@ pub(crate) fn resolve_stream_via_ytdlp_with_generation(
     }
 
     let mut cmd = Command::new("yt-dlp");
-    hide_window(&mut cmd);
-    crate::download::own_process_group(&mut cmd);
     cmd.args(build_ytdlp_resolve_args(trimmed))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -4164,7 +4116,6 @@ pub fn resolve_playlist_url(
     };
 
     let mut cmd = Command::new("yt-dlp");
-    hide_window(&mut cmd);
     cmd.args([
         "--lazy-playlist",
         "--flat-playlist",
@@ -4188,15 +4139,22 @@ fn resolve_playlist_command(
     cancel: &AtomicBool,
 ) -> Result<(String, Vec<Track>), String> {
     check_playlist_cancel(cancel)?;
-    crate::download::own_process_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let active_pid = Arc::new(Mutex::new(None));
+    let mut child = ChildGuard::spawn(
+        &mut command,
+        Some(Arc::clone(&active_pid)),
+        Some(&|| cancel.load(Ordering::Acquire)),
+        StderrMode::Head(STDERR_CAP),
+    )
+    .map_err(|error| {
+        if cancel.load(Ordering::Acquire) {
+            check_playlist_cancel(cancel).unwrap_err()
+        } else {
+            format!("Failed to start yt-dlp: {error}")
+        }
+    })?;
+    let stdout = child.take_stdout();
     let finished = AtomicBool::new(false);
-    let pid = child.id();
     let result = thread::scope(|scope| {
         let monitor = thread::Builder::new()
             .name("playlist-cancel".into())
@@ -4204,28 +4162,18 @@ fn resolve_playlist_command(
             .spawn_scoped(scope, || {
                 while !finished.load(Ordering::Acquire) {
                     if cancel.load(Ordering::Acquire) {
-                        crate::download::kill_pid(pid);
+                        crate::child_guard::cancel_async(&active_pid);
                         break;
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
             });
         if let Err(error) = monitor {
-            crate::download::kill_pid(pid);
+            crate::child_guard::cancel_async(&active_pid);
             let _ = child.wait();
             return Err(error.to_string());
         }
         let result = (|| {
-            let stderr_handle = thread::Builder::new()
-                .name("fp-playlist-stderr".into())
-                .stack_size(128 * 1024)
-                .spawn_scoped(scope, move || match stderr {
-                    Some(pipe) => crate::audio_ffmpeg::read_capped_and_drain(pipe, STDERR_CAP)
-                        .unwrap_or_default(),
-                    None => Vec::new(),
-                })
-                .ok();
-
             let mut title = None;
             let mut tracks = Vec::new();
             if let Some(stdout) = stdout {
@@ -4254,7 +4202,7 @@ fn resolve_playlist_command(
                             if let Some(track) = parse_track_value(&val, source_str) {
                                 tracks.push(track);
                                 if tracks.len() >= MAX_PLAYLIST_IMPORT_TRACKS {
-                                    crate::download::kill_pid(pid);
+                                    crate::child_guard::cancel_async(&active_pid);
                                     break;
                                 }
                             }
@@ -4269,9 +4217,7 @@ fn resolve_playlist_command(
                 .wait()
                 .map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
             finished.store(true, Ordering::Release);
-            let stderr_bytes = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
+            let stderr_bytes = child.finish_stderr().unwrap_or_default();
             check_playlist_cancel(cancel)?;
             if !status.success() && tracks.len() < MAX_PLAYLIST_IMPORT_TRACKS {
                 let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -4286,7 +4232,7 @@ fn resolve_playlist_command(
             ))
         })();
         if !finished.swap(true, Ordering::AcqRel) {
-            crate::download::kill_pid(pid);
+            crate::child_guard::cancel_async(&active_pid);
             let _ = child.wait();
         }
         result
@@ -4333,20 +4279,30 @@ pub fn resolve_track_urls(urls: &[String]) -> (Vec<Track>, Vec<String>) {
         let source_str = source.as_str();
 
         let mut cmd = Command::new("yt-dlp");
-        hide_window(&mut cmd);
-        let output = cmd
-            .args([
-                "--no-playlist",
-                "--skip-download",
-                "--no-warnings",
-                "--socket-timeout",
-                "10",
-                "-j",
-                url,
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
+        cmd.args([
+            "--no-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--socket-timeout",
+            "10",
+            "-j",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let output = (|| -> std::io::Result<std::process::Output> {
+            let mut child = ChildGuard::spawn(&mut cmd, None, None, StderrMode::Null)?;
+            let mut stdout = Vec::new();
+            if let Some(mut pipe) = child.take_stdout() {
+                pipe.read_to_end(&mut stdout)?;
+            }
+            Ok(std::process::Output {
+                status: child.wait()?,
+                stdout,
+                stderr: Vec::new(),
+            })
+        })();
 
         if let Ok(out) = output {
             if out.status.success() {
@@ -5968,7 +5924,7 @@ mod tests {
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let err_thread = thread::spawn(move || {
-            crate::audio_ffmpeg::read_capped_and_drain(stderr, STDERR_CAP).unwrap()
+            crate::child_guard::read_capped_and_drain(stderr, STDERR_CAP).unwrap()
         });
         let lines: Vec<_> = BufReader::new(stdout)
             .lines()

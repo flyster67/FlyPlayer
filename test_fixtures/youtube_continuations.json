@@ -1,0 +1,171 @@
+{
+  "max_tracks": 500,
+  "page1_json": {
+    "header": {
+      "playlistHeaderRenderer": {
+        "title": {
+          "simpleText": "Shared Continuation Mix"
+        }
+      }
+    },
+    "contents": [
+      {
+        "playlistVideoRenderer": {
+          "videoId": "vid00000001",
+          "title": {
+            "runs": [
+              {
+                "text": "Fixture vid00000001"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "playlistVideoRenderer": {
+          "videoId": "vid00000002",
+          "title": {
+            "runs": [
+              {
+                "text": "Fixture vid00000002"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "playlistVideoRenderer": {
+          "videoId": "vid00000003",
+          "title": {
+            "runs": [
+              {
+                "text": "Fixture vid00000003"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "playlistVideoRenderer": {
+          "videoId": "private0001",
+          "title": {
+            "runs": [
+              {
+                "text": "[Private video]"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "playlistVideoRenderer": {
+          "videoId": "deleted0001",
+          "title": {
+            "runs": [
+              {
+                "text": "[Deleted video]"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "playlistVideoRenderer": {
+          "videoId": "blocked0001",
+          "title": {
+            "runs": [
+              {
+                "text": "Fixture blocked0001"
+              }
+            ]
+          },
+          "isPlayable": false
+        }
+      },
+      {
+        "continuationItemRenderer": {
+          "continuationEndpoint": {
+            "continuationCommand": {
+              "token": "TOK_NEXT_2"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "page2_json": {
+    "onResponseReceivedActions": [
+      {
+        "appendContinuationItemsAction": {
+          "continuationItems": [
+            {
+              "playlistVideoRenderer": {
+                "videoId": "vid00000002",
+                "title": {
+                  "runs": [
+                    {
+                      "text": "Fixture vid00000002"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "playlistVideoRenderer": {
+                "videoId": "vid00000003",
+                "title": {
+                  "runs": [
+                    {
+                      "text": "Fixture vid00000003"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "playlistVideoRenderer": {
+                "videoId": "vid00000004",
+                "title": {
+                  "runs": [
+                    {
+                      "text": "Fixture vid00000004"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "playlistVideoRenderer": {
+                "videoId": "vid00000005",
+                "title": {
+                  "runs": [
+                    {
+                      "text": "Fixture vid00000005"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected_title": "Shared Continuation Mix",
+  "expected_page1_token": "TOK_NEXT_2",
+  "expected_page1_skipped": 3,
+  "expected_deduped_ids": [
+    "vid00000001",
+    "vid00000002",
+    "vid00000003",
+    "vid00000004",
+    "vid00000005"
+  ],
+  "cap_case": {
+    "page_size": 300,
+    "second_page_start": 299,
+    "id_prefix": "ytid",
+    "expected_count": 500,
+    "expected_last_id": "ytid0000499"
+  }
+}

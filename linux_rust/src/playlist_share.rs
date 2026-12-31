@@ -9,6 +9,7 @@
 //! `["", display_name, "", "", "", duration, "local", byte_size, fingerprint]`
 //! and resolved against the recipient's own local index on import.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -156,25 +157,34 @@ pub fn encode_playlist_links(playlist: &Playlist) -> String {
 }
 
 /// Parses a plain newline-separated list of URLs (ignoring blank lines and `#` comments).
-/// Returns `Ok(Some(urls))` when there are at least 2 valid URL lines and no non-URL lines,
+/// Returns `Ok(Some(urls))` when there are at least 2 distinct URLs and no non-URL lines,
 /// or `Err` when the input exceeds size/line safety caps.
 pub fn extract_url_list_checked(raw: &str) -> Result<Option<Vec<String>>, String> {
     if raw.len() > MAX_IMPORT_INPUT_BYTES {
         return Err("Import text is too large (max 256 KB)".into());
     }
     let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut non_comment_count = 0;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        non_comment_count += 1;
+        if non_comment_count > MAX_IMPORT_URLS {
+            return Err(format!("Too many links (max {MAX_IMPORT_URLS})"));
+        }
         if !is_http_url(trimmed) || trimmed.chars().any(char::is_whitespace) {
             return Ok(None);
         }
-        if urls.len() >= MAX_IMPORT_URLS {
-            return Err(format!("Too many links (max {MAX_IMPORT_URLS})"));
+        let cleaned = trimmed.trim_end_matches([')', ',', '.', ';', ']', '}', '>', '"', '\'']);
+        if cleaned.len() <= "https://".len() {
+            return Ok(None);
         }
-        urls.push(trimmed.to_string());
+        if seen.insert(cleaned) {
+            urls.push(cleaned.to_string());
+        }
     }
     Ok((urls.len() >= 2).then_some(urls))
 }
@@ -1447,6 +1457,85 @@ mod tests {
         let mixed_text =
             "check these out:\nhttps://youtu.be/dQw4w9WgXcQ\nhttps://youtu.be/9bZkp7q19f0\n";
         assert!(extract_url_list_checked(mixed_text).unwrap().is_none());
+    }
+
+    #[test]
+    fn url_list_deduplicates_in_insertion_order_and_falls_back_to_single_url() {
+        let first = "https://youtube.com/watch?v=first";
+        let second = "https://soundcloud.com/artist/second";
+        let raw = format!("{second}\n{first}\n{second}\n{first}");
+        assert_eq!(
+            extract_url_list_checked(&raw).unwrap().unwrap(),
+            vec![second, first]
+        );
+        let duplicates = format!("{first}\n{first}");
+        assert_eq!(extract_url_list_checked(&duplicates).unwrap(), None);
+        match extract_from_text(&duplicates).unwrap() {
+            ExtractedPlaylist::Url(url) => assert_eq!(url, first),
+            other => panic!("expected single URL, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn url_list_trims_trailing_wrapper_punctuation_before_deduplication() {
+        let first = "https://youtube.com/watch?v=first";
+        let second = "https://soundcloud.com/artist/second";
+        for suffix in [")", ",", ".", ";", "]", "}", ">", "\"", "'", "),.;]}>\"'"] {
+            let raw = format!("{first}{suffix}\n{second}{suffix}\n{first}");
+            assert_eq!(
+                extract_url_list_checked(&raw).unwrap().unwrap(),
+                vec![first, second],
+                "suffix: {suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_list_accepts_mixed_case_and_rejects_invalid_standalone_urls() {
+        let mixed_case = "HTTPS://YouTube.com/watch?v=first";
+        let second = "http://example.com/second";
+        assert_eq!(
+            extract_url_list_checked(&format!("{mixed_case}\n{second}"))
+                .unwrap()
+                .unwrap(),
+            vec![mixed_case, second]
+        );
+        for invalid in [
+            "//youtube.com/watch?v=first",
+            "https://",
+            "http://",
+            "https://).",
+            "https://youtube.com/watch?v=first extra",
+            "https://youtube.com/watch?v=first\textra",
+            "https://youtube.com/watch?v=first\u{2003}extra",
+        ] {
+            assert_eq!(
+                extract_url_list_checked(&format!("{second}\n{invalid}")),
+                Ok(None),
+                "invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_list_line_cap_counts_duplicates_but_not_blanks_or_comments() {
+        let at_limit = "# comment\n\nhttps://example.com/first\n".repeat(MAX_IMPORT_URLS);
+        assert_eq!(extract_url_list_checked(&at_limit), Ok(None));
+        for last in [
+            "https://example.com/first",
+            "https://example.com/second",
+            "invalid",
+        ] {
+            let over_limit = format!("{at_limit}{last}");
+            assert_eq!(
+                extract_url_list_checked(&over_limit),
+                Err(format!("Too many links (max {MAX_IMPORT_URLS})"))
+            );
+            assert_eq!(
+                extract_from_text(&over_limit).unwrap_err(),
+                format!("Too many links (max {MAX_IMPORT_URLS})")
+            );
+        }
     }
 
     #[test]

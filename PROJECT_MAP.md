@@ -38,6 +38,8 @@
 | Path | Core Responsibility | Key Public Types / Entry Points | Threading / Side Effects |
 |---|---|---|---|
 | `linux_rust/Cargo.toml` | Package manifest (`flyplayer 1.7.1`). Deps: slint 1.19 (software renderer, winit), serde/serde_json, ureq (TLS), image, libc. `[patch.crates-io]` softbuffer. `[profile.dev] debug = 0`; Release: `opt-level="z"`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`. | — | — |
+| `linux_rust/src/fs_safe.rs` | Shared zero-crate file-safety primitives: non-generic atomic byte/JSON writes, strict missing-vs-corrupt loader, private temp staging dirs, no-clobber publish, verified partial-download validation. | `atomic_write_bytes()`, `atomic_write_json()`, `sync_dir()`, `LoadOutcome`, `load_json_strict*()`, `TempJobDir`, `publish_no_clobber()`, `download_to_file_verified*()` | PID+counter `create_new` temp files + `sync_all` + rename; `0o700` Unix `TempJobDir` recursive `Drop`; cross-device copy fallback; rejects empty/truncated `Content-Length` transfers. |
+| `linux_rust/src/child_guard.rs` | Unified zero-crate subprocess lifecycle & cancellation guard for `ffmpeg`/`yt-dlp`. | `ChildGuard` (`spawn`, `wait`, `wait_with_timeout`, `finish_stderr`), `StderrMode`, `configure_command()`, `cancel_async()`, `kill_pid()`, `kill_active_pid()`, `finish_cancellations()`, `output_cancellable_capped()`, `read_capped_and_drain()` | Applies `CREATE_NO_WINDOW` (Windows) + Unix `process_group(0)` (`setpgid`) process-tree kill; opt-in 128 KiB capped stderr drainer (0 extra threads when `Null`/`ManualPipe`); locked PID ownership; non-blocking UI cancel. |
 | `linux_rust/src/tray.rs` | Opt-in native tray; Win32 popup menu or Linux StatusNotifierItem/dbusmenu using `mpris.rs`; host and watcher recovery. | `TrayHandle`, `TrayCommand`, `should_hide()` | Lazy platform worker; no added crates; default disabled. |
 | `linux_rust/src/offline.rs` | Deduplicated, playlist-ref-counted store; atomic index, orphan reconciliation, local-first playback/gapless lookup. | `OfflineStore`, `OfflineDownloadManager`, `DownloadProgress` | Lazy single sequential cancellable worker; Settings cache accounting/clear. |
 | `linux_rust/build.rs` | Compiles `vendor/miniaudio/miniaudio_shim.c` into static `miniaudio_shim` (`cc`/`ar` on Unix, `cl.exe`/`lib.exe` on Windows MSVC; zero Cargo crates) and `ui/app.slint`. On Windows only, runs MSVC `rc.exe` on `assets/flyplayer.rc` into `OUT_DIR/flyplayer.res`. | — | Build time only; zero external audio daemon linkage. |
@@ -84,6 +86,8 @@
 | `scripts/update.ps1` | Windows updater for an existing installation. | `-NotifyReady`, `-WaitPid`, `-InstallDir`, `-Relaunch` | Validates staged files, backs up replaced files, preserves settings, commits `version.txt` last and rolls back failed installs. Relaunches on request after success or completed rollback. |
 | `scripts/Update-FlyPlayer.bat` | Windows manual update entry point. | Double-click from the installation folder | Runs adjacent `update.ps1` with `-Relaunch`. |
 | `scripts/update.sh` | Linux source-checkout updater. | `./scripts/update.sh` | Runs `git pull --ff-only` and `make -B -C linux` from the repository root. |
+| `scripts/verify.sh` | One-command local guardrail (`--fast`, default, `--release`). | `scripts/verify.sh [--fast\|--release]` | Runs Rust tests, Clippy, static invariants (`PROJECT_MAP.md <= 350`, `Argb8888`, approved Cargo deps, 0 dup Win32 FFI, 0 tracked keystores/APKs), Android tests+lint, and release `DT_NEEDED` check. |
+| `test_fixtures/` | Shared sanitized Desktop + Android JSON parity fixtures (6 files). | `gp1_share_codes`, `url_list_import`, `jam_frames`, `soundcloud_edge_cases`, `youtube_continuations`, `lyrics_and_rtl` | Consumed directly by `linux_rust/src/fixture_parity.rs` (`cargo test`) and `SharedFixturesParityTest.kt` (`./gradlew testDebugUnitTest`). |
 | `android/` | Kotlin + Jetpack Compose + Media3 1.5.1 + NewPipeExtractor v0.27.1 + ZXing + CameraX Android port (`versionCode 17`, `versionName 1.7.1`; originally contributed by [@idanknafo](https://github.com/idanknafo)). | `data/` (`Jam.kt`, `Online.kt`, `ResolutionJob.kt`, `RtlText.kt`, `ShareCode.kt`, `ImportText.kt`, `QrCodec.kt`, `Lyrics.kt`, `Stats.kt`, `Library.kt`, `SpotifyPort.kt`, `OfflineStore.kt`, `OfflineDownloader.kt`), `playback/` (`PlaybackService.kt`, `SleepTimer.kt`, `PlaybackQueue.kt`, `ResolvingMediaSource.kt`), `ui/` (`FlyApp.kt`, `Glass.kt`, `PlayerViewModel.kt`, `QrScannerModal.kt`), `test/` (`ParityUnitTest.kt`, `ParityV140UnitTest.kt`, `ParityV150UnitTest.kt`, `ParityV160UnitTest.kt`, `ParityV161UnitTest.kt`, `HomeAndSettingsTest.kt`, `ScreenshotTest.kt`, `OnlineLiveTest.kt`, `HardeningTest.kt`) | v1.6.1 parity: LTR-locked seek/volume sliders, reactive `playlistId` selection, YouTube/SoundCloud Load More pagination & page cache, `+PL` + inline Create & Add, plain URL-per-line import/`Copy Links`, Spotify album embed + NBSP fix, 0 `produceState` in `FlyApp.kt`. v1.7.x · `playback/AudioDsp.kt`, `playback/LightSleepController.kt`, `V170Part1UnitTest.kt`; perceptual `-50 dB` ExoPlayer volume with a 12 ms PCM ramp + exact `%` readout; 60s `PlaybackService` Light Sleep (Jam-aware, exact position restore); lazy `Equalizer`/`BassBoost` AudioFX + `EqualizerModal`; `autoSleep`/EQ settings in `UiSettingsStore`. |
 | `measure_runs.py` | RAM benchmark harness. | `run_single()`, `main()` | Spawns binary, samples `/proc/{pid}/status` (VmRSS/VmHWM) every 1s for 10s, 3 runs, reports medians. |
 
@@ -268,36 +272,24 @@
 
 ## 6. Hard Invariants & Guardrails (Do Not Break)
 
-### Runtime & Dependency Constraints
-
-- **Zero Mesa/OpenGL/tokio/wgpu.** Rendering is `renderer-software` via Slint + patched softbuffer SHM. No GPU drivers required.
-- **Zero unapproved Cargo crates.** Only: `slint` (1.19), `serde`/`serde_json`, `ureq` (TLS-only), `image`, `libc`. All others come transitively. Never add async runtimes.
-- **RSS ≤ 35 MB.** Historical clean-XDG measurement of 26,336 kB (25.72 MiB). Any change must be re-measured with `measure_runs.py`.
-- **Idle CPU = 0.00%.** Historically achieved via lazy audio device init + `Condvar` tick thread (never poll while paused/stopped).
-
-### Vendored Patch
-
-- **`softbuffer` Argb8888 patch must stay intact.** Both `new()` (line 102) and `resize()` (line 142) in `vendor/softbuffer/src/backends/wayland/buffer.rs` must use `wl_shm::Format::Argb8888`. Reverting to `Xrgb8888` breaks Wayland transparency.
-
-### Legacy Boundary
-
-- **Never edit `linux_baseline/`.** It is the unmodified Qt6/C++ reference used for RAM comparison.
-
-### Share Code Invariants
-
-- **`GP1:` must never serialize local filesystem paths.** Local tracks are encoded as `["", display_name, "", "", "", duration, "local", byte_size, fnv1a_fingerprint]`.
-- **FNV-1a fingerprint must use the explicit constants** (`FNV_OFFSET_BASIS = 0xcbf29ce484222325`, `FNV_PRIME = 0x100000001b3`) in `local.rs`. Never use `std::collections::hash_map::DefaultHasher` — it is not stable across Rust versions.
-- **Skip notice format is exact**: `"Did not transfer song: (<name>)---- because it was local"` — C++ client parses this string.
-
-### JSON Schema Compatibility
-
-- `favorites.json` and `playlists.json` must load both root-array and wrapped-object shapes (C++ interop). `Track` must accept `artUrl` as alias for `art_url` (serde `alias` attribute in `types.rs`).
+### Runtime, Vendored Patch & Legacy Guardrails
+- **Zero Mesa/OpenGL/tokio/wgpu** (`renderer-software` + patched softbuffer SHM); **zero unapproved Cargo crates** (only `slint` 1.19, `serde`/`serde_json`, `ureq` TLS-only, `image`, `libc`); **RSS ≤ 35 MB** (re-measure with `measure_runs.py`); **Idle CPU = 0.00%** (lazy audio init + `Condvar` tick thread).
+- **`softbuffer` Argb8888 patch intact** (`vendor/softbuffer/src/backends/wayland/buffer.rs` lines 102, 142: `wl_shm::Format::Argb8888` for Wayland transparency). **Never edit `linux_baseline/`** (unmodified Qt6/C++ RAM reference).
+- **Share codes & JSON compat**: `GP1:` never serializes local paths (`["", display_name, "", "", "", duration, "local", byte_size, fnv1a_fingerprint]`, explicit FNV-1a constants `0xcbf29ce484222325`/`0x100000001b3`, exact skip notice `"Did not transfer song: (<name>)---- because it was local"`). `favorites.json`/`playlists.json` load root-array and wrapped shapes; `Track` accepts `artUrl` alias.
 
 ### Model Delegation Rules
+- Daily `00:00` UTC+8 rotation between `sol-exec` (`gpt-6.1-sol`) and `astra-exec` (`gpt-6.3-astra`), anchored at **`2026-12-31` = `sol-exec`**, **`2027-01-01` = `astra-exec`**, alternating daily.
+- On weekdays, do **not** use `/swarm` and do **not** write code manually with Helium; delegate coding to the active CLI (`sol-exec`/`astra-exec`).
+- **Never** inspect, `cat`, or read `sol-exec`/`astra-exec` wrapper scripts (CLI invocation only). Never use `google/gemini-3.8-flash`.
 
-- Never use `google/gemini-3.8-flash` for code generation on this project.
-- Use `DeepSeek-V4.1-Flash-1017` for pure-Rust module work.
-- Use `google/gemini-4-hydrogen` with `invoke_subagent` fallback for UI/FFI integration work.
+### Pre-Commit Feature Gate
+1. **Sleep/Wake**: Light Sleep (30s desktop / 60s Android) releases buffers/decoders cleanly; Play/Seek/select wakes with exact state & position.
+2. **Non-blocking Cancel/PGID**: UI cancel uses `cancel_async()` (never `.wait()`/`.join()` on UI thread); Unix PGID & Windows `taskkill /T /F` reap entire subprocess trees.
+3. **Mutation/Cache Invalidation**: Queue/library/rename/delete/tag/offline edits invalidate stale caches, prewarm, and prepared gapless slots.
+4. **Escape Preview Rollback**: Pressing Escape or Cancel restores saved theme/greeting/seek/modal preview state without mutating persisted config.
+5. **Corrupt/Partial I/O Safety**: Use `fs_safe` (`LoadOutcome`, `atomic_write_*`, `TempJobDir`, `publish_no_clobber`, verified downloads); corrupt files block overwrites rather than resetting to empty.
+6. **Cross-Platform/Headless CI Parity**: Keep `#[cfg(unix)]`/`#[cfg(windows)]` parity, exact 5 Linux `DT_NEEDED` libs (`<= GLIBC_2.39`), Windows `/MT` `+crt-static`, and headless-safe tests.
+7. **1 Real End-to-End Wiring Test**: Every user-visible feature/fix includes at least one real end-to-end wiring or regression test proving behavior.
 
 ---
 
@@ -309,7 +301,9 @@ All agents and local builds **must** use `/tmp/flyplayer/` (scratch: `/tmp/flypl
 ```bash
 export CARGO_TARGET_DIR=/tmp/flyplayer/target GRADLE_USER_HOME=/tmp/flyplayer/gradle
 export CARGO_BUILD_JOBS=4
-# Unit tests (including Spotify playlist and album import parsing)
+# One-command guardrail (--fast skips Android/release; --release also builds & checks DT_NEEDED)
+scripts/verify.sh --release
+# Individual test commands
 scripts/dev-cache.sh test
 (cd android && ./gradlew testDebugUnitTest lintDebug --max-workers=4)
 
@@ -319,32 +313,18 @@ make -B -C linux RUST_BIN="$CARGO_TARGET_DIR/release/flyplayer"
 # RAM benchmark (target: normalized median S10 ≤ 26.75 MiB)
 python3 measure_runs.py --clean linux/flyplayer
 
-# Visual verification (Sway/Wayland compositor)
-# Launch flyplayer on a Sway session, verify:
-#   - Transparent glass shell composites over desktop
-#   - Album art ambient tinting works
-#   - Frosted grain texture visible at default 0.04 alpha
-#   - Settings modal live-previews theme changes
+# Visual verification (Sway/Wayland): verify glass transparency, ambient tint, frosted grain, Settings live preview
 linux/flyplayer
 ```
 
 ### Desktop Release Workflow
-
-Linux CI uses `ubuntu-24.04` and enforces a `GLIBC_2.39` ceiling and exactly five `DT_NEEDED` entries (`libm.so.6`, `libfontconfig.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2`). Windows CI uses `/MT` and `+crt-static` for MSVC and rejects `VCRUNTIME*.dll` and `MSVCP*.dll` imports.
-
-The existing `ilammy/msvc-dev-cmd@v1` step (`arch: x64`) exports the `vcvarsall.bat` environment, including Windows SDK `rc.exe` on PATH for embedding the ICO into `flyplayer.exe`; Slint supplies the runtime window icon from the 64×64 PNG.
-
-Windows bundles `flyplayer.exe`, latest `yt-dlp.exe`, `linux/config.config`, `update.ps1`, `Update-FlyPlayer.bat`, `version.txt` (tag name or commit SHA), and `WINDOWS_README.txt` into `FlyPlayer-windows-x86_64.zip`. Linux bundles `FlyPlayer-linux-x86_64.tar.gz`, and Android bundles `FlyPlayer-android.apk`. Every run uploads artifacts; `v*` tags create/update the GitHub Release. Bundled `ffmpeg.exe` (Linux uses PATH) enables HTTP/MP4/OGG/OPUS streaming, loudness norm, MP4→MP3 export, and TikTok MP3 transcoding. The Windows CI updater fixture verifies that a stale helper is overwritten, existing settings survive and failed updates roll back.
+Linux CI (`ubuntu-24.04`) enforces `<= GLIBC_2.39` and exact 5 `DT_NEEDED` libs (`libm.so.6`, `libfontconfig.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2`). Windows CI uses `/MT` + `+crt-static` (0 `VCRUNTIME*.dll`/`MSVCP*.dll`), `ilammy/msvc-dev-cmd@v1` (`arch: x64`) + `rc.exe` for `flyplayer.ico` (64×64 PNG at runtime), and verifies updater staging/rollback. Releases bundle `FlyPlayer-windows-x86_64.zip` (`flyplayer.exe`, `yt-dlp.exe`, `ffmpeg.exe`, `config.config`, `update.ps1`, `Update-FlyPlayer.bat`, `version.txt`, `WINDOWS_README.txt`), `FlyPlayer-linux-x86_64.tar.gz`, and `FlyPlayer-android.apk`.
 
 ### Maintenance Rule
-
-> **When any file, schema, or callback changes**, update this `PROJECT_MAP.md` in the same session.
-> Keep it ≤ 350 lines.
-> Re-verify metrics only when build/runtime behavior changes.
+> Update `PROJECT_MAP.md` in the same session whenever files, schemas, or callbacks change. Keep **≤ 350 lines**. Re-verify metrics when build/runtime behavior changes.
 
 ### Earlier Releases (v1.0.7 – v1.3.0)
-
-- **v1.3.0 (2026-12-13):** Compact Home (`start_on_home` defaults to `true`, Keep Legacy Screen toggle), recent tracks, top playlists, stats, lazy font picker, font scaling, glass themes, Compact density and Android parity. ASCII Home glyphs avoid fallback font mappings. 336 desktop tests passed; normalized Sway RSS ~25.18 MiB, 0.00% idle CPU.
-- **v1.2.0 (2026-12-12):** Android full desktop parity (`android/`, originally by [@idanknafo](https://github.com/idanknafo)): InnerTube search/`ANDROID_VR`→`IOS`, 403 recovery, pre-warm, RTL, Fisher-Yates shuffle, Up-Next, LRCLIB lyrics, `GP1:` QR/CameraX, Mini-Wrapped `stats.json`, lazy local metadata, and `build-android` CI job.
-- **v1.1.0–v1.1.2 (2026-12-12):** Replaced `libmpv` with vendored `miniaudio.h` + on-demand `ffmpeg` PCM streamer (`audio_engine.rs`, `audio_ffmpeg.rs`, `audio_miniaudio.rs`); InnerTube fast path & 3-tier 403 recovery. Clean-XDG RSS dropped **57,768 kB → 26,336 kB (25.72 MiB)** (`-54.4%`), `0.00%` idle CPU.
-- **v1.0.7–v1.0.8 (2026-12-12):** Up-Next queue, Save to Local, local tags/cover art, LRCLIB synced lyrics, `GP1:` QR, Mini mode, CLI remote (`remote.rs`), Linux MPRIS2 (`mpris.rs`), Windows SMTC (`smtc.rs`), and Linux release tarball CI.
+- **v1.3.0 (2026-12-13):** Compact Home (`start_on_home = true`), lazy font picker, font scaling, glass themes, Compact density, Android parity; 336 tests, ~25.18 MiB Sway RSS, 0.00% idle CPU.
+- **v1.2.0 (2026-12-12):** Android full desktop parity (`android/`, originally by [@idanknafo](https://github.com/idanknafo)) + `build-android` CI job.
+- **v1.1.0–v1.1.2 (2026-12-12):** Replaced `libmpv` with vendored `miniaudio.h` + on-demand `ffmpeg`; clean-XDG RSS **57,768 → 26,336 kB (25.72 MiB, −54.4%)**, `0.00%` idle CPU.
+- **v1.0.7–v1.0.8 (2026-12-12):** Up-Next, Save to Local, local tags/art, LRCLIB lyrics, `GP1:` QR, Mini mode, CLI remote, MPRIS2, SMTC, Linux release tarball CI.

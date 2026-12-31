@@ -3,7 +3,9 @@
 use crate::types::{RepeatMode, ShuffleState, SourceMode, Track};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,25 +132,15 @@ pub fn save_session(track: &Track, position_secs: f64) -> io::Result<()> {
 }
 
 pub fn save_session_to(path: &Path, track: &Track, position_secs: f64) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_vec(&SavedSession {
-        track: track.clone(),
-        position_secs: sanitize_position_secs(position_secs),
-    })
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    // Concurrent saves in this process must not share a temporary file.
-    static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
-    let sequence = NEXT_SAVE.fetch_add(1, Ordering::Relaxed);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp.{sequence}.{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let result = fs::write(&tmp, json).and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    crate::fs_safe::atomic_write_json(
+        path,
+        &SavedSession {
+            track: track.clone(),
+            position_secs: sanitize_position_secs(position_secs),
+        },
+        false,
+        false,
+    )
 }
 
 #[allow(dead_code)]
@@ -250,21 +242,13 @@ impl TrackCache {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        let tmp = self
-            .dir
-            .join(format!(".recent_cache.jsonl.tmp.{}", std::process::id()));
-        {
-            let file = File::create(&tmp)?;
-            let mut out = BufWriter::new(file);
-            for entry in &self.entries {
-                serde_json::to_writer(&mut out, entry)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                out.write_all(b"\n")?;
-            }
-            out.flush()?;
+        let mut buf = Vec::new();
+        for entry in &self.entries {
+            serde_json::to_writer(&mut buf, entry)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            buf.push(b'\n');
         }
-        fs::rename(&tmp, self.path())
+        crate::fs_safe::atomic_write_bytes(&self.path(), &buf)
     }
 
     fn upsert(&mut self, track: &Track, ts: u64) -> &mut CachedTrack {
@@ -612,11 +596,7 @@ impl PrewarmManager {
     pub fn cancel(&self) {
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.speculative_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut guard) = self.active_pid.lock() {
-            if let Some(pid) = guard.take() {
-                crate::download::kill_pid(pid);
-            }
-        }
+        crate::child_guard::cancel_async(&self.active_pid);
     }
 
     pub fn schedule_speculative<F>(&self, tracks: Vec<Track>, on_resolved: F)
@@ -690,6 +670,49 @@ impl PrewarmManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn prewarm_cancel_bumps_generations_and_keeps_pid_until_reaped() {
+        use crate::child_guard::{ChildGuard, StderrMode};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let manager = PrewarmManager::new();
+        manager.gen.store(7, Ordering::SeqCst);
+        manager.speculative_gen.store(11, Ordering::SeqCst);
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "trap '' TERM; printf 'ready\\n'; exec sleep 30"])
+            .stdout(Stdio::piped());
+        let mut child = ChildGuard::spawn(
+            &mut command,
+            Some(Arc::clone(&manager.active_pid)),
+            None,
+            StderrMode::Null,
+        )
+        .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.take_stdout().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        let start = Instant::now();
+        manager.cancel();
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(manager.gen.load(Ordering::SeqCst), 8);
+        assert_eq!(manager.speculative_gen.load(Ordering::SeqCst), 12);
+        assert_eq!(*manager.active_pid.lock().unwrap(), Some(child.id()));
+        let status = child
+            .wait_with_timeout(
+                Duration::from_secs(3),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("cancel must terminate the child");
+        assert!(!status.success());
+        assert_eq!(*manager.active_pid.lock().unwrap(), None);
+    }
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let nanos = now_ts() as u128 * 1_000_000_000

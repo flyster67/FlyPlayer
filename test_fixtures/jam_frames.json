@@ -1,0 +1,141 @@
+{
+  "room_code": "FPJAM-ABCD1234EFGH5678",
+  "expected_topic": "flyplayer-jam-abcd1234efgh5678",
+  "drift_threshold_secs": 1.5,
+  "playing_host": {
+    "track_url": "https://youtube.com/watch?v=abc12345678",
+    "title": "Fixture Sky",
+    "artist": "Fixture Artist",
+    "source": "YouTube",
+    "paused": false,
+    "pos_secs": 42.5,
+    "updated_at_ms": 1000000,
+    "host_name": "Fixture Host"
+  },
+  "paused_host": {
+    "track_url": "https://youtube.com/watch?v=abc12345678",
+    "title": "Fixture Sky",
+    "artist": "Fixture Artist",
+    "source": "YouTube",
+    "paused": true,
+    "pos_secs": 42.5,
+    "updated_at_ms": 1000000,
+    "host_name": "Fixture Host"
+  },
+  "local_track_payload": {
+    "track_url": "/home/user/song.mp3",
+    "title": "Private Local",
+    "artist": "Local Artist",
+    "source": "Local",
+    "paused": false,
+    "pos_secs": 15.0,
+    "updated_at_ms": 1005000,
+    "host_name": "Fixture Host"
+  },
+  "expected_local_wire": {
+    "track_url": "",
+    "title": "",
+    "artist": "",
+    "source": "",
+    "paused": true,
+    "pos_secs": 0.0,
+    "updated_at_ms": 1005000,
+    "host_name": "Fixture Host"
+  },
+  "drift_cases": [
+    {
+      "host": "playing_host",
+      "now_ms": 1005000,
+      "current_pos": 47.5,
+      "expected_target_pos": 47.5,
+      "expected_should_nudge": false
+    },
+    {
+      "host": "playing_host",
+      "now_ms": 1005000,
+      "current_pos": 46.0,
+      "expected_target_pos": 47.5,
+      "expected_should_nudge": false
+    },
+    {
+      "host": "playing_host",
+      "now_ms": 1005000,
+      "current_pos": 49.0,
+      "expected_target_pos": 47.5,
+      "expected_should_nudge": false
+    },
+    {
+      "host": "playing_host",
+      "now_ms": 1005000,
+      "current_pos": 45.99,
+      "expected_target_pos": 47.5,
+      "expected_should_nudge": true
+    },
+    {
+      "host": "playing_host",
+      "now_ms": 1005000,
+      "current_pos": 49.01,
+      "expected_target_pos": 47.5,
+      "expected_should_nudge": true
+    },
+    {
+      "host": "paused_host",
+      "now_ms": 1000000,
+      "current_pos": 42.5,
+      "expected_target_pos": 42.5,
+      "expected_should_nudge": false
+    },
+    {
+      "host": "paused_host",
+      "now_ms": 1100000,
+      "current_pos": 42.5,
+      "expected_target_pos": 42.5,
+      "expected_should_nudge": false
+    }
+  ],
+  "timestamp_ordering": {
+    "frames": [
+      {
+        "track_url": "https://youtube.com/watch?v=abc12345678",
+        "title": "Fixture Sky",
+        "artist": "Fixture Artist",
+        "source": "YouTube",
+        "paused": false,
+        "pos_secs": 42.5,
+        "updated_at_ms": 1000000,
+        "host_name": "Fixture Host"
+      },
+      {
+        "track_url": "https://youtube.com/watch?v=abc12345678",
+        "title": "Fixture Sky",
+        "artist": "Fixture Artist",
+        "source": "YouTube",
+        "paused": false,
+        "pos_secs": 42.5,
+        "updated_at_ms": 1005000,
+        "host_name": "Fixture Host"
+      },
+      {
+        "track_url": "https://youtube.com/watch?v=abc12345678",
+        "title": "Fixture Sky",
+        "artist": "Fixture Artist",
+        "source": "YouTube",
+        "paused": false,
+        "pos_secs": 42.5,
+        "updated_at_ms": 1002000,
+        "host_name": "Fixture Host"
+      },
+      {
+        "track_url": "https://youtube.com/watch?v=abc12345678",
+        "title": "Fixture Sky",
+        "artist": "Fixture Artist",
+        "source": "YouTube",
+        "paused": false,
+        "pos_secs": 42.5,
+        "updated_at_ms": 1004000,
+        "host_name": "Fixture Host"
+      }
+    ],
+    "expected_winner_updated_at_ms": 1005000
+  }
+}

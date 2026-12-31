@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::local_tags;
-use crate::types::hide_window;
+use crate::child_guard::{ChildGuard, StderrMode};
 
 const LOCKED_FILE_ERROR: &str =
     "Cannot edit tags while file is playing or locked. Stop playback and try again.";
@@ -255,32 +255,27 @@ pub fn write_local_metadata_with_bin(
                 .map_err(|err| tag_io_error("Cannot open audio file for writing", err))?,
         );
         let mut cmd = Command::new(ffmpeg_bin);
-        hide_window(&mut cmd);
-        let mut child = cmd
+        cmd
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                if err.kind() == io::ErrorKind::NotFound {
-                    format!("ffmpeg not found ('{ffmpeg_bin}'). Install ffmpeg to edit local tags.")
-                } else {
-                    tag_io_error(&format!("Cannot start '{ffmpeg_bin}'"), err)
-                }
-            })?;
-        let mut diagnostics = Vec::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr
-                .by_ref()
-                .take(STDERR_CAP)
-                .read_to_end(&mut diagnostics);
-            // Drain the rest so a verbose child cannot block or lose its pipe.
-            let _ = io::copy(&mut stderr, &mut io::sink());
-        }
+            .stderr(Stdio::piped());
+        let mut child =
+            ChildGuard::spawn(&mut cmd, None, None, StderrMode::Head(STDERR_CAP as usize))
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        format!(
+                            "ffmpeg not found ('{ffmpeg_bin}'). Install ffmpeg to edit local tags."
+                        )
+                    } else {
+                        tag_io_error(&format!("Cannot start '{ffmpeg_bin}'"), err)
+                    }
+                })?;
         let status = child
             .wait()
             .map_err(|err| tag_io_error("Cannot wait for ffmpeg; try saving tags again", err))?;
+        let diagnostics = child.finish_stderr().unwrap_or_default();
+        drop(child);
         if !status.success() {
             let stderr = String::from_utf8_lossy(&diagnostics);
             let lower = stderr.to_ascii_lowercase();
@@ -332,23 +327,15 @@ pub fn write_local_metadata_with_bin(
 mod tests {
     use super::*;
 
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-
-    struct Fixture(PathBuf);
+    struct Fixture(crate::fs_safe::TempJobDir);
 
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "flyplayer-tag-write-{}-{}",
-                std::process::id(),
-                NEXT_DIR.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(crate::fs_safe::TempJobDir::new("tag-write").unwrap())
         }
 
         fn assert_no_temp(&self) {
-            assert!(!fs::read_dir(&self.0).unwrap().any(|item| item
+            assert!(!fs::read_dir(self.0.path()).unwrap().any(|item| item
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
@@ -356,15 +343,9 @@ mod tests {
         }
 
         fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
-            let path = self.0.join(name);
+            let path = self.0.path().join(name);
             fs::write(&path, bytes).unwrap();
             path
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -449,7 +430,7 @@ mod tests {
         }
         let fixture = Fixture::new();
         let subtitle = fixture.file("caption.srt", b"1\n00:00:00,000 --> 00:00:00,100\nHello\n");
-        let input = fixture.0.join("movie.mp4");
+        let input = fixture.0.path().join("movie.mp4");
         let output = Command::new("ffmpeg")
             .args([
                 "-v",
@@ -595,7 +576,7 @@ mod tests {
     fn ogg_and_opus_cover_rejection_is_exact_even_for_missing_images() {
         let fixture = Fixture::new();
         let valid = fixture.file("cover.jpg", b"image");
-        let missing = fixture.0.join("missing.jpg");
+        let missing = fixture.0.path().join("missing.jpg");
         for ext in ["ogg", "OPUS"] {
             let bytes = b"OggS METADATA_BLOCK_PICTURE=art";
             let input = fixture.file(&format!("song.{ext}"), bytes);
@@ -627,8 +608,8 @@ mod tests {
     #[test]
     fn cover_validation_rejects_missing_nonfile_empty_and_unknown_images() {
         let fixture = Fixture::new();
-        let missing = fixture.0.join("missing.jpg");
-        let directory = fixture.0.join("directory.png");
+        let missing = fixture.0.path().join("missing.jpg");
+        let directory = fixture.0.path().join("directory.png");
         fs::create_dir(&directory).unwrap();
         let empty = fixture.file("empty.jpeg", b"");
         let invalid = fixture.file("invalid.txt", b"not an image");
@@ -746,7 +727,7 @@ mod tests {
             assert_eq!(read_editable_tags(&input), EditableTags::default());
         }
         assert_eq!(
-            read_editable_tags(&fixture.0.join("missing.mp3")),
+            read_editable_tags(&fixture.0.path().join("missing.mp3")),
             EditableTags::default()
         );
     }
@@ -757,7 +738,7 @@ mod tests {
         let input = fixture.file("song.mp3", b"original audio");
         let tmp = temp_tag_path(&input, 0).unwrap();
         fs::write(&tmp, b"stale output").unwrap();
-        let missing_bin = fixture.0.join("missing-ffmpeg");
+        let missing_bin = fixture.0.path().join("missing-ffmpeg");
         let error = write_local_metadata_with_bin(
             missing_bin.to_str().unwrap(),
             &input,
@@ -770,16 +751,16 @@ mod tests {
         assert!(error.contains("ffmpeg not found"), "{error}");
         assert!(error.contains("Install ffmpeg"));
         assert_eq!(fs::read(&tmp).unwrap(), b"stale output");
-        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(fixture.0.path()).unwrap().count(), 2);
         assert_eq!(fs::read(&input).unwrap(), b"original audio");
     }
 
     #[test]
     fn missing_and_nonfile_inputs_are_rejected() {
         let fixture = Fixture::new();
-        let directory = fixture.0.join("directory.mp3");
+        let directory = fixture.0.path().join("directory.mp3");
         fs::create_dir(&directory).unwrap();
-        for input in [fixture.0.join("missing.mp3"), directory] {
+        for input in [fixture.0.path().join("missing.mp3"), directory] {
             let error =
                 write_local_metadata_with_bin("flyplayer-missing-ffmpeg", &input, "", "", "", None)
                     .unwrap_err();
@@ -789,7 +770,9 @@ mod tests {
             );
         }
         // Exercise the default entry point without relying on an installed ffmpeg.
-        assert!(write_local_metadata(&fixture.0.join("missing.mp3"), "", "", "", None).is_err());
+        assert!(
+            write_local_metadata(&fixture.0.path().join("missing.mp3"), "", "", "", None).is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -839,7 +822,7 @@ mod tests {
                     .unwrap_err();
             assert!(error.contains("ffmpeg"), "{error}");
             assert_eq!(fs::read(&tmp).unwrap(), b"stale output");
-            assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 3);
+            assert_eq!(fs::read_dir(fixture.0.path()).unwrap().count(), 3);
             assert_eq!(fs::read(&input).unwrap(), b"original audio");
         }
     }
@@ -903,7 +886,7 @@ mod tests {
         assert!(error.contains("Cannot replace audio file"), "{error}");
         fixture.assert_no_temp();
         assert_eq!(
-            fs::read(fixture.0.join("song.mp4.backup")).unwrap(),
+            fs::read(fixture.0.path().join("song.mp4.backup")).unwrap(),
             b"original audio"
         );
     }

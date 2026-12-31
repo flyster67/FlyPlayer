@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::audio_ffmpeg::read_capped_and_drain;
+use crate::child_guard::{ChildGuard, StderrMode};
 use crate::search::parse_track_value;
-use crate::types::{hide_window, trim_allocator, Track};
+use crate::types::{trim_allocator, Track};
 
 const SPOTIFY_ID_LEN: usize = 22;
 const STDERR_CAP: usize = 16 * 1024;
@@ -609,8 +609,7 @@ fn best_match(target: &SpotifyTrack, candidates: Vec<Candidate>) -> Option<Track
 #[allow(dead_code)]
 pub fn run_yt_dlp_search(query: &str, source_str: &str) -> Vec<Candidate> {
     let mut command = Command::new("yt-dlp");
-    hide_window(&mut command);
-    let Ok(mut child) = command
+    command
         .args([
             "--flat-playlist",
             "-j",
@@ -620,69 +619,53 @@ pub fn run_yt_dlp_search(query: &str, source_str: &str) -> Vec<Candidate> {
             query,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stdout(Stdio::piped());
+    let Ok(mut child) = ChildGuard::spawn(&mut command, None, None, StderrMode::Head(STDERR_CAP))
     else {
         return Vec::new();
     };
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    std::thread::scope(|scope| {
-        let stderr_handle = std::thread::Builder::new()
-            .name("sp-ytdlp-stderr".into())
-            .stack_size(128 * 1024)
-            .spawn_scoped(scope, move || {
-                if let Some(pipe) = stderr {
-                    let _ = read_capped_and_drain(pipe, STDERR_CAP);
-                }
-            })
-            .ok();
-
-        let mut candidates = Vec::new();
-        if let Some(stdout) = stdout {
-            let mut reader = BufReader::new(stdout);
-            let mut line_buf = Vec::new();
-            loop {
-                line_buf.clear();
-                match reader.read_until(b'\n', &mut line_buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let text = String::from_utf8_lossy(&line_buf);
-                        let line = text.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        let Ok(value) = serde_json::from_str::<Value>(line) else {
-                            continue;
-                        };
-                        let Some(track) = parse_track_value(&value, source_str) else {
-                            continue;
-                        };
-                        let uploader = ["uploader", "channel", "creator", "uploader_id"]
-                            .iter()
-                            .find_map(|key| value.get(*key).and_then(Value::as_str))
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| track.artist.clone());
-                        candidates.push(Candidate { track, uploader });
+    let stdout = child.take_stdout();
+    let mut candidates = Vec::new();
+    if let Some(stdout) = stdout {
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
+        loop {
+            line_buf.clear();
+            match reader.read_until(b'\n', &mut line_buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&line_buf);
+                    let line = text.trim();
+                    if line.is_empty() {
+                        continue;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    let Ok(value) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    let Some(track) = parse_track_value(&value, source_str) else {
+                        continue;
+                    };
+                    let uploader = ["uploader", "channel", "creator", "uploader_id"]
+                        .iter()
+                        .find_map(|key| value.get(*key).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| track.artist.clone());
+                    candidates.push(Candidate { track, uploader });
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
-        let status = child.wait();
-        if let Some(handle) = stderr_handle {
-            let _ = handle.join();
-        }
-        if !status.is_ok_and(|s| s.success()) {
-            return Vec::new();
-        }
-        candidates
-    })
+    }
+    let status = child.wait();
+    let _ = child.finish_stderr();
+    if !status.is_ok_and(|s| s.success()) {
+        return Vec::new();
+    }
+    candidates
 }
 
 #[allow(dead_code)]

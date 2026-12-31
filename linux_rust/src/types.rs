@@ -18,6 +18,53 @@ pub(crate) fn hide_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn create_window_ex_w(
+    ex: u32,
+    class: *const u16,
+    title: *const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    parent: isize,
+    menu: isize,
+    instance: isize,
+    param: *mut std::ffi::c_void,
+) -> isize {
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *mut std::ffi::c_void,
+        ) -> isize;
+    }
+    CreateWindowExW(
+        ex, class, title, style, x, y, width, height, parent, menu, instance, param,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn destroy_window(hwnd: isize) -> i32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn DestroyWindow(hwnd: isize) -> i32;
+    }
+    DestroyWindow(hwnd)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceMode {
     YouTube = 0,

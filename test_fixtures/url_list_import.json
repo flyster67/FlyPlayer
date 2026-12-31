@@ -1,0 +1,30 @@
+{
+  "max_urls": 500,
+  "valid_list_case": {
+    "raw": "# comment\n\nHTTPS://YouTube.com/watch?v=abc12345678\nhttps://soundcloud.com/artist/track),\nHTTPS://YouTube.com/watch?v=abc12345678\n",
+    "url_list": [
+      "HTTPS://YouTube.com/watch?v=abc12345678",
+      "https://soundcloud.com/artist/track"
+    ]
+  },
+  "duplicate_pair_case": {
+    "raw": "https://youtube.com/watch?v=abc12345678\nhttps://youtube.com/watch?v=abc12345678",
+    "url_list": null,
+    "single_url": "https://youtube.com/watch?v=abc12345678"
+  },
+  "rejected_cases": [
+    {
+      "raw": "//youtube.com/watch?v=abc12345678\nhttps://soundcloud.com/artist/track",
+      "url_list": null
+    },
+    {
+      "raw": "https://\nhttps://soundcloud.com/artist/track",
+      "url_list": null
+    },
+    {
+      "raw": "https://youtube.com/watch?v=abc12345678 extra\nhttps://soundcloud.com/artist/track",
+      "url_list": null
+    }
+  ],
+  "cap_template_prefix": "https://youtu.be/id"
+}

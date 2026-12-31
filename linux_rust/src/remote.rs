@@ -667,7 +667,6 @@ pub mod activation {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    type Handle = *mut std::ffi::c_void;
     const HWND_MESSAGE: isize = -3;
     const WM_COPYDATA: u32 = 0x004a;
     const SMTO_ABORTIFHUNG: u32 = 2;
@@ -684,21 +683,6 @@ pub mod activation {
     type Proc = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
     #[link(name = "user32")]
     extern "system" {
-        fn CreateWindowExW(
-            ex: u32,
-            class: *const u16,
-            title: *const u16,
-            style: u32,
-            x: i32,
-            y: i32,
-            width: i32,
-            height: i32,
-            parent: Handle,
-            menu: Handle,
-            instance: Handle,
-            param: Handle,
-        ) -> Handle;
-        fn DestroyWindow(hwnd: Handle) -> i32;
         fn FindWindowExW(
             parent: isize,
             after: isize,
@@ -838,7 +822,7 @@ pub mod activation {
                 let _ = slot.set(Box::new(send));
             });
             self.hwnd = unsafe {
-                CreateWindowExW(
+                crate::types::create_window_ex_w(
                     0,
                     STATIC.as_ptr(),
                     self.title.as_ptr(),
@@ -847,11 +831,11 @@ pub mod activation {
                     0,
                     0,
                     0,
-                    HWND_MESSAGE as Handle,
+                    HWND_MESSAGE,
+                    0,
+                    0,
                     std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                ) as isize
+                )
             };
             if self.hwnd == 0 || unsafe { SetWindowSubclass(self.hwnd, receive, 1, 0) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -884,7 +868,7 @@ pub mod activation {
         fn drop(&mut self) {
             if self.hwnd != 0 {
                 unsafe {
-                    DestroyWindow(self.hwnd as Handle);
+                    crate::types::destroy_window(self.hwnd);
                 }
             }
         }

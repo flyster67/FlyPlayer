@@ -2,12 +2,10 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,9 +14,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::audio_ffmpeg::{output_cancellable_capped, read_capped_and_drain};
-use crate::local::{move_unique, track_from_local_path, StagingDir};
-use crate::types::{hide_window, trim_allocator, Track};
+use crate::child_guard::{ChildGuard, StderrMode, DEFAULT_STDERR_CAP};
+use crate::local::{track_from_local_path, StagingDir};
+use crate::types::{trim_allocator, Track};
 
 const TIKTOK_HOSTS: &[&str] = &[
     "tiktok.com",
@@ -28,7 +26,6 @@ const TIKTOK_HOSTS: &[&str] = &[
     "vt.tiktok.com",
 ];
 const MAX_RESPONSE_BYTES: u64 = 15 * 1024 * 1024;
-const STDERR_CAP: usize = 16 * 1024;
 const MAX_JSON_LINE_BYTES: usize = 512 * 1024;
 
 fn is_canceled(canceled: &AtomicBool, generation: (&AtomicU64, u64)) -> bool {
@@ -149,19 +146,16 @@ pub struct TiktokIndex {
 
 impl TiktokIndex {
     pub fn load(dir: &Path) -> Self {
-        fs::read(dir.join("tiktok_index.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+        match crate::fs_safe::load_json_strict(&dir.join("tiktok_index.json")) {
+            crate::fs_safe::LoadOutcome::Loaded(index) => index,
+            crate::fs_safe::LoadOutcome::Missing | crate::fs_safe::LoadOutcome::Corrupt(_) => {
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self, dir: &Path) -> io::Result<()> {
-        fs::create_dir_all(dir)?;
-        let data = serde_json::to_vec_pretty(&self.entries)
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
-        let temp = dir.join("tiktok_index.json.tmp");
-        fs::write(&temp, data)?;
-        fs::rename(temp, dir.join("tiktok_index.json"))
+        crate::fs_safe::atomic_write_json(&dir.join("tiktok_index.json"), &self.entries, true, false)
     }
 
     pub fn lookup_existing(&mut self, dir: &Path, video_id: &str) -> Option<PathBuf> {
@@ -270,13 +264,7 @@ impl TiktokManager {
         self.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(jobs) = self.in_flight.lock() {
             for pid in jobs.values() {
-                #[cfg(unix)]
-                if let Some(id) = *pid.lock().unwrap_or_else(|err| err.into_inner()) {
-                    // The job owns this process group, including yt-dlp's ffmpeg.
-                    unsafe { libc::kill(-(id as libc::pid_t), libc::SIGKILL) };
-                }
-                #[cfg(windows)]
-                crate::audio_ffmpeg::kill_active_pid(pid);
+                crate::child_guard::cancel_async(pid);
             }
         }
         // Each worker owns its directory until its last child has been reaped.
@@ -412,9 +400,6 @@ fn tier_one(
     let home_arg = format!("home:{}", staging.display());
     let temp_arg = format!("temp:{}", staging.display());
     let mut command = Command::new("yt-dlp");
-    hide_window(&mut command);
-    #[cfg(unix)]
-    command.process_group(0);
     command.args([
         "--ignore-config",
         "--no-playlist",
@@ -473,44 +458,6 @@ fn tier_one(
     )
 }
 
-struct ChildGuard {
-    child: Child,
-    active_pid: Arc<Mutex<Option<u32>>>,
-}
-
-impl ChildGuard {
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            let mut active = self
-                .active_pid
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            if let Some(status) = self.child.try_wait()? {
-                if *active == Some(self.child.id()) {
-                    *active = None;
-                }
-                return Ok(status);
-            }
-            drop(active);
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let mut active = self
-            .active_pid
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if *active == Some(self.child.id()) {
-            *active = None;
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn read_last_json_object(reader: impl Read) -> Option<Value> {
     let mut reader = BufReader::new(reader);
     let mut line_buf = Vec::new();
@@ -544,39 +491,26 @@ fn run_ytdlp_last_json_cancellable(
     canceled: &AtomicBool,
     generation: (&AtomicU64, u64),
 ) -> Result<(ExitStatus, Option<Value>, Vec<u8>), String> {
-    let mut active = active_pid.lock().unwrap_or_else(|err| err.into_inner());
-    if is_canceled(canceled, generation) {
-        return Err("canceled".to_string());
-    }
-    let child = command
-        .spawn()
-        .map_err(|error| format!("yt-dlp unavailable: {error}"))?;
-    *active = Some(child.id());
-    drop(active);
-
-    let mut child = ChildGuard {
-        child,
-        active_pid: Arc::clone(active_pid),
-    };
-    let stdout = child.child.stdout.take();
-    let stderr = child.child.stderr.take();
-    thread::scope(|scope| {
-        let stderr_handle = thread::Builder::new()
-            .name("tiktok-ytdlp-stderr".into())
-            .stack_size(128 * 1024)
-            .spawn_scoped(scope, move || match stderr {
-                Some(pipe) => read_capped_and_drain(pipe, STDERR_CAP).unwrap_or_default(),
-                None => Vec::new(),
-            })
-            .map_err(|error| format!("yt-dlp stderr reader failed: {error}"))?;
-        let last_json = stdout.and_then(read_last_json_object);
-        let status = child
-            .wait()
-            .map_err(|error| format!("yt-dlp wait failed: {error}"))?;
-        drop(child);
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
-        Ok((status, last_json, stderr_bytes))
-    })
+    let mut child = ChildGuard::spawn(
+        command,
+        Some(Arc::clone(active_pid)),
+        Some(&|| is_canceled(canceled, generation)),
+        StderrMode::Head(DEFAULT_STDERR_CAP),
+    )
+    .map_err(|error| {
+        if is_canceled(canceled, generation) {
+            "canceled".to_string()
+        } else {
+            format!("yt-dlp unavailable: {error}")
+        }
+    })?;
+    let last_json = child.take_stdout().and_then(read_last_json_object);
+    let status = child
+        .wait()
+        .map_err(|error| format!("yt-dlp wait failed: {error}"))?;
+    let stderr_bytes = child.finish_stderr().unwrap_or_default();
+    drop(child);
+    Ok((status, last_json, stderr_bytes))
 }
 
 fn resolved_id(data: &Value, url: &str) -> Result<String, String> {
@@ -630,8 +564,8 @@ fn publish_track(
     {
         return Err("Missing TikTok audio output".into());
     }
-    let path =
-        move_unique(part, dir, &video_id, "mp3").map_err(|e| format!("finalize audio: {e}"))?;
+    let path = crate::fs_safe::publish_no_clobber(part, &dir.join(format!("{video_id}.mp3")))
+        .map_err(|e| format!("finalize audio: {e}"))?;
     if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
         TiktokIndex::load(dir)
             .insert(dir, &video_id, filename)
@@ -777,9 +711,6 @@ fn tier_two(
 
 fn transcode_command(source: &Path, target: &Path) -> Command {
     let mut command = Command::new("ffmpeg");
-    hide_window(&mut command);
-    #[cfg(unix)]
-    command.process_group(0);
     command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(source)
@@ -804,15 +735,20 @@ fn transcode(
     }
 
     let mut command = transcode_command(source, target);
-    let output =
-        output_cancellable_capped(&mut command, active_pid, Some(generation), 0, STDERR_CAP)
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::Interrupted {
-                    "canceled".to_string()
-                } else {
-                    format!("ffmpeg unavailable: {error}")
-                }
-            })?;
+    let output = crate::child_guard::output_cancellable_capped(
+        &mut command,
+        active_pid,
+        Some(generation),
+        0,
+        DEFAULT_STDERR_CAP,
+    )
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::Interrupted {
+            "canceled".to_string()
+        } else {
+            format!("ffmpeg unavailable: {error}")
+        }
+    })?;
 
     if is_canceled(canceled, generation) {
         let _ = fs::remove_file(target);
@@ -829,37 +765,55 @@ fn transcode(
 }
 
 fn stream_reader_to_file_capped(
-    mut reader: impl Read,
+    reader: impl Read,
     dest: &Path,
+    expected_len: Option<u64>,
     limit: u64,
     canceled: &AtomicBool,
     generation: (&AtomicU64, u64),
 ) -> Result<(), String> {
-    let mut file = File::create(dest).map_err(|error| format!("write audio: {error}"))?;
-    let mut buf = [0u8; 8192];
-    let mut total = 0u64;
-    let res = (|| loop {
-        if is_canceled(canceled, generation) {
-            return Err("canceled".into());
-        }
-        let n = match reader.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("response read failed: {err}")),
-        };
-        total = total.saturating_add(n as u64);
-        if total > limit {
-            return Err("response exceeded size limit".into());
-        }
-        file.write_all(&buf[..n])
-            .map_err(|error| format!("write audio: {error}"))?;
-    })();
-    if res.is_err() {
-        drop(file);
-        let _ = fs::remove_file(dest);
+    struct ResponseReader<R> {
+        inner: R,
+        error: Option<String>,
     }
-    res
+    impl<R: Read> Read for ResponseReader<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let result = self.inner.read(buffer);
+            if let Err(error) = &result {
+                if error.kind() != io::ErrorKind::Interrupted {
+                    self.error = Some(format!("response read failed: {error}"));
+                }
+            }
+            result
+        }
+    }
+    let mut reader = ResponseReader {
+        inner: reader,
+        error: None,
+    };
+    crate::fs_safe::download_to_file_verified_until(
+        &mut reader,
+        dest,
+        expected_len,
+        Some(limit),
+        &mut || is_canceled(canceled, generation),
+    )
+    .map(|_| ())
+    .map_err(|error| {
+        if let Some(message) = reader.error {
+            return message;
+        }
+        match (error.kind(), error.to_string().as_str()) {
+            (io::ErrorKind::Interrupted, "Download cancelled") => "canceled".into(),
+            (io::ErrorKind::InvalidData, "Download exceeded size limit") => {
+                "response exceeded size limit".into()
+            }
+            (io::ErrorKind::UnexpectedEof, "Incomplete download") => {
+                format!("response read failed: {error}")
+            }
+            _ => format!("write audio: {error}"),
+        }
+    })
 }
 
 fn stream_to_file_capped(
@@ -869,17 +823,18 @@ fn stream_to_file_capped(
     canceled: &AtomicBool,
     generation: (&AtomicU64, u64),
 ) -> Result<(), String> {
-    if let Some(length) = response
+    let expected_len = response
         .header("Content-Length")
-        .and_then(|value| value.parse::<u64>().ok())
-    {
+        .and_then(|value| value.parse::<u64>().ok());
+    if let Some(length) = expected_len {
         if length > limit {
             return Err(format!("response too large ({length} bytes)"));
         }
     }
     stream_reader_to_file_capped(
-        response.into_reader().take(limit + 1),
+        response.into_reader().take(limit.saturating_add(1)),
         dest,
+        expected_len,
         limit,
         canceled,
         generation,
@@ -964,6 +919,7 @@ fn non_empty(value: &str, fallback: &str) -> String {
 mod tests {
     use super::*;
     use std::env;
+    use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -1201,6 +1157,56 @@ mod tests {
     }
 
     #[test]
+    fn fallback_download_rejects_truncated_content_length() {
+        let job = crate::fs_safe::TempJobDir::new("tiktok-truncated").unwrap();
+        let dest = job.path().join("audio.mp3");
+        let canceled = AtomicBool::new(false);
+        let generation = AtomicU64::new(0);
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort"
+            .parse::<ureq::Response>()
+            .unwrap();
+        let error =
+            stream_to_file_capped(response, &dest, 10, &canceled, (&generation, 0)).unwrap_err();
+        assert!(error.starts_with("response read failed: "), "{error}");
+        assert!(!dest.exists());
+
+        let error = stream_reader_to_file_capped(
+            io::Cursor::new(b"short"),
+            &dest,
+            Some(10),
+            10,
+            &canceled,
+            (&generation, 0),
+        )
+        .unwrap_err();
+        assert_eq!(error, "response read failed: Incomplete download");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn stream_reader_preserves_read_errors_and_cleans_up() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken response"))
+            }
+        }
+        let job = crate::fs_safe::TempJobDir::new("tiktok-read-error").unwrap();
+        let dest = job.path().join("audio.mp3");
+        let error = stream_reader_to_file_capped(
+            FailingReader,
+            &dest,
+            None,
+            10,
+            &AtomicBool::new(false),
+            (&AtomicU64::new(0), 0),
+        )
+        .unwrap_err();
+        assert_eq!(error, "response read failed: broken response");
+        assert!(!dest.exists());
+    }
+
+    #[test]
     fn stream_reader_to_file_capped_enforces_limit_and_cleans_up() {
         let dir = temp_dir("stream-cap");
         let ok_path = dir.join("ok.mp3");
@@ -1209,6 +1215,7 @@ mod tests {
         stream_reader_to_file_capped(
             io::Cursor::new(b"hello"),
             &ok_path,
+            None,
             5,
             &cancel,
             (&generation, 1),
@@ -1220,12 +1227,13 @@ mod tests {
         let err = stream_reader_to_file_capped(
             io::Cursor::new(vec![1u8; 1025]),
             &big_path,
+            None,
             1024,
             &cancel,
             (&generation, 1),
         )
         .unwrap_err();
-        assert!(err.contains("size limit"));
+        assert_eq!(err, "response exceeded size limit");
         assert!(!big_path.exists());
 
         // Stale generation cancels even when shared `canceled` has been reset to false.
@@ -1233,6 +1241,7 @@ mod tests {
         let err = stream_reader_to_file_capped(
             io::Cursor::new(b"data"),
             &stale_path,
+            None,
             1024,
             &cancel,
             (&generation, 0),
@@ -1246,6 +1255,7 @@ mod tests {
         let err = stream_reader_to_file_capped(
             io::Cursor::new(b"data"),
             &cancelled_path,
+            None,
             1024,
             &cancel,
             (&generation, 1),
