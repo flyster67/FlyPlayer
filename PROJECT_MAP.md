@@ -1,6 +1,6 @@
 # FlyPlayer — Project Map
 
-> **FlyPlayer v1.7.1** · Desktop/Android 1.7.1 (`versionCode 17`) · Updated 2026-12-31
+> **FlyPlayer v1.7.2** · Desktop/Android 1.7.2 (`versionCode 18`) · Updated 2026-12-31
 
 ---
 
