@@ -303,14 +303,18 @@
 
 ## 7. Build, Test & Benchmark Commands
 
+All agents and local builds **must** use `/tmp/flyplayer/` (scratch: `/tmp/flyplayer/work/`) and `scripts/dev-cache.sh`: `restore` before builds, `test` for Rust tests (auto-restores), `save` before `clean`. Archive: `~/.cache/flyplayer-target.tar.zst`.
+`[profile.fast]` (`--profile fast`) is for local installs only. **Use `--release` for RSS/size benchmarks and CI.**
+
 ```bash
+export CARGO_TARGET_DIR=/tmp/flyplayer/target GRADLE_USER_HOME=/tmp/flyplayer/gradle
 export CARGO_BUILD_JOBS=4
 # Unit tests (including Spotify playlist and album import parsing)
-cargo test --manifest-path linux_rust/Cargo.toml
+scripts/dev-cache.sh test
 (cd android && ./gradlew testDebugUnitTest lintDebug --max-workers=4)
 
 # Release build (creates linux/flyplayer + linux/flyplayer-linux symlink)
-make -B -C linux
+make -B -C linux RUST_BIN="$CARGO_TARGET_DIR/release/flyplayer"
 
 # RAM benchmark (target: normalized median S10 ≤ 26.75 MiB)
 python3 measure_runs.py --clean linux/flyplayer
@@ -338,13 +342,9 @@ Windows bundles `flyplayer.exe`, latest `yt-dlp.exe`, `linux/config.config`, `up
 > Keep it ≤ 350 lines.
 > Re-verify metrics only when build/runtime behavior changes.
 
-### Historical release v1.3.0 — 2026-12-13
+### Earlier Releases (v1.0.7 – v1.3.0)
 
-- **Compact Home Screen, Custom Fonts, Glass Themes & UI Density:** Added an extra-compact Home screen (`start_on_home` default `true`, with **Keep Legacy Screen** toggle), Home recent tracks (`cache.rs::recent_tracks()`), top playlists & stats summary; lazy system font picker (`fonts.rs`), font scale (`Normal`/`Large`/`XL`), accent & glass theme presets, and **Compact** UI density (`config.rs`), plus full Android v1.3.0 parity (`HomeAndSettingsTest.kt`, `FlyApp.kt`, `Glass.kt`). Eliminated non-ASCII Home glyphs (`♪`, `♥`, `♡`, `·`) to prevent Slint font-fallback mmap bloat.
-- **Verified:** **336 desktop tests passing (0 failed, 0 warnings)**; `make -B -C linux` 0 warnings; 5 `DT_NEEDED` libs; Sway side-by-side Home **31,132 kB** vs Legacy **31,096 kB** (+36 kB), normalized 1020×660 **~25.18 MiB**, `Private_Dirty` **3,692 kB**, **0.00%** idle CPU, 1 mapped font (`Cantarell-VF.otf`).
-
-### Earlier Releases (v1.0.7 – v1.2.0)
-
+- **v1.3.0 (2026-12-13):** Compact Home (`start_on_home` defaults to `true`, Keep Legacy Screen toggle), recent tracks, top playlists, stats, lazy font picker, font scaling, glass themes, Compact density and Android parity. ASCII Home glyphs avoid fallback font mappings. 336 desktop tests passed; normalized Sway RSS ~25.18 MiB, 0.00% idle CPU.
 - **v1.2.0 (2026-12-12):** Android full desktop parity (`android/`, originally by [@idanknafo](https://github.com/idanknafo)): InnerTube search/`ANDROID_VR`→`IOS`, 403 recovery, pre-warm, RTL, Fisher-Yates shuffle, Up-Next, LRCLIB lyrics, `GP1:` QR/CameraX, Mini-Wrapped `stats.json`, lazy local metadata, and `build-android` CI job.
 - **v1.1.0–v1.1.2 (2026-12-12):** Replaced `libmpv` with vendored `miniaudio.h` + on-demand `ffmpeg` PCM streamer (`audio_engine.rs`, `audio_ffmpeg.rs`, `audio_miniaudio.rs`); InnerTube fast path & 3-tier 403 recovery. Clean-XDG RSS dropped **57,768 kB → 26,336 kB (25.72 MiB)** (`-54.4%`), `0.00%` idle CPU.
 - **v1.0.7–v1.0.8 (2026-12-12):** Up-Next queue, Save to Local, local tags/cover art, LRCLIB synced lyrics, `GP1:` QR, Mini mode, CLI remote (`remote.rs`), Linux MPRIS2 (`mpris.rs`), Windows SMTC (`smtc.rs`), and Linux release tarball CI.

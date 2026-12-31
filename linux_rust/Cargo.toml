@@ -18,12 +18,21 @@ slint-build = "1.19"
 [profile.dev]
 debug = 0
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Fast local installs only; keep --release for RSS/size benchmarks and CI.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
 
 [patch.crates-io]
 softbuffer = { path = "vendor/softbuffer" }
