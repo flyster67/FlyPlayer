@@ -2,6 +2,13 @@ package com.flyster67.flyplayer.playback
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.Context
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.Equalizer
 import android.media.audiofx.BassBoost
@@ -84,13 +91,8 @@ class PlaybackService : MediaSessionService() {
         val sources = object : MediaSource.Factory by defaultSources {
             override fun createMediaSource(mediaItem: MediaItem): MediaSource {
                 val uri = mediaItem.localConfiguration?.uri
-                val localFile = uri?.let { OfflineRegistry.lookupLocalFile(it.toString()) }
-                if (localFile != null) {
-                    val localItem = mediaItem.buildUpon().setUri(Uri.fromFile(localFile)).setMimeType(null).build()
-                    return defaultSources.createMediaSource(localItem)
-                }
-                return if (Online.needsResolving(uri)) {
-                    ResolvingMediaSource(mediaItem) { stream ->
+                return if (uri?.scheme == "https" || uri?.scheme == "http") {
+                    ResolvingMediaSource(mediaItem, defaultSources) { stream ->
                         // Keep headers with this child through cache expiry, eviction and concurrent lookups.
                         val http = ResolvingDataSource.Factory(
                             streamHttpFactory(),
@@ -103,7 +105,33 @@ class PlaybackService : MediaSessionService() {
                 }
             }
         }
-        val player = ExoPlayer.Builder(this)
+        val renderers = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
+                val ramp = VolumeRamp()
+                val sink = DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf(ramp))
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+                return object : ForwardingAudioSink(sink) {
+                    private var pcm = false
+                    private var requested = 1f
+
+                    override fun configure(format: Format, size: Int, channels: IntArray?) {
+                        super.configure(format, size, channels)
+                        pcm = format.sampleMimeType == MimeTypes.AUDIO_RAW
+                        setVolume(requested)
+                    }
+
+                    override fun setVolume(volume: Float) {
+                        requested = volume
+                        ramp.target = volume
+                        // Encoded passthrough never enters the PCM processor.
+                        super.setVolume(if (pcm) 1f else volume)
+                    }
+                }
+            }
+        }
+        val player = ExoPlayer.Builder(this, renderers)
             .setLoadControl(buildLoadControl())
             .setMediaSourceFactory(sources)
             .setAudioAttributes(
@@ -129,6 +157,7 @@ class PlaybackService : MediaSessionService() {
                 releaseEqEffects()
                 releaseLoudnessEnhancer()
                 prewarmGeneration.incrementAndGet()
+                player.pause()
                 player.stop()
             },
         )
@@ -213,7 +242,12 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun wakePlayer(player: Player, restore: Boolean = true) {
-        val saved = lightSleep.onUserActionWake() ?: return
+        val saved = lightSleep.onUserActionWake()
+        // No-op seeks and queue edits may never produce a Player.Listener event.
+        if (saved == null) {
+            observeIdleState(player)
+            return
+        }
         if (restore && saved.mediaIndex in 0 until player.mediaItemCount &&
             player.currentMediaItemIndex == saved.mediaIndex &&
             player.getMediaItemAt(saved.mediaIndex).mediaId == saved.mediaId
@@ -221,11 +255,16 @@ class PlaybackService : MediaSessionService() {
         if (player.mediaItemCount > 0) player.prepare()
         applyLoudnessEnhancer(currentAudioSessionId, loudnessEnabled)
         applyEqEffects()
+        observeIdleState(player)
+    }
+
+    private fun observeIdleState(player: Player) {
+        lightSleep.observe(player.playbackState, player.isPlaying, player.playWhenReady)
     }
 
     private fun updateLightSleep(player: Player) {
-        if (player.playWhenReady && lightSleep.isSleeping) wakePlayer(player)
-        lightSleep.onPlaybackStateChanged(player.isPlaying || player.playbackState == Player.STATE_BUFFERING, player.playWhenReady)
+        if (player.playWhenReady && lightSleep.isSleeping && player.playbackState == Player.STATE_READY) wakePlayer(player)
+        observeIdleState(player)
     }
 
     private fun releaseLoudnessEnhancer() {

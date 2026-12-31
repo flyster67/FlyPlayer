@@ -60,6 +60,8 @@ import com.flyster67.flyplayer.data.PlaylistOfflineStats
 import com.flyster67.flyplayer.data.trackKey
 import com.flyster67.flyplayer.data.isDownloadable
 import com.flyster67.flyplayer.data.OnlineSource
+import com.flyster67.flyplayer.data.MAX_PLAYLIST_IMPORT_TRACKS
+import com.flyster67.flyplayer.data.appendImported
 import com.flyster67.flyplayer.data.SpotifyPort
 import com.flyster67.flyplayer.data.Track
 import com.flyster67.flyplayer.data.StatsStore
@@ -1793,7 +1795,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             val message = "Imported ${result.tracks.size} tracks" +
                 if (result.skippedCount > 0) " (${result.skippedCount} unavailable skipped)" else ""
             setStatus(message)
-            return message
+            return ""
         } finally {
             if (portCancel === cancel) portCancel = null
             if (playlistResolution === resolution) playlistResolution = null
@@ -1805,13 +1807,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val cancel = AtomicBoolean(false)
         portCancel = cancel
         val main = ContextCompat.getMainExecutor(getApplication())
-        val tracks = mutableListOf<Track>()
+        val tracks = linkedMapOf<String, Track>()
         val skipped = mutableListOf<String>()
         val total = urls.size
         try {
             withContext(Dispatchers.IO) {
-                urls.forEachIndexed { idx, url ->
-                    if (cancel.get()) return@forEachIndexed
+                for ((idx, url) in urls.withIndex()) {
+                    if (cancel.get() || tracks.size >= MAX_PLAYLIST_IMPORT_TRACKS) break
                     main.execute {
                         if (portCancel === cancel && !cancel.get()) {
                             portProgress = "Importing links: ${idx + 1} / $total..."
@@ -1829,7 +1831,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         if (found.isEmpty()) {
                             skipped += url
                         } else {
-                            tracks += found
+                            tracks.appendImported(found)
                         }
                     }.onFailure {
                         skipped += url
@@ -1845,7 +1847,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             setStatus("Link import cancelled")
             return ""
         }
-        val unique = tracks.distinctBy { it.id }
+        val unique = tracks.values.toList()
         if (unique.isEmpty()) {
             return "Could not import any of the $total links."
         }

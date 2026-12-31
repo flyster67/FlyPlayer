@@ -1,5 +1,7 @@
 package com.flyster67.flyplayer.playback
 
+import androidx.media3.common.Player
+
 const val AUTO_SLEEP_DELAY_MS = 60_000L
 
 data class SleepSnapshot(val mediaId: String?, val mediaIndex: Int, val positionMs: Long)
@@ -50,6 +52,12 @@ class LightSleepController(
             isSleeping = true
             onEnterSleep()
         })
+    }
+
+    internal fun observe(state: Int, playing: Boolean, playWhenReady: Boolean) {
+        // Media3 retains playWhenReady after end-of-queue and stop.
+        val ready = state == Player.STATE_READY || state == Player.STATE_BUFFERING
+        onPlaybackStateChanged(playing || state == Player.STATE_BUFFERING, ready && playWhenReady)
     }
 
     fun onPlaybackStateChanged(isPlayingOrBuffering: Boolean, playWhenReady: Boolean) {

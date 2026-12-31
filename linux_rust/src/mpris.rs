@@ -1025,7 +1025,7 @@ pub(crate) mod imp {
                 if message.reply_serial() == Some(serial) {
                     return if message.kind == RETURN { Ok(message) } else { Err(invalid()) };
                 }
-                if message.kind == CALL {
+                if message.kind == CALL || message.kind == SIGNAL {
                     if self.pending_calls.len() >= 256 { return Err(invalid()); }
                     self.pending_calls.push_back(message);
                 }
@@ -1238,6 +1238,7 @@ pub(crate) mod imp {
         call: &Message,
         snapshot: &mut MprisSnapshot,
         position: i64,
+        on_command: &impl Fn(MediaCommand),
     ) -> (MethodResult, Vec<(&'static str, Value)>) {
         let bad_args = (
             Err(("InvalidArgs", "Invalid property arguments")),
@@ -1269,10 +1270,10 @@ pub(crate) mod imp {
                 } else if interface == PLAYER && matches!(name.as_str(), "Volume" | "Rate") {
                     match (name.as_str(), value.as_ref()) {
                         ("Volume", Value::Double(value)) if value.is_finite() => {
-                            let next = volume(*value);
+                            let percent = (volume(*value) * 100.0).round() as u8;
+                            on_command(MediaCommand::SetVolume(percent));
+                            let next = f64::from(percent) / 100.0;
                             let changed = volume(snapshot.volume) != next;
-                            // The callback API has no volume command. Retain the
-                            // requested value until the application's next snapshot.
                             snapshot.volume = next;
                             return (
                                 Ok(Vec::new()),
@@ -1314,7 +1315,7 @@ pub(crate) mod imp {
         let member = call.text(3).unwrap_or("");
         if interface == PROPERTIES {
             let (result, changed) =
-                property_call(call, snapshot, bus.shared.position.load(Ordering::Relaxed));
+                property_call(call, snapshot, bus.shared.position.load(Ordering::Relaxed), on_command);
             bus.reply(call, result)?;
             return bus.changed(changed);
         }
@@ -2144,7 +2145,7 @@ pub(crate) mod imp {
 
         #[test]
         fn property_set_validates_types_errors_and_emits_volume_changes() {
-            let (mut handle, mut server, _) = mock_handle();
+            let (mut handle, mut server, commands) = mock_handle();
             mock_register(&mut server, false);
             send_call(
                 &mut server,
@@ -2174,6 +2175,8 @@ pub(crate) mod imp {
                 ],
             );
             read_reply(&mut server, 301, RETURN);
+            assert_eq!(commands.recv_timeout(TIMEOUT).unwrap(), MediaCommand::SetVolume(0));
+            assert_eq!(commands.recv_timeout(TIMEOUT).unwrap(), MediaCommand::SetVolume(100));
             assert_eq!(
                 dict_get(&read_changed(&mut server).body[1], "Volume"),
                 Some(&Value::Double(1.0))

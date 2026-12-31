@@ -40,6 +40,13 @@ import java.util.concurrent.CancellationException
 
 const val MAX_PLAYLIST_IMPORT_TRACKS = 500
 
+internal fun MutableMap<String, Track>.appendImported(page: List<Track>) {
+    for (track in page) {
+        if (size >= MAX_PLAYLIST_IMPORT_TRACKS) break
+        putIfAbsent(track.id, track)
+    }
+}
+
 data class PlaylistImportResult(val title: String, val tracks: List<Track>, val skippedCount: Int)
 
 data class InnertubePlaylistPage(
@@ -173,24 +180,24 @@ object Online {
         var token: String? = null
         var skipped = 0
         val seenTokens = mutableSetOf<String>()
-        val tracks = mutableListOf<Track>()
+        val tracks = linkedMapOf<String, Track>()
         repeat(10) {
             if (cancelled()) throw CancellationException("Playlist import cancelled")
-            val page = parseInnertubePlaylistPage(fetchPage(token), MAX_PLAYLIST_IMPORT_TRACKS - tracks.size)
+            val page = parseInnertubePlaylistPage(fetchPage(token))
             if (cancelled()) throw CancellationException("Playlist import cancelled")
             page.title?.let { title = it }
-            tracks += page.tracks
+            tracks.appendImported(page.tracks)
             skipped += page.skippedCount
             onProgress(tracks.size)
             val next = page.continuationToken
             if (tracks.size >= MAX_PLAYLIST_IMPORT_TRACKS || next == null || !seenTokens.add(next)) {
                 require(tracks.isNotEmpty()) { "YouTube playlist is empty, private or unavailable" }
-                return PlaylistImportResult(title, tracks, skipped)
+                return PlaylistImportResult(title, tracks.values.toList(), skipped)
             }
             token = next
         }
         require(tracks.isNotEmpty()) { "YouTube playlist is empty, private or unavailable" }
-        return PlaylistImportResult(title, tracks, skipped)
+        return PlaylistImportResult(title, tracks.values.toList(), skipped)
     }
 
     fun importYouTubePlaylist(
@@ -220,6 +227,10 @@ object Online {
         for (index in 0 until minOf(items.length(), MAX_PLAYLIST_IMPORT_TRACKS)) {
             val original = items.optJSONObject(index)
             val id = original?.optString("id")?.takeIf { it.matches(Regex("[0-9]+")) }
+            if (original != null && (!original.optBoolean("streamable", true) || original.optString("policy").equals("BLOCK", true))) {
+                skipped++
+                continue
+            }
             val stub = original != null && (original.isNull("title") || original.optString("title").isBlank() ||
                 original.isNull("permalink_url") || original.optString("permalink_url").isBlank())
             val item = if (stub && id != null) hydrated[id] else original
@@ -354,7 +365,6 @@ object Online {
 
     private const val CACHE_TTL_MS = 2L * 60 * 60 * 1000
     private const val CACHE_MAX_ENTRIES = 64
-    private const val MAX_PLAYLIST_TRACKS = 500
     private const val PLAYLIST_MAX_BYTES = 16 * 1024 * 1024
 
     init {
@@ -657,17 +667,18 @@ object Online {
             return track.title to listOf(track)
         }
         val info = PlaylistInfo.getInfo(service, url)
-        val tracks = info.relatedItems.toTracks(source).toMutableList()
+        val tracks = linkedMapOf<String, Track>().apply { appendImported(info.relatedItems.toTracks(source)) }
         var next = info.nextPage
-        while (next != null && tracks.size < MAX_PLAYLIST_TRACKS) {
+        val seenPages = mutableSetOf<Page>()
+        while (next != null && tracks.size < MAX_PLAYLIST_IMPORT_TRACKS && seenPages.add(next)) {
             val page = PlaylistInfo.getMoreItems(service, url, next)
-            tracks += page.items.toTracks(source)
+            tracks.appendImported(page.items.toTracks(source))
             next = page.nextPage
         }
         if (tracks.isEmpty()) {
             throw IOException("Playlist is empty or private")
         }
-        return info.name.ifBlank { "Imported Playlist" } to tracks.distinctBy { it.id }
+        return info.name.ifBlank { "Imported Playlist" } to tracks.values.toList()
     }
 
     // Only the owning generation may publish the result to the playback cache.

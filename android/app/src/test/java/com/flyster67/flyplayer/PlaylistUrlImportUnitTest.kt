@@ -120,7 +120,7 @@ class PlaylistUrlImportUnitTest {
         val progress = mutableListOf<Int>()
         val result = Online.collectInnertubePlaylist("PL123", onProgress = progress::add) { token ->
             calls += token
-            val start = if (token == null) 0 else 300
+            val start = if (token == null) 0 else 299 // overlapping continuation
             youtubePage(JSONArray().apply { repeat(300) { put(video("id${start + it}")) } }, "NEXT")
         }
         assertEquals(listOf(null, "NEXT"), calls)
@@ -196,6 +196,15 @@ class PlaylistUrlImportUnitTest {
         val partial = Online.parseSoundCloudSetJson(json, mapOf("3" to soundCloudTrack(3)))
         assertEquals(listOf("Song 2", "Song 3"), partial.tracks.map { it.title })
         assertEquals(1, partial.skippedCount)
+    }
+
+    @Test
+    fun hydrationCannotOverrideANonStreamableStub() {
+        val items = JSONArray().put(JSONObject().put("id", 8).put("streamable", false))
+        val page = Online.parseSoundCloudSetJson(soundCloudSet(items).toString(), mapOf("8" to soundCloudTrack(8)))
+        assertEquals(1, page.skippedCount)
+        assertTrue(page.tracks.isEmpty())
+        assertTrue(page.stubIds.isEmpty())
     }
 
     @Test

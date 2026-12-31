@@ -614,7 +614,7 @@ impl PrewarmManager {
         self.speculative_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.active_pid.lock() {
             if let Some(pid) = guard.take() {
-                kill_prewarm_pid(pid);
+                crate::download::kill_pid(pid);
             }
         }
     }
@@ -685,25 +685,6 @@ impl PrewarmManager {
                 crate::types::trim_allocator();
             });
     }
-}
-
-#[cfg(unix)]
-fn kill_prewarm_pid(pid: u32) {
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-    }
-}
-
-#[cfg(windows)]
-fn kill_prewarm_pid(pid: u32) {
-    let mut cmd = std::process::Command::new("taskkill");
-    crate::types::hide_window(&mut cmd);
-    let _ = cmd
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
 }
 
 #[cfg(test)]

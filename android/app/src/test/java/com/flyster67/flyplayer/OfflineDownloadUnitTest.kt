@@ -1,5 +1,7 @@
 package com.flyster67.flyplayer
 
+import androidx.media3.common.MediaItem
+import com.flyster67.flyplayer.playback.directItem
 import com.flyster67.flyplayer.data.OfflineDownloadManager
 import com.flyster67.flyplayer.data.OfflineDownloadState
 import com.flyster67.flyplayer.data.OfflineStore
@@ -8,6 +10,7 @@ import com.flyster67.flyplayer.data.ResolvedStream
 import com.flyster67.flyplayer.data.ResolutionJob
 import com.flyster67.flyplayer.data.Track
 import com.flyster67.flyplayer.data.offlineExtension
+import com.flyster67.flyplayer.data.completeAudioResponse
 import com.flyster67.flyplayer.data.stableTrackHash
 import com.flyster67.flyplayer.data.trackKey
 import kotlinx.coroutines.CompletableDeferred
@@ -162,7 +165,7 @@ class OfflineDownloadUnitTest {
         assertEquals(4L, entry.getLong("sizeBytes"))
         assertEquals("A", entry.getJSONArray("playlists").getString(0))
         assertFalse(File(store.offlineDir, "offline_index.json.tmp").exists())
-        for (invalid in listOf("{\"version\":1,\"entries\":", "not json", "{}")) {
+        for (invalid in listOf("{\"version\":1,\"entries\":", "not json", "{}", "{\"version\":2,\"entries\":{}}")) {
             index.writeText(invalid)
             val orphan = File(store.offlineDir, "${stableTrackHash(track.url)}.m4a").apply { writeText("orphan audio") }
             val part = File(store.offlineDir, "orphan.part").apply { writeText("unfinished") }
@@ -172,8 +175,11 @@ class OfflineDownloadUnitTest {
             assertNull(recovered.lookupLocalFile(track.url))
             assertFalse(part.exists())
             assertFalse(temp.exists())
-            assertFalse(orphan.exists())
+            assertTrue(orphan.exists())
+            assertTrue(runCatching { recovered.removePlaylist("A") }.isFailure)
+            assertEquals(invalid, index.readText())
             recovered.clearAll()
+            assertFalse(orphan.exists())
             assertEquals(0, JSONObject(index.readText()).getJSONObject("entries").length())
         }
     }
@@ -193,11 +199,40 @@ class OfflineDownloadUnitTest {
         assertTrue(stats.isPartiallyOffline)
         assertFalse(stats.isFullyOffline)
         assertTrue(store.playlistOfflineStats(playlist.copy(tracks = listOf(track))).isFullyOffline)
+        file.writeBytes(byteArrayOf(1))
+        assertNull(store.lookupLocalFile(track.url))
+        assertEquals(0L, store.totalCacheBytes())
+        assertNull(OfflineStore(store.offlineDir.parentFile!!).lookupLocalFile(track.url))
         file.writeBytes(byteArrayOf())
         assertNull(store.lookupLocalFile(track.url))
         file.delete()
         assertNull(store.lookupLocalFile(track.url))
         assertFalse(store.pin("B", track.url))
+    }
+
+    @Test
+    fun queuedSuccessorRechecksCacheAtPrepareAndAfterClear() {
+        val store = OfflineStore(temporary.newFolder())
+        val track = track("a").copy(url = "https://music.youtube.com/watch?v=test")
+        val queued = MediaItem.Builder().setUri(track.url).setMediaId(track.id).build()
+        assertNull(directItem(queued, store))
+        val file = install(store, "A", track)
+        val local = directItem(queued, store)!!
+        assertEquals(track.id, local.mediaId)
+        assertEquals(file.path, local.localConfiguration!!.uri.path)
+        store.clearAll()
+        assertNull(directItem(queued, store))
+        assertEquals(track.url, queued.localConfiguration!!.uri.toString())
+    }
+
+    @Test
+    fun partialAndNonAudioResponsesCannotBeInstalled() {
+        assertTrue(completeAudioResponse(200, null, "audio/mpeg"))
+        assertFalse(completeAudioResponse(206, "bytes 0-2/9", "audio/mpeg"))
+        assertFalse(completeAudioResponse(200, "bytes 0-2/9", "audio/mpeg"))
+        for (mime in listOf("text/html", "application/json", "application/dash+xml", "application/x-mpegURL")) {
+            assertFalse(completeAudioResponse(200, null, mime))
+        }
     }
 
     @Test

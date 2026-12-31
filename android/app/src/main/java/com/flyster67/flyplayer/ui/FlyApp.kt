@@ -86,7 +86,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import com.flyster67.flyplayer.playback.wheelVolume
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -1388,7 +1390,19 @@ private fun NowPlaying(vm: PlayerViewModel, art: ImageBitmap?, ambient: Color, o
                         vm.changeVolume(value)
                         volumeDrag = -1f
                     },
-                    modifier = Modifier.width(128.dp),
+                    modifier = Modifier.width(128.dp).pointerInput(vm) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.type != PointerEventType.Scroll) continue
+                                val change = event.changes.firstOrNull() ?: continue
+                                if (!change.isConsumed && change.scrollDelta.y != 0f) {
+                                    vm.changeVolume(wheelVolume(vm.volume, change.scrollDelta.y))
+                                    change.consume()
+                                }
+                            }
+                        }
+                    },
                     label = "Volume",
                 )
                 Text("${(displayVol * 100f).roundToInt()}%", color = theme.border, fontSize = 11.sp.scaled(theme.fontScale), fontFamily = theme.fontFamily)
@@ -1670,22 +1684,29 @@ private fun EqualizerModal(vm: PlayerViewModel, onClose: () -> Unit) {
                 vm.updateEq(config.copy(enabled = it))
             }
             SettingChoices("Preset", EqPreset.entries, EqPreset.entries.find { it.label == config.preset }, { it?.label ?: "Custom" }) { preset ->
-                if (preset != null) vm.updateEq(config.copy(preset = preset.label, bands = preset.bands))
+                if (preset != null) vm.updateEq(config.select(preset))
             }
             listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz").forEachIndexed { index, label ->
                 Text("$label: ${String.format(Locale.US, "%+.1f", config.bands[index])} dB", color = theme.border, fontFamily = theme.fontFamily)
                 val update: (Float) -> Unit = { fraction ->
                     val latest = vm.uiSettings.toEqConfig()
-                    val bands = latest.bands.toMutableList().apply { set(index, fraction * 24f - 12f) }
-                    vm.updateEq(latest.copy(preset = "Custom", bands = bands))
+                    vm.updateEq(latest.adjustBand(index, fraction))
                 }
                 HairlineSlider((config.bands[index] + 12f) / 24f, update, update, Modifier.fillMaxWidth(), "$label gain (-12 to +12 dB)")
             }
             SettingChoices("Bass Boost", listOf(true, false), config.bassBoostEnabled, { if (it) "On" else "Off" }) {
-                vm.updateEq(config.copy(bassBoostEnabled = it))
+                vm.updateEq(config.copy(enabled = config.enabled || it, bassBoostEnabled = it))
             }
             Text("Bass Boost: ${config.bassBoostAmount}%", color = theme.border, fontFamily = theme.fontFamily)
-            val updateBass: (Float) -> Unit = { vm.updateEq(vm.uiSettings.toEqConfig().copy(bassBoostAmount = (it * 100f).roundToInt())) }
+            val updateBass: (Float) -> Unit = { fraction ->
+                val latest = vm.uiSettings.toEqConfig()
+                val amount = (fraction * 100f).roundToInt()
+                vm.updateEq(latest.copy(
+                    enabled = latest.enabled || amount > 0,
+                    bassBoostEnabled = latest.bassBoostEnabled || amount > 0,
+                    bassBoostAmount = amount,
+                ))
+            }
             HairlineSlider(config.bassBoostAmount / 100f, updateBass, updateBass, Modifier.fillMaxWidth(), "Bass Boost (0 to 100%)")
             Text("Pre-amp: ${String.format(Locale.US, "%.1f", config.preampHeadroomDb())} dB", color = theme.accent, fontFamily = theme.fontFamily)
         }

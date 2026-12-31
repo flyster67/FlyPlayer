@@ -4,7 +4,7 @@ pub enum TrayCommand {
     PlayPause,
     Next,
     Quit,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     HostLost,
 }
 
@@ -190,6 +190,8 @@ mod imp {
         if !watcher_present(&bus.call_bus("NameHasOwner", &[text(WATCHER)])?) {
             return Ok(());
         }
+        bus.call_bus("AddMatch", &[text("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'")])?;
+        bus.call_bus("AddMatch", &[text("type='signal',sender='org.kde.StatusNotifierWatcher',path='/StatusNotifierWatcher'")])?;
         let host = bus.call(
             WATCHER,
             "/StatusNotifierWatcher",
@@ -207,7 +209,6 @@ mod imp {
             return Ok(());
         }
         let pixmap = pixmap()?;
-        bus.call_bus("AddMatch", &[text("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'")])?;
         let registration = bus.send(
             1,
             &[
@@ -243,10 +244,7 @@ mod imp {
                         on_cmd,
                     );
                     bus.reply(&message, result)?;
-                } else if message.text(2) == Some("org.freedesktop.DBus")
-                    && message.text(3) == Some("NameOwnerChanged")
-                    && matches!(message.body.as_slice(), [Value::String(name), _, Value::String(owner)] if name == WATCHER && owner.is_empty())
-                {
+                } else if host_lost(&message) {
                     return Ok(());
                 }
                 continue;
@@ -266,6 +264,21 @@ mod imp {
                     )?;
                 }
             }
+        }
+    }
+
+    fn host_lost(message: &Message) -> bool {
+        if message.kind != 4 { return false; }
+        match (message.text(2), message.text(3), message.body.as_slice()) {
+            (Some("org.freedesktop.DBus"), Some("NameOwnerChanged"),
+             [Value::String(name), Value::String(old), Value::String(new)]) =>
+                name == WATCHER && !old.is_empty() && old != new,
+            (Some(WATCHER), Some("StatusNotifierHostUnregistered"), _) => true,
+            (Some(PROPS), Some("PropertiesChanged"), [Value::String(name), Value::Array(_, props), ..])
+                if name == WATCHER => props.iter().any(|entry| matches!(entry, Value::Struct(pair)
+                    if matches!(pair.as_slice(), [Value::String(key), Value::Variant(value)]
+                        if key == "IsStatusNotifierHostRegistered" && **value == Value::Bool(false)))),
+            _ => false,
         }
     }
 
@@ -450,6 +463,30 @@ mod imp {
                     )])
                 }
                 (
+                    "GetProperty", [Value::I32(id), Value::String(name)],
+                ) if (0..=4).contains(id) => {
+                    let Value::Array(_, props) = item_properties(*id, visible, playing, &[text(name)]) else { unreachable!() };
+                    match props.into_iter().next() {
+                        Some(Value::Struct(mut pair)) => Ok(vec![pair.remove(1)]),
+                        _ => Err(("UnknownProperty", "Unknown menu property")),
+                    }
+                }
+                ("EventGroup", [Value::Array(sig, events)]) if sig == "(isvu)" => {
+                    let mut errors = Vec::new();
+                    for entry in events {
+                        if let Value::Struct(fields) = entry {
+                            if let [Value::I32(id), Value::String(name), Value::Variant(_), Value::U32(_)] = fields.as_slice() {
+                                if !event(*id, name, on_cmd) { errors.push(Value::I32(*id)); }
+                            }
+                        }
+                    }
+                    Ok(vec![Value::Array("i".into(), errors)])
+                }
+                ("AboutToShowGroup", [Value::Array(sig, ids)]) if sig == "i" => {
+                    let errors = ids.iter().filter(|id| !matches!(id, Value::I32(0..=4))).cloned().collect();
+                    Ok(vec![Value::Array("i".into(), vec![]), Value::Array("i".into(), errors)])
+                }
+                (
                     "Event",
                     [Value::I32(id), Value::String(name), Value::Variant(_), Value::U32(_)],
                 ) => {
@@ -560,6 +597,11 @@ mod imp {
             let (mut worker, mut server) = mock_worker();
             let owner = read_message(&mut server);
             reply(&mut server, &owner, &[Value::Bool(true)]);
+            for _ in 0..2 {
+                let subscription = read_message(&mut server);
+                assert_eq!(subscription.text(3), Some("AddMatch"));
+                reply(&mut server, &subscription, &[]);
+            }
             let host = read_message(&mut server);
             assert_eq!(host.text(3), Some("Get"));
             reply(
@@ -578,6 +620,11 @@ mod imp {
             let (mut worker, mut server) = mock_worker();
             let owner = read_message(&mut server);
             reply(&mut server, &owner, &[Value::Bool(true)]);
+            for _ in 0..2 {
+                let subscription = read_message(&mut server);
+                assert_eq!(subscription.text(3), Some("AddMatch"));
+                reply(&mut server, &subscription, &[]);
+            }
             let host = read_message(&mut server);
             reply(
                 &mut server,
@@ -594,9 +641,6 @@ mod imp {
                 ))
             );
             reply(&mut server, &name, &[Value::U32(1)]);
-            let subscription = read_message(&mut server);
-            assert_eq!(subscription.text(3), Some("AddMatch"));
-            reply(&mut server, &subscription, &[]);
             let register = read_message(&mut server);
             assert_eq!(register.text(3), Some("RegisterStatusNotifierItem"));
             assert!(!worker.available());
@@ -637,6 +681,11 @@ mod imp {
             }));
             let owner = read_message(&mut server);
             reply(&mut server, &owner, &[Value::Bool(true)]);
+            for _ in 0..2 {
+                let subscription = read_message(&mut server);
+                assert_eq!(subscription.text(3), Some("AddMatch"));
+                reply(&mut server, &subscription, &[]);
+            }
             let host = read_message(&mut server);
             reply(
                 &mut server,
@@ -645,8 +694,6 @@ mod imp {
             );
             let name = read_message(&mut server);
             reply(&mut server, &name, &[Value::U32(1)]);
-            let subscription = read_message(&mut server);
-            reply(&mut server, &subscription, &[]);
             let registration = read_message(&mut server);
             reply(&mut server, &registration, &[]);
             server
@@ -675,6 +722,35 @@ mod imp {
             assert!(!worker.available());
             assert!(worker.finished());
             worker.shutdown();
+        }
+
+        #[test]
+        fn host_replacement_and_last_host_loss() {
+            let signal = |interface, member, body: &[Value]| {
+                let mut msg = call("/StatusNotifierWatcher", interface, member, body);
+                msg.kind = 4;
+                host_lost(&msg)
+            };
+            assert!(signal("org.freedesktop.DBus", "NameOwnerChanged", &[text(WATCHER), text(":1.4"), text(":1.5")]));
+            assert!(signal(WATCHER, "StatusNotifierHostUnregistered", &[]));
+            for present in [true, false] {
+                assert_eq!(signal(PROPS, "PropertiesChanged", &[text(WATCHER),
+                    dictionary(vec![("IsStatusNotifierHostRegistered", Value::Bool(present))]),
+                    Value::Array("s".into(), vec![])]), !present);
+            }
+        }
+
+        #[test]
+        fn grouped_menu_calls_deliver_clicks_and_report_invalid_ids() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cb: Callback = Box::new(move |cmd| tx.send(cmd).unwrap());
+            let run = |method, args: &[Value]| dispatch(&call("/MenuBar", MENU, method, args), &pixmap().unwrap(), true, false, 1, &cb).unwrap();
+            let invalid = Value::Array("i".into(), vec![Value::I32(99)]);
+            let events = [2, 99].map(|id| Value::Struct(vec![Value::I32(id), text("clicked"), Value::Variant(Box::new(Value::I32(0))), Value::U32(0)]));
+            assert_eq!(run("EventGroup", &[Value::Array("(isvu)".into(), events.to_vec())]), vec![invalid.clone()]);
+            assert_eq!(rx.try_recv().unwrap(), TrayCommand::PlayPause);
+            assert_eq!(run("AboutToShowGroup", std::slice::from_ref(&invalid))[1], invalid);
+            assert_eq!(run("GetProperty", &[Value::I32(2), text("label")]), vec![Value::Variant(Box::new(text("Play")))]);
         }
 
         #[test]
@@ -1166,10 +1242,10 @@ mod imp {
         }
         let context = &*pointer;
         if message == context.taskbar_created && message != 0 {
-            context
-                .state
-                .available
-                .store(Shell_NotifyIconW(0, &context.icon) != 0, Ordering::Release);
+            let added = Shell_NotifyIconW(0, &context.icon) != 0;
+            if context.state.available.swap(added, Ordering::AcqRel) && !added {
+                (context.on_cmd)(TrayCommand::HostLost);
+            }
             return 0;
         }
         match message {

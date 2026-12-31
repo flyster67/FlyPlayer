@@ -242,7 +242,7 @@ fn save_current_session(state: &AppState) {
 fn radio_intent_unchanged(
     audio: &AudioEngine, generation: u64, expected: u64, deadline: Option<std::time::Instant>,
 ) -> bool {
-    generation == expected && !audio.paused && !audio.is_playing && !audio.autoplay_on_load
+    generation == expected && !audio.is_light_sleeping() && !audio.paused && !audio.is_playing && !audio.autoplay_on_load
         && deadline.is_none_or(|end| std::time::Instant::now() < end)
 }
 
@@ -1085,9 +1085,20 @@ fn set_status(ui: &AppWindow, msg: &str, is_error: bool) {
     ui.set_status_is_error(is_error);
 }
 
+fn set_user_volume(state: &mut AppState, percent: i32) {
+    if state.sleep_fade_active {
+        state.sleep_pre_fade_vol = Some(percent.clamp(0, 100));
+    } else {
+        state.audio.set_volume(percent);
+    }
+    state.volume_dirty = true;
+}
+
 fn flush_dirty_volume(state: &mut AppState) {
     if state.volume_dirty {
-        let _ = config::save_volume(config::mpv_to_volume(state.audio.volume));
+        let volume = state.sleep_pre_fade_vol.unwrap_or(state.audio.volume);
+        let _ = config::save_volume(config::mpv_to_volume(volume));
+        sync_external_media_state(state);
         state.volume_dirty = false;
     }
 }
@@ -1150,7 +1161,7 @@ fn sync_external_media_state(state: &AppState) {
         track_id_seed,
         duration_us: (state.audio.duration.max(0.0) * 1_000_000.0).round() as i64,
         position_us: (state.audio.position.max(0.0) * 1_000_000.0).round() as i64,
-        volume: (state.audio.volume as f64 / 100.0).clamp(0.0, 1.0),
+        volume: (state.sleep_pre_fade_vol.unwrap_or(state.audio.volume) as f64 / 100.0).clamp(0.0, 1.0),
         can_go_next: !state.queue.is_empty() || !state.up_next.is_empty(),
         can_go_previous: !state.queue.is_empty(),
         can_play: state.current_track.is_some() || !state.queue.is_empty(),
@@ -1186,6 +1197,12 @@ fn handle_media_command(state: &mut AppState, ui: &AppWindow, cmd: remote::Media
     }
     match cmd {
         remote::MediaCommand::Activate => {}
+        #[cfg(target_os = "linux")]
+        remote::MediaCommand::SetVolume(percent) => {
+            ui.set_volume(percent.into());
+            set_user_volume(state, percent.into());
+            flush_dirty_volume(state);
+        }
         remote::MediaCommand::Toggle => {
             if state.current_track.is_none() && !state.queue.is_empty() {
                 let queue_len = state.queue.len();
@@ -1434,7 +1451,7 @@ fn refresh_playlist_cards(state: &mut AppState, ui: &AppWindow, query: &str) {
         card.offline_status = if card.offline_downloading {
             format!("Downloading {}/{}...", progress.completed, progress.total).into()
         } else if card.offline_cached {
-            format!("Offline {}/{}", stats.cached, stats.downloadable).into()
+            format!("Offline {}/{}", stats.pinned, stats.downloadable).into()
         } else {
             "".into()
         };
@@ -2460,6 +2477,7 @@ fn play_track(state: &mut AppState, ui: &AppWindow, track: Track, idx: Option<us
         cached_stream,
         (track.duration > 0).then_some(track.duration as f64),
     );
+    state.audio.remember_offline_source(&state.offline, &track.url);
     state.audio.allow_alternate(&track);
     ui.set_is_playing(state.audio.is_playing);
 
@@ -2593,6 +2611,8 @@ fn reconcile_auto_sleep(rc: &Rc<RefCell<AppState>>) {
             }
             save_current_session(&state);
             if state.audio.enter_light_sleep() {
+                state.prewarm.cancel();
+                state.radio_gen = state.radio_gen.wrapping_add(1);
                 let keep = state
                     .current_track
                     .as_ref()
@@ -2630,7 +2650,10 @@ fn edit_eq(ui: &AppWindow, edit: impl FnOnce(&mut AppConfig)) {
                 state.config = config;
                 sync_eq_ui(ui, &state.config);
             }
-            Err(error) => persistence_error(ui, &format!("Cannot save equalizer: {error}")),
+            Err(error) => {
+                sync_eq_ui(ui, &state.config);
+                persistence_error(ui, &format!("Cannot save equalizer: {error}"));
+            }
         }
     });
 }
@@ -3162,7 +3185,7 @@ fn set_tray_enabled(state: &mut AppState, ui: &AppWindow, enabled: bool) {
                         handle_media_command(&mut state, &ui, remote::MediaCommand::Next)
                     }
                     tray::TrayCommand::Quit => perform_graceful_shutdown(&mut state, &ui),
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(windows, target_os = "linux"))]
                     tray::TrayCommand::HostLost => {
                         if state.window_hidden { show_from_tray(&mut state, &ui); }
                     }
@@ -3202,11 +3225,10 @@ fn hide_to_tray(state: &mut AppState, ui: &AppWindow) {
     close_artist_view(state, ui);
     clear_share_qr(ui);
     clear_stats_modal(state, ui);
-    clear_settings_fonts(state, ui);
+    // Keep an open Settings draft and its preview paired until Save or Cancel.
     state.suggestion_gen.fetch_add(1, Ordering::SeqCst);
     state.suggestion_model.set_vec(Vec::new());
     ui.set_show_search_suggestions(false);
-    ui.set_show_settings_modal(false);
     ui.set_show_share_modal(false);
     ui.set_show_eq_modal(false);
     ui.set_show_jam_modal(false);
@@ -3910,6 +3932,7 @@ fn main() {
         let mut state = state.borrow_mut();
         let enabled = state.config.minimize_to_tray;
         set_tray_enabled(&mut state, &ui, enabled);
+        sync_external_media_state(&state);
     }
     reconcile_auto_sleep(&state);
 
@@ -4850,8 +4873,11 @@ fn main() {
                         if s.offline_download.progress().active_playlist_id == pl_id {
                             s.offline_download.cancel();
                         }
-                        if let Err(error) = s.offline.prune_playlist_track(&pl_id, offline::track_key(&target)) {
-                            set_status(&ui, &format!("Offline cache: {error}"), true);
+                        let key = offline::track_key(&target);
+                        if !s.storage.playlists()[pi].tracks.iter().any(|track| offline::track_key(track) == key) {
+                            if let Err(error) = s.offline.prune_playlist_track(&pl_id, key) {
+                                set_status(&ui, &format!("Offline cache: {error}"), true);
+                            }
                         }
                         if s.playing_playlist_id.as_ref() == Some(&pl_id) {
                             if let Some(idx) = s.queue.iter().position(|t| t.identity_eq(&target)) {
@@ -5128,11 +5154,7 @@ fn main() {
             let vol_i = vol.round() as i32;
             with_global_state(|rc| {
                 let mut s = rc.borrow_mut();
-                if s.sleep_fade_active {
-                    s.sleep_pre_fade_vol = Some(vol_i.clamp(0, 100));
-                }
-                s.audio.set_volume(vol_i);
-                s.volume_dirty = true;
+                set_user_volume(&mut s, vol_i);
             });
             vtimer.restart();
         });
@@ -6416,7 +6438,7 @@ fn main() {
                             match result.and_then(|mut input| {
                                 input.write_all(b"APPLY\n").map_err(|err| err.to_string())
                             }) {
-                                Ok(()) => ui.invoke_close_window(),
+                                Ok(()) => with_global_state(|rc| perform_graceful_shutdown(&mut rc.borrow_mut(), &ui)),
                                 Err(err) => {
                                     ui.set_updater_checking(false);
                                     ui.set_updater_status_text(err.into());
@@ -6796,6 +6818,7 @@ fn main() {
             if let Some(ui) = weak.upgrade() {
                 edit_eq(&ui, |config| {
                     let preset = eq::EqPreset::from_name(&name);
+                    config.eq_enabled = true;
                     config.eq_preset = preset.name().into();
                     config.eq_bands = preset.bands();
                 });
@@ -6807,6 +6830,7 @@ fn main() {
                 edit_eq(&ui, |config| {
                     if let Some(value) = config.eq_bands.get_mut(band as usize) {
                         *value = eq::clamp_db(gain);
+                        config.eq_enabled = true;
                         config.eq_preset = eq::EqPreset::Custom.name().into();
                     }
                 });
@@ -6815,14 +6839,21 @@ fn main() {
         let weak = ui.as_weak();
         ui.on_eq_toggle_bass_boost(move |enabled| {
             if let Some(ui) = weak.upgrade() {
-                edit_eq(&ui, |config| config.eq_bass_boost = enabled);
+                edit_eq(&ui, |config| {
+                    config.eq_bass_boost = enabled;
+                    config.eq_enabled |= enabled;
+                });
             }
         });
         let weak = ui.as_weak();
         ui.on_eq_bass_boost_changed(move |amount| {
             if let Some(ui) = weak.upgrade() {
                 edit_eq(&ui, |config| {
-                    config.eq_bass_boost_amount = amount.round() as i32
+                    config.eq_bass_boost_amount = amount.round() as i32;
+                    if config.eq_bass_boost_amount > 0 {
+                        config.eq_enabled = true;
+                        config.eq_bass_boost = true;
+                    }
                 });
             }
         });
@@ -7412,6 +7443,9 @@ mod tests {
     fn pending_radio_cannot_restart_after_idle_sleep_expiry_or_new_play() {
         let mut audio = AudioEngine::new(|| {}).unwrap();
         assert!(radio_intent_unchanged(&audio, 1, 1, None));
+        assert!(audio.enter_light_sleep());
+        assert!(!radio_intent_unchanged(&audio, 1, 1, None));
+        audio.wake_from_light_sleep(false, None);
         assert!(!radio_intent_unchanged(&audio, 1, 1, Some(std::time::Instant::now())));
         assert!(!radio_intent_unchanged(&audio, 2, 1, None));
         audio.autoplay_on_load = true;

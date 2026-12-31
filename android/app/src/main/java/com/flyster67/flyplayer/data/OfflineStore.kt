@@ -39,6 +39,7 @@ class OfflineStore(appFilesDir: File) {
     internal val downloadMutex = Mutex()
     private val indexFile = File(offlineDir, "offline_index.json")
     private data class Entry(val hash: String, val fileName: String, val ext: String, val sizeBytes: Long, val playlists: Set<String>)
+    private var indexTrusted = true
     @Volatile private var snapshot: Map<String, Entry>? = null
     private val entries: Map<String, Entry> get() = snapshot ?: load()
     @Volatile var isAvailable: Boolean = try {
@@ -63,6 +64,7 @@ class OfflineStore(appFilesDir: File) {
             isAvailable = false
             emptyMap()
         } catch (_: Exception) {
+            indexTrusted = false
             emptyMap()
         }
         if (isAvailable) {
@@ -70,7 +72,7 @@ class OfflineStore(appFilesDir: File) {
                 val referenced = loaded.values.mapTo(HashSet()) { it.fileName }
                 val files = offlineDir.listFiles() ?: throw IOException("Cannot read offline directory")
                 files.filter { it != activePart && it.isFile && (it.name.endsWith(".tmp") || it.name.endsWith(".part") ||
-                    (it.extension.lowercase() in OFFLINE_EXTENSIONS && it.name !in referenced)) }
+                    (indexTrusted && it.extension.lowercase() in OFFLINE_EXTENSIONS && it.name !in referenced)) }
                     .forEach { if (!it.delete()) throw IOException("Cannot delete ${it.name}") }
             } catch (_: Exception) {
                 isAvailable = false
@@ -104,15 +106,16 @@ class OfflineStore(appFilesDir: File) {
         if (!isAvailable) return null
         val entry = current[uriOrKey] ?: current[uriOrKey.trim()] ?: return null
         return try {
-            File(offlineDir, entry.fileName).takeIf { it.isFile && it.length() > 0L }
+            File(offlineDir, entry.fileName).takeIf { it.isFile && entry.sizeBytes > 0 && it.length() == entry.sizeBytes }
         } catch (_: SecurityException) {
             null
         }
     }
 
-    internal fun requireAvailable() {
+    internal fun requireAvailable(clearing: Boolean = false) {
         entries
         if (!isAvailable) throw IOException("Offline storage is unavailable")
+        if (!indexTrusted && !clearing) throw IOException("Unreadable offline index. Restore it or clear the offline cache first.")
     }
 
     @Synchronized
@@ -154,7 +157,7 @@ class OfflineStore(appFilesDir: File) {
 
     @Synchronized
     fun clearAll() {
-        commit(emptyMap())
+        commit(emptyMap(), clearing = true)
         offlineDir.listFiles()?.filter { it != indexFile }?.forEach {
             if (it.isFile && !it.delete()) throw IOException("Cannot delete ${it.name}")
         }
@@ -175,8 +178,8 @@ class OfflineStore(appFilesDir: File) {
         })
     }
 
-    private fun commit(next: Map<String, Entry>) {
-        requireAvailable()
+    private fun commit(next: Map<String, Entry>, clearing: Boolean = false) {
+        requireAvailable(clearing)
         val items = JSONObject()
         next.forEach { (key, entry) ->
             items.put(key, JSONObject().put("hash", entry.hash).put("fileName", entry.fileName)
@@ -192,6 +195,7 @@ class OfflineStore(appFilesDir: File) {
         } finally {
             temp.delete()
         }
+        indexTrusted = true
         snapshot = next
         mutableRevision.value++
     }

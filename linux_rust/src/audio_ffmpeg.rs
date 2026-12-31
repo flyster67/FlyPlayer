@@ -166,6 +166,14 @@ pub fn resolve_ffprobe_bin() -> PathBuf {
     resolve_bin("ffprobe")
 }
 
+fn seek_timestamp(seconds: f64) -> String {
+    if (seconds * 1000.0).fract() == 0.0 {
+        format!("{seconds:.3}")
+    } else {
+        format!("{seconds:.6}")
+    }
+}
+
 #[allow(dead_code)]
 pub fn build_ffmpeg_args(input: &str, start_sec: f64) -> Vec<String> {
     build_ffmpeg_args_with_headers(input, start_sec, None)
@@ -225,7 +233,7 @@ pub fn build_ffmpeg_args_with_headers(
         }
     }
     if start_sec > 0.0 {
-        args.extend(["-ss".into(), format!("{start_sec:.3}")]);
+        args.extend(["-ss".into(), seek_timestamp(start_sec)]);
     }
     if let Some(fmt) = container_fmt {
         args.extend(["-f".into(), fmt.into()]);
@@ -303,7 +311,7 @@ pub fn build_piped_ffmpeg_args_with_loudness(start_sec: f64, loudness_norm: bool
     .map(String::from)
     .collect();
     if start_sec > 0.0 {
-        args.extend(["-ss".into(), format!("{start_sec:.3}")]);
+        args.extend(["-ss".into(), seek_timestamp(start_sec)]);
     }
     append_pcm_output(&mut args, loudness_norm);
     args
@@ -862,6 +870,7 @@ impl FfmpegPcmStream {
         let bin = resolve_bin("yt-dlp");
         let mut command = Command::new(&bin);
         hide_window(&mut command);
+        crate::download::own_process_group(&mut command);
         let child = command
             // Some fragment downloaders ignore -P when the output is stdout.
             .current_dir(&fragments.0)
@@ -1126,6 +1135,7 @@ mod tests {
         for stop_explicitly in [true, false] {
             let mut command = Command::new("cat");
             hide_window(&mut command);
+            crate::download::own_process_group(&mut command);
             let child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1173,6 +1183,7 @@ mod tests {
                 active_pid.lock().unwrap().unwrap(),
                 aux_pid.lock().unwrap().unwrap(),
             ];
+            assert_eq!(unsafe { libc::getpgid(pids[1] as _) }, pids[1] as i32);
             if stop_explicitly {
                 stream.stop();
             }
@@ -1401,7 +1412,7 @@ mod tests {
                 "-headers",
                 "Referer: https://example.test/watch\r\n",
                 "-ss",
-                "12.346",
+                "12.345670",
                 "-f",
                 "matroska",
             ]
@@ -1587,6 +1598,13 @@ mod tests {
     }
 
     #[test]
+    fn seeks_preserve_submillisecond_positions() {
+        for args in [build_ffmpeg_args("test.ogg", 0.000125), build_piped_ffmpeg_args(0.000125)] {
+            assert!(args.windows(2).any(|pair| pair == ["-ss", "0.000125"]));
+        }
+    }
+
+    #[test]
     fn piped_ffmpeg_args_seek_after_pipe_input() {
         assert_eq!(
             build_piped_ffmpeg_args(12.34567),
@@ -1598,7 +1616,7 @@ mod tests {
                 "-i",
                 "pipe:0",
                 "-ss",
-                "12.346",
+                "12.345670",
                 "-vn",
                 "-sn",
                 "-dn",
@@ -1620,11 +1638,11 @@ mod tests {
     }
 
     #[test]
-    fn seek_is_formatted_to_milliseconds_before_input() {
+    fn seek_is_formatted_to_microseconds_before_input() {
         for input in ["song.wav", "http://cdn.test/song"] {
             let args = build_ffmpeg_args(input, 12.34567);
             let seek = args.iter().position(|arg| arg == "-ss").unwrap();
-            assert_eq!(&args[seek..seek + 4], ["-ss", "12.346", "-i", input]);
+            assert_eq!(&args[seek..seek + 4], ["-ss", "12.345670", "-i", input]);
         }
         for start in [0.0, -0.0, -1.0, f64::NAN] {
             assert!(!build_ffmpeg_args("song.wav", start)

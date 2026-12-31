@@ -306,6 +306,28 @@ component FluidSlider inherits FluidSliderBase {
     center-out: Theme.slider-center-out;
 }
 
+component EqToggle inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    spacing: 8px;
+    alignment: start;
+    CheckBox {
+        accessible-label: root.label;
+        checked <=> root.checked;
+        toggled => { root.toggled(self.checked); }
+    }
+    Text {
+        text: root.label;
+        color: #FFFFFF;
+        vertical-alignment: center;
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.toggled(!root.checked); }
+        }
+    }
+}
+
 component TrackRow inherits Rectangle {
     in property <TrackItem> track;
     in property <bool> is-playing-row: false;
@@ -891,10 +913,10 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-auto-sleep: true;
     in-out property <bool> show-eq-modal: false;
     in property <bool> eq-active: false;
-    in property <bool> eq-enabled: false;
+    in-out property <bool> eq-enabled: false;
     in property <string> eq-preset: "Flat";
     in property <[float]> eq-bands: [0, 0, 0, 0, 0];
-    in property <bool> eq-bass-boost: false;
+    in-out property <bool> eq-bass-boost: false;
     in property <float> eq-bass-amount: 0;
     in property <float> eq-preamp: 0;
     callback open-eq-modal();
@@ -1236,6 +1258,10 @@ export component AppWindow inherits Window {
             if ((event.text == "s" || event.text == "S")
                 && !root.shortcuts-blocked) {
                 root.toggle-shuffle();
+                return accept;
+            }
+            if ((event.text == "e" || event.text == "E") && !root.shortcuts-blocked && !root.mini-mode) {
+                root.open-eq-modal();
                 return accept;
             }
             if ((event.text == "q" || event.text == "Q") && !root.shortcuts-blocked && !root.mini-mode) {
@@ -3658,10 +3684,10 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         padding: 16px; spacing: 10px;
                         Text { text: "Equalizer"; color: #FFFFFF; font-size: 16px; font-weight: 700; }
-                        CheckBox {
-                            text: "Enabled";
-                            checked: root.eq-enabled;
-                            toggled => { root.eq-toggle-enabled(self.checked); }
+                        EqToggle {
+                            label: "Enabled";
+                            checked <=> root.eq-enabled;
+                            toggled(enabled) => { root.eq-toggle-enabled(enabled); }
                         }
                         HorizontalLayout {
                             spacing: 4px;
@@ -3679,28 +3705,28 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1;
                                 maximum: 24;
                                 value: root.eq-bands[index] + 12;
+                                controlled: true;
                                 center-out: false;
                                 wheel-step: 0.5;
                                 moved(value) => { root.eq-band-changed(index, value - 12); }
-                                released(value) => { root.eq-band-changed(index, value - 12); }
                             }
                             Text { width: 48px; text: Math.round(root.eq-bands[index] * 10) / 10 + " dB"; color: #FFFFFF; horizontal-alignment: right; vertical-alignment: center; }
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            CheckBox {
-                                text: "Bass Boost";
-                                checked: root.eq-bass-boost;
-                                toggled => { root.eq-toggle-bass-boost(self.checked); }
+                            EqToggle {
+                                label: "Bass Boost";
+                                checked <=> root.eq-bass-boost;
+                                toggled(enabled) => { root.eq-toggle-bass-boost(enabled); }
                             }
                             FluidSlider {
                                 horizontal-stretch: 1;
                                 maximum: 100;
                                 value: root.eq-bass-amount;
+                                controlled: true;
                                 center-out: false;
                                 wheel-step: 1;
                                 moved(value) => { root.eq-bass-boost-changed(value); }
-                                released(value) => { root.eq-bass-boost-changed(value); }
                             }
                             Text { width: 34px; text: Math.round(root.eq-bass-amount) + "%"; color: #FFFFFF; vertical-alignment: center; }
                         }

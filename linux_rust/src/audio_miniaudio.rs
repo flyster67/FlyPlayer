@@ -382,8 +382,83 @@ mod tests {
         }
     }
 
+    static CALLBACK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn callback_eq_shelf_rms_and_live_update() {
+        extern "C" {
+            fn fp_ma_test_eq(decoder: *mut c_void, samples: *mut f32, frames: u32) -> i32;
+        }
+        let _guard = CALLBACK_TEST.lock().unwrap();
+        let mut backend = AudioEngine::headless();
+        backend.set_volume(1.0);
+        backend.release_device();
+        let frames = SAMPLE_RATE as usize;
+        let mix: Vec<f32> = (0..frames)
+            .flat_map(|frame| {
+                let phase = std::f64::consts::TAU * frame as f64 / frames as f64;
+                let low = 0.2 * (60.0 * phase).sin() as f32;
+                let high = 0.2 * (14000.0 * phase).sin() as f32;
+                [low + high, low - high]
+            })
+            .collect();
+        // IEEE-float stereo WAV with the same samples as the PCM ring.
+        let path = std::env::temp_dir().join(format!("fp-eq-{}.wav", std::process::id()));
+        let mut wav = b"RIFF....WAVEfmt \x10\0\0\0\x03\0\x02\0".to_vec();
+        let size = (mix.len() * 4) as u32;
+        wav[4..8].copy_from_slice(&(36 + size).to_le_bytes());
+        wav.extend(SAMPLE_RATE.to_le_bytes());
+        wav.extend((SAMPLE_RATE * 8).to_le_bytes());
+        wav.extend(b"\x08\0\x20\0data");
+        wav.extend(size.to_le_bytes());
+        wav.extend(mix.iter().flat_map(|sample| sample.to_le_bytes()));
+        std::fs::write(&path, wav).unwrap();
+        let render = || {
+            let decoder = Decoder::open(path.to_str().unwrap()).unwrap();
+            let mut native = vec![0.0; mix.len()];
+            let mut output = mix.clone();
+            unsafe {
+                assert_eq!(fp_ma_test_eq(decoder.0, native.as_mut_ptr(), frames as u32), 0);
+                assert_eq!(fp_ma_test_eq(ptr::null_mut(), output.as_mut_ptr(), frames as u32), 0);
+            }
+            // Include the very first frame after the discontinuity.
+            assert_eq!(native.iter().zip(&output).position(|(a, b)| a != b), None);
+            output
+        };
+        let tone_rms = |samples: &[f32], polarity: f64| {
+            let power: f64 = samples[frames..]
+                .chunks_exact(2)
+                .map(|pair| ((pair[0] as f64 + polarity * pair[1] as f64) * 0.5).powi(2))
+                .sum();
+            (power / (frames / 2) as f64).sqrt()
+        };
+        assert_eq!(render(), mix);
+        for boost in [12.0, -12.0] {
+            let config = crate::eq::EqConfig {
+                enabled: true,
+                bands: [boost, 0.0, 0.0, 0.0, -boost],
+                ..Default::default()
+            };
+            backend.set_eq(&config);
+            let output = render();
+            let gain_db =
+                |polarity| 20.0 * (tone_rms(&output, polarity) / tone_rms(&mix, polarity)).log10();
+            let low = gain_db(1.0);
+            let high = gain_db(-1.0);
+            let preamp_db = f64::from(config.preamp_db());
+            let shift = low - high;
+            println!("60 Hz {low:.3} dB, 14 kHz {high:.3} dB, ratio shift {shift:.3} dB");
+            assert!((shift - f64::from(boost)).abs() < 0.1, "{shift} dB");
+            assert!(((low + high) / 2.0 - preamp_db).abs() < 0.1);
+        }
+        backend.set_eq(&crate::eq::EqConfig::default());
+        assert_eq!(render(), mix);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn measured_callback_transition_has_zero_silent_frames() {
+        let _guard = CALLBACK_TEST.lock().unwrap();
         extern "C" {
             fn fp_ma_test_render(
                 output: *mut f32,

@@ -18,6 +18,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import kotlin.math.log10
 import kotlin.math.sqrt
+import androidx.media3.common.Player
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor
+import com.flyster67.flyplayer.playback.VolumeRamp
+import com.flyster67.flyplayer.playback.wheelVolume
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
@@ -48,6 +55,54 @@ class V170Part1UnitTest {
             }
         }
         fun pause() = controller.onPlaybackStateChanged(false, false)
+    }
+
+    @Test fun pcmRampIsTwelveMillisecondsAcrossBuffersAndBothChannels() {
+        for (rate in listOf(48000, 44100)) {
+            val ramp = VolumeRamp()
+            ramp.configure(AudioProcessor.AudioFormat(rate, 2, C.ENCODING_PCM_16BIT))
+            ramp.flush()
+            ramp.target = 0f
+            val frames = Math.round(rate * 0.012f)
+            var frame = 0
+            for (count in listOf(100, frames - 99)) {
+                val buffer = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder())
+                repeat(count) { buffer.putShort(30000).putShort(-30000) }
+                buffer.flip()
+                ramp.queueInput(buffer)
+                val out = ramp.output
+                repeat(count) {
+                    val expected = (30000.0 * (1.0 - (++frame).toDouble() / frames)).coerceAtLeast(0.0)
+                    assertEquals(expected, out.short.toDouble(), 1.0)
+                    assertEquals(-expected, out.short.toDouble(), 1.0)
+                }
+                assertFalse(out.hasRemaining())
+            }
+        }
+    }
+
+    @Test fun wheelStepsAndEqEditsEnableDisabledControls() {
+        assertEquals(0.51f, wheelVolume(0.5f, -5f), 0f)
+        assertEquals(0.49f, wheelVolume(0.5f, 0.1f), 0f)
+        assertEquals(1f, wheelVolume(1f, -1f), 0f)
+        assertEquals(0f, wheelVolume(0f, 1f), 0f)
+        assertEquals(0.42f, wheelVolume(0.42f, 0f), 0f)
+        assertTrue(EqConfig().select(EqPreset.Rock).isActive())
+        assertTrue(EqConfig().adjustBand(3, 1f).isActive())
+    }
+
+    @Test fun noOpSeekRearmsAndTerminalPlayIntentDoesNotBlockSleep() {
+        for (state in listOf(Player.STATE_IDLE, Player.STATE_ENDED, Player.STATE_READY)) {
+            val h = IdleHarness()
+            h.pause()
+            val stale = h.task!!
+            h.controller.onUserActionWake()
+            h.controller.observe(state, false, state != Player.STATE_READY)
+            stale.run()
+            assertFalse(h.controller.isSleeping)
+            h.advance(AUTO_SLEEP_DELAY_MS)
+            assertTrue(h.controller.isSleeping)
+        }
     }
 
     @Test fun perceptualCurveHasUniformHalfDbSteps() {

@@ -440,6 +440,7 @@ fn same_local_path(left: &str, right: &str) -> bool {
 
 pub struct AudioEngine {
     light_sleeping: bool,
+    offline_source: Option<(crate::offline::OfflineStore, String)>,
     sleep_resume_url: String,
     sleep_resume_position: f64,
     sleep_resume_duration: f64,
@@ -494,6 +495,7 @@ impl AudioEngine {
         let (event_tx, event_rx) = mpsc::channel();
         Ok(Self {
             light_sleeping: false,
+            offline_source: None,
             sleep_resume_url: String::new(),
             sleep_resume_position: 0.0,
             sleep_resume_duration: 0.0,
@@ -635,6 +637,21 @@ impl AudioEngine {
         !self.paused && self.autoplay_on_load && self.loader.is_some()
     }
 
+    pub fn remember_offline_source(&mut self, store: &crate::offline::OfflineStore, url: &str) {
+        if !self.current_url.is_empty() && audio_ffmpeg::is_http_url(url) {
+            self.offline_source = Some((store.clone(), url.to_owned()));
+        }
+    }
+
+    pub(crate) fn wake_url(&self) -> String {
+        if let Some((store, url)) = &self.offline_source {
+            return store.lookup_local_path(url)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| url.clone());
+        }
+        self.sleep_resume_url.clone()
+    }
+
     pub fn enter_light_sleep(&mut self) -> bool {
         if self.light_sleeping || self.is_playing || self.autoplay_on_load || self.is_buffering() {
             return false;
@@ -660,7 +677,13 @@ impl AudioEngine {
             return false;
         }
         self.light_sleeping = false;
-        self.current_url = self.sleep_resume_url.clone();
+        let url = self.wake_url();
+        if url != self.current_url {
+            self.resolved_stream.lock().unwrap().take();
+            self.alternate_url = None;
+            self.use_pipe_fallback.store(false, Ordering::Release);
+        }
+        self.current_url = url;
         self.position = self.sleep_resume_position;
         self.duration = self.sleep_resume_duration;
         if self.current_url.is_empty() {
@@ -680,6 +703,8 @@ impl AudioEngine {
         self.autoplay_on_load = resume_play;
         if let Err(error) = self.initialize_backend() {
             self.light_sleeping = true;
+            self.paused = true;
+            self.sleep_resume_position = target;
             self.autoplay_on_load = false;
             self.load_events()
                 .send(EngineEvent::Update(AudioUpdate::Error(error)));
@@ -1576,13 +1601,14 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
-        self.light_sleeping = false;
-        self.sleep_resume_url.clear();
         self.activity_generation = self.activity_generation.wrapping_add(1);
         self.reset_track(false);
     }
 
     fn reset_track(&mut self, continuing: bool) {
+        self.light_sleeping = false;
+        self.sleep_resume_url.clear();
+        self.offline_source = None;
         self.network_retries = 0;
         self.cancel_pending();
         self.cancel_gapless();
@@ -1860,6 +1886,11 @@ impl AudioEngine {
                     self.container_fmt_retried = false;
                     self.reload_pcm(self.pcm_seek_offset, LoadTier::Fast);
                 }
+                EngineEvent::Update(AudioUpdate::Error(error)) if self.light_sleeping => {
+                    // A failed device initialization must leave Play retryable at the saved cursor.
+                    updates.push(AudioUpdate::PlayState(false));
+                    updates.push(AudioUpdate::Error(error));
+                }
                 EngineEvent::PipeRetry(error)
                 | EngineEvent::StreamError(error)
                 | EngineEvent::Update(AudioUpdate::Error(error)) => {
@@ -2045,6 +2076,8 @@ pub(crate) mod tests {
         assert_eq!(engine.repeat_mode, RepeatMode::All);
         assert!(!engine.enter_light_sleep());
         if has_audio_device {
+            engine.seek_absolute(27.0 / 48000.0);
+            assert_eq!(engine.backend.as_ref().unwrap().lock().unwrap().position(), 27.0 / 48000.0);
             engine.seek_absolute(0.007);
             assert!(!engine.is_light_sleeping());
             assert!(engine.file_loaded);
@@ -2063,6 +2096,22 @@ pub(crate) mod tests {
         assert!(engine.current_url.is_empty());
         drop(engine);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn failed_device_wake_retains_snapshot_until_current_file_is_removed() {
+        let mut engine = AudioEngine::new(|| {}).unwrap();
+        engine.current_url = "/tmp/paused.wav".into();
+        engine.position = 3.125;
+        engine.paused = true;
+        assert!(engine.enter_light_sleep());
+        engine.load_events().send(EngineEvent::Update(AudioUpdate::Error("device unavailable".into())));
+        assert!(matches!(engine.drain_events().last(), Some(AudioUpdate::Error(_))));
+        assert_eq!(engine.position, 3.125);
+        assert!(engine.is_light_sleeping());
+        engine.begin_local_mutation("/tmp/paused.wav").unwrap()().unwrap();
+        assert!(!engine.wake_from_light_sleep(true, None));
+        assert!(engine.current_url.is_empty());
     }
 
     #[test]

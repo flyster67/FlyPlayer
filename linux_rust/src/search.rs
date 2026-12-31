@@ -279,6 +279,7 @@ pub fn parse_soundcloud_set_json(bytes: &[u8]) -> Result<Value, String> {
     let mut set: Value =
         serde_json::from_slice(bytes).map_err(|_| "Invalid SoundCloud set response".to_string())?;
     if set.get("kind").and_then(Value::as_str) != Some("playlist")
+        || set.get("sharing").and_then(Value::as_str) == Some("private")
         || set.get("title").and_then(import_text).is_none()
         || !set.get("tracks").is_some_and(Value::is_array)
     {
@@ -316,9 +317,15 @@ pub fn hydrate_soundcloud_set(
     };
     for batch in items.chunks_mut(50) {
         check_playlist_cancel(cancel)?;
+        let blocked = |item: &Value| {
+            item.get("policy").and_then(Value::as_str) == Some("BLOCK")
+                || item.get("streamable").and_then(Value::as_bool) == Some(false)
+                || item.get("sharing").and_then(Value::as_str) == Some("private")
+        };
         let needs_hydration = |item: &Value| {
-            item.get("title").and_then(import_text).is_none()
-                || item.get("permalink_url").and_then(import_text).is_none()
+            !blocked(item) && item.get("id").and_then(Value::as_u64).is_some()
+                && (item.get("title").and_then(import_text).is_none()
+                    || item.get("permalink_url").and_then(import_text).is_none())
         };
         let ids: Vec<_> = batch
             .iter()
@@ -347,9 +354,7 @@ pub fn hydrate_soundcloud_set(
         }
         for item in batch.iter() {
             check_playlist_cancel(cancel)?;
-            if item.get("policy").and_then(Value::as_str) == Some("BLOCK")
-                || item.get("streamable").and_then(Value::as_bool) == Some(false)
-            {
+            if blocked(item) {
                 result.skipped_count += 1;
                 continue;
             }
@@ -427,8 +432,9 @@ fn resolve_soundcloud_set_link_with(
         check_playlist_cancel(cancel)?;
         let (host, _) =
             crate::playlist_share::import_url_parts(&current).ok_or("Invalid SoundCloud URL")?;
+        let host = host.to_ascii_lowercase();
         if matches!(
-            host,
+            host.as_str(),
             "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
         ) {
             return if crate::playlist_share::is_soundcloud_set_url(&current)
@@ -443,7 +449,9 @@ fn resolve_soundcloud_set_link_with(
             return Err("Unsafe SoundCloud redirect host".into());
         }
         let location = redirect(&current)?;
-        current = if location.starts_with('/') && !location.starts_with("//") {
+        current = if location.starts_with("//") {
+            format!("https:{location}")
+        } else if location.starts_with('/') {
             format!("https://{host}{location}")
         } else {
             location.to_string()
@@ -4260,6 +4268,7 @@ fn resolve_playlist_command(
             let status = child
                 .wait()
                 .map_err(|e| format!("Failed to wait for yt-dlp: {e}"))?;
+            finished.store(true, Ordering::Release);
             let stderr_bytes = stderr_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
@@ -4276,11 +4285,10 @@ fn resolve_playlist_command(
                 tracks,
             ))
         })();
-        if result.is_err() {
+        if !finished.swap(true, Ordering::AcqRel) {
             crate::download::kill_pid(pid);
             let _ = child.wait();
         }
-        finished.store(true, Ordering::Release);
         result
     });
     crate::types::trim_allocator();
@@ -4503,6 +4511,28 @@ mod tests {
         serde_json::json!({"kind": "track", "id": id, "title": format!("Track {id}"),
             "permalink_url": format!("https://soundcloud.com/user/track-{id}"), "streamable": true,
             "duration": 123000, "user": {"username": "Artist"}})
+    }
+
+    #[test]
+    fn soundcloud_redirect_preserves_path_and_rechecks_destination() {
+        let cancel = AtomicBool::new(false);
+        for host in ["SoundCloud.Com", "example.test"] {
+            let result = resolve_soundcloud_set_link_with("https://On.SoundCloud.com/AbC", &cancel,
+                |_| Ok(format!("//{host}/user/sets/MyMix")));
+            if host == "example.test" { assert!(result.is_err()); }
+            else { assert_eq!(result.unwrap(), "https://SoundCloud.Com/user/sets/MyMix"); }
+        }
+    }
+
+    #[test]
+    fn private_sets_and_blocked_stubs_never_enter_hydration() {
+        let mut set = serde_json::json!({"kind":"playlist", "title":"Set", "sharing":"private",
+            "tracks":[{"id":1,"streamable":false}, {"id":2,"policy":"BLOCK"}, soundcloud_set_track(3)]});
+        assert!(parse_soundcloud_set_json(&serde_json::to_vec(&set).unwrap()).is_err());
+        set["sharing"] = "public".into();
+        let result = hydrate_soundcloud_set(set, &AtomicBool::new(false), |_| panic!("blocked stub"), None).unwrap();
+        assert_eq!(result.tracks.len(), 1);
+        assert_eq!(result.skipped_count, 2);
     }
 
     #[test]

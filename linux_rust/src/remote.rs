@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaCommand {
     Activate,
+    #[cfg(target_os = "linux")]
+    SetVolume(u8),
     Toggle,
     Play,
     Pause,
@@ -247,7 +249,7 @@ mod imp {
 
     pub fn socket_path() -> PathBuf {
         let config = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty());
-        let default = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"));
+        let default = std::env::home_dir().map(|home| home.join(".config"));
         let suffix = profile_suffix(config.as_deref().map(Path::new), default.as_deref());
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             return PathBuf::from(runtime).join(format!("flyplayer{suffix}.sock"));
@@ -258,10 +260,11 @@ mod imp {
 
     fn profile_suffix(config: Option<&Path>, default: Option<&Path>) -> String {
         use std::os::unix::ffi::OsStrExt;
-        match config.filter(|config| Some(*config) != default) {
+        match config.filter(|config| config.is_absolute() && Some(*config) != default) {
             None => String::new(),
             Some(config) => {
-                let hash = config
+                let normalized: PathBuf = config.components().collect();
+                let hash = normalized
                     .as_os_str()
                     .as_bytes()
                     .iter()
@@ -307,6 +310,8 @@ mod imp {
         assert_eq!(profile_suffix(Some(default), Some(default)), "");
         let first = profile_suffix(Some(Path::new("/tmp/profile-a")), Some(default));
         assert_eq!(first.len(), 17);
+        assert_eq!(profile_suffix(Some(Path::new("relative")), Some(default)), "");
+        assert_eq!(first, profile_suffix(Some(Path::new("/tmp/./profile-a/")), None));
         assert_eq!(
             first,
             profile_suffix(Some(Path::new("/tmp/profile-a")), Some(default))
@@ -335,6 +340,7 @@ mod imp {
             RemoteRequest::JoinJam(code) | RemoteRequest::Command(MediaCommand::JoinJam(code)) => {
                 return format!("join-jam {code}");
             }
+            RemoteRequest::Command(MediaCommand::SetVolume(value)) => return format!("volume {value}"),
             RemoteRequest::Command(MediaCommand::Activate) => "show",
             RemoteRequest::Command(MediaCommand::Toggle) => "toggle",
             RemoteRequest::Command(MediaCommand::Play) => "play",
@@ -597,6 +603,13 @@ mod imp {
         }
         let cmd = cmd.trim_end();
         let reply = match cmd {
+            value if value.starts_with("volume ") => match value[7..].parse::<u8>() {
+                Ok(percent @ 0..=100) => {
+                    on_command(MediaCommand::SetVolume(percent));
+                    "ok\n".to_string()
+                }
+                _ => "err: invalid volume\n".to_string(),
+            },
             "join-jam" => "err: invalid jam code\n".to_string(),
             "status" => {
                 let json = status
@@ -654,6 +667,7 @@ pub mod activation {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    type Handle = *mut std::ffi::c_void;
     const HWND_MESSAGE: isize = -3;
     const WM_COPYDATA: u32 = 0x004a;
     const SMTO_ABORTIFHUNG: u32 = 2;
@@ -679,12 +693,12 @@ pub mod activation {
             y: i32,
             width: i32,
             height: i32,
-            parent: isize,
-            menu: isize,
-            instance: isize,
-            param: isize,
-        ) -> isize;
-        fn DestroyWindow(hwnd: isize) -> i32;
+            parent: Handle,
+            menu: Handle,
+            instance: Handle,
+            param: Handle,
+        ) -> Handle;
+        fn DestroyWindow(hwnd: Handle) -> i32;
         fn FindWindowExW(
             parent: isize,
             after: isize,
@@ -833,11 +847,11 @@ pub mod activation {
                     0,
                     0,
                     0,
-                    HWND_MESSAGE,
-                    0,
-                    0,
-                    0,
-                )
+                    HWND_MESSAGE as Handle,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) as isize
             };
             if self.hwnd == 0 || unsafe { SetWindowSubclass(self.hwnd, receive, 1, 0) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -870,7 +884,7 @@ pub mod activation {
         fn drop(&mut self) {
             if self.hwnd != 0 {
                 unsafe {
-                    DestroyWindow(self.hwnd);
+                    DestroyWindow(self.hwnd as Handle);
                 }
             }
         }
@@ -1065,6 +1079,7 @@ mod tests {
         let result = Command::new(std::env::current_exe().unwrap())
             .arg("unix_socket_join_jam_roundtrip")
             .env("FLYPLAYER_TEST_JAM_CLIENT", "1")
+            .env_remove("XDG_CONFIG_HOME")
             .env("XDG_RUNTIME_DIR", &dir)
             .status()
             .unwrap();

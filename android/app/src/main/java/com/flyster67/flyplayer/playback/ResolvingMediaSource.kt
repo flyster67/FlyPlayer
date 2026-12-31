@@ -1,6 +1,9 @@
 package com.flyster67.flyplayer.playback
 
+import android.net.Uri
 import androidx.media3.common.MediaItem
+import com.flyster67.flyplayer.data.OfflineRegistry
+import com.flyster67.flyplayer.data.OfflineStore
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
@@ -18,6 +21,14 @@ import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+
+// Decide at lazy preparation, including re-prepare after Light Sleep.
+internal fun directItem(item: MediaItem, store: OfflineStore?): MediaItem? {
+    val uri = item.localConfiguration?.uri ?: return item
+    val file = store?.lookupLocalFile(uri.toString())
+    if (file != null) return item.buildUpon().setUri(Uri.fromFile(file)).setMimeType(null).build()
+    return item.takeUnless { Online.needsResolving(uri) }
+}
 
 internal class StreamTag(val attempt: PlaybackAttempt)
 
@@ -82,6 +93,7 @@ private val resolvers = ThreadPoolExecutor(
 @UnstableApi
 internal class ResolvingMediaSource(
     item: MediaItem,
+    private val directSources: MediaSource.Factory,
     private val factory: (ResolvedStream) -> MediaSource.Factory,
 ) : CompositeMediaSource<Unit>() {
     private val attempt = PlaybackAttempt()
@@ -98,6 +110,12 @@ internal class ResolvingMediaSource(
     override fun prepareSourceInternal(mediaTransferListener: TransferListener?) {
         super.prepareSourceInternal(mediaTransferListener)
         val gen = ++generation
+        directItem(mediaItem, OfflineRegistry.store)?.let { direct ->
+            val source = directSources.createMediaSource(direct.buildUpon().setTag(null).build())
+            child = source
+            prepareChildSource(Unit, source)
+            return
+        }
         val handler = Util.createHandlerForCurrentLooper()
         val request = ResolutionJob().also { job = it }
         val (rejected, fallbackOnly) = attempt.options()

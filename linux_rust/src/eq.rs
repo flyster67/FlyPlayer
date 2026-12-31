@@ -197,9 +197,10 @@ fn cascade_magnitude(coeffs: &[BiquadCoeffs; 5], frequency: f64, sample_rate: f6
 }
 
 fn cascade_preamp_db(coeffs: &[BiquadCoeffs; 5], sample_rate: f64) -> f32 {
-    let upper = 20000.0_f64.min(sample_rate * 0.5);
+    let upper = sample_rate * 0.5;
     let peak = (0..4096)
-        .map(|index| 20.0 * (upper / 20.0).powf(index as f64 / 4095.0))
+        .map(|index| upper.powf(index as f64 / 4095.0))
+        .chain([0.0, upper])
         .chain(EQ_BAND_FREQS_HZ)
         .map(|frequency| cascade_magnitude(coeffs, frequency, sample_rate))
         .fold(1.0_f64, f64::max);
@@ -241,6 +242,15 @@ mod tests {
                 .map(|frequency| cascade_magnitude(&coeffs, frequency, rate) * f64::from(preamp))
                 .fold(0.0_f64, f64::max);
             assert!(20.0 * peak.log10() <= 0.05, "rate={rate}, peak={peak}");
+        }
+    }
+    #[test]
+    fn shelves_cover_dc_and_nyquist() {
+        for (band, frequency) in [(0, 0.0), (4, 24000.0)] {
+            let mut config = EqConfig { enabled: true, ..Default::default() };
+            config.bands[band] = 12.0;
+            let (coeffs, gain) = compute_eq_biquads(&config, 48000.0).unwrap();
+            assert!(cascade_magnitude(&coeffs, frequency, 48000.0) * f64::from(gain) <= 1.0);
         }
     }
     #[test]

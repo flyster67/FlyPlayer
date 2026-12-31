@@ -90,6 +90,13 @@ pub struct PlaylistOfflineStats {
     pub is_partially_offline: bool,
 }
 
+impl OfflineEntry {
+    fn complete(&self, dir: &Path) -> bool {
+        self.size_bytes > 0 && fs::metadata(dir.join(&self.file_name))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == self.size_bytes)
+    }
+}
+
 fn valid_file(path: &Path) -> bool {
     fs::metadata(path)
         .map(|meta| meta.is_file() && meta.len() > 0)
@@ -133,7 +140,7 @@ impl OfflineStore {
         if self.index.get().is_none()
             && !self
                 .index_present
-                .get_or_init(|| self.dir.join("offline_index.json").exists())
+                .get_or_init(|| self.dir.is_dir())
         {
             return None;
         }
@@ -142,17 +149,19 @@ impl OfflineStore {
 
     fn load_index(&self) -> Index {
         let dir = &self.dir;
-        let mut index: Index = fs::read(dir.join("offline_index.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .filter(|index: &Index| index.version == 1)
-            .unwrap_or_default();
+        let loaded = match fs::read(dir.join("offline_index.json")) {
+            Ok(bytes) => serde_json::from_slice::<Index>(&bytes).ok().filter(|i| i.version == 1),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Index::default()),
+            Err(_) => None,
+        };
+        // An unreadable or newer index cannot establish that audio is unreferenced.
+        let trusted = loaded.is_some();
+        let mut index = loaded.unwrap_or(Index { version: 0, entries: HashMap::new() });
         index.entries.retain(|key, entry| {
             entry.hash == stable_hash(key)
                 && safe_ext(&entry.ext).is_some()
                 && entry.file_name == format!("{}.{}", entry.hash, entry.ext)
                 && !entry.playlists.is_empty()
-                && valid_file(&dir.join(&entry.file_name))
         });
         let referenced: BTreeSet<_> = index
             .entries
@@ -165,14 +174,16 @@ impl OfflineStore {
                 if matches!(
                     path.extension().and_then(|ext| ext.to_str()),
                     Some("tmp" | "part")
-                ) || (path
+                ) || (trusted && path
                     .extension()
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| safe_ext(&ext.to_ascii_lowercase()).is_some())
                     && !referenced.contains(file.file_name().to_string_lossy().as_ref()))
                 {
                     if path.is_dir() {
-                        let _ = fs::remove_dir_all(path);
+                        if file.file_name().to_string_lossy().ends_with(".ytdlp.part") {
+                            let _ = fs::remove_dir_all(path);
+                        }
                     } else {
                         let _ = fs::remove_file(path);
                     }
@@ -183,6 +194,9 @@ impl OfflineStore {
     }
 
     fn persist(&self, index: &Index) -> io::Result<()> {
+        if index.version != 1 {
+            return Err(io::Error::other("Unreadable offline index. Restore it or clear the offline cache first."));
+        }
         fs::create_dir_all(&self.dir)?;
         let temp = self.dir.join(format!(
             "offline_index.{}.{}.tmp",
@@ -211,8 +225,8 @@ impl OfflineStore {
             .read_index()?
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let path = self.dir.join(&index.entries.get(key.trim())?.file_name);
-        valid_file(&path).then_some(path)
+        let entry = index.entries.get(key.trim())?;
+        entry.complete(&self.dir).then(|| self.dir.join(&entry.file_name))
     }
 
     fn pin_existing(&self, playlist_id: &str, key: &str) -> io::Result<bool> {
@@ -220,10 +234,13 @@ impl OfflineStore {
             .index()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if index.version != 1 {
+            return Err(io::Error::other("Unreadable offline index. Restore it or clear the offline cache first."));
+        }
         let Some(entry) = index.entries.get(key) else {
             return Ok(false);
         };
-        if !valid_file(&self.dir.join(&entry.file_name)) {
+        if !entry.complete(&self.dir) {
             return Ok(false);
         }
         let mut next = index.clone();
@@ -359,7 +376,7 @@ impl OfflineStore {
             .unwrap_or_else(|error| error.into_inner())
             .entries
             .values()
-            .filter(|entry| valid_file(&self.dir.join(&entry.file_name)))
+            .filter(|entry| entry.complete(&self.dir))
             .fold(0u64, |total, entry| total.saturating_add(entry.size_bytes))
     }
 
@@ -372,7 +389,7 @@ impl OfflineStore {
             .unwrap_or_else(|error| error.into_inner())
             .entries
             .values()
-            .filter(|entry| valid_file(&self.dir.join(&entry.file_name)))
+            .filter(|entry| entry.complete(&self.dir))
             .count()
     }
 
@@ -399,8 +416,8 @@ impl OfflineStore {
                 }
             }
         }
-        stats.is_fully_offline = stats.downloadable > 0 && stats.cached == stats.downloadable;
-        stats.is_partially_offline = stats.cached > 0 && !stats.is_fully_offline;
+        stats.is_fully_offline = stats.downloadable > 0 && stats.pinned == stats.downloadable;
+        stats.is_partially_offline = stats.pinned > 0 && !stats.is_fully_offline;
         stats
     }
 }
@@ -674,6 +691,9 @@ fn stream_http(
         return Err("Download cancelled".into());
     }
     let response = request.call().map_err(|error| error.to_string())?;
+    if response.status() != 200 || response.header("Content-Range").is_some() {
+        return Err("Incomplete audio response".into());
+    }
     let content_type = response
         .header("Content-Type")
         .unwrap_or("")
@@ -681,6 +701,7 @@ fn stream_http(
     if content_type.contains("mpegurl")
         || content_type.contains("dash+xml")
         || content_type.contains("text/")
+        || content_type.contains("json")
     {
         return Err("Not a direct audio stream".into());
     }
@@ -720,16 +741,9 @@ fn fetch_track(
     generation: &AtomicU64,
     expected: u64,
 ) -> Result<String, String> {
-    let resolved = search::try_resolve_fast_only(track_key(track), Some((generation, expected)))
-        .map(Ok)
-        .unwrap_or_else(|| {
-            search::resolve_stream_with_generation(
-                0,
-                track_key(track),
-                active_pid,
-                Some((generation, expected)),
-            )
-        });
+    let resolved = search::resolve_stream_with_generation(
+        0, track_key(track), active_pid, Some((generation, expected)),
+    );
     if let Ok(stream) = resolved {
         if let Ok(ext) = stream_http(&stream, part, cancel) {
             return Ok(ext);
@@ -926,15 +940,13 @@ mod tests {
         assert_eq!(store.cached_track_count(), 0);
         assert_eq!(store.total_cache_bytes(), 0);
         assert!(store.lookup_local_path("missing").is_none());
-        assert!(store.index.get().is_none());
-        assert!(dir.0.join("orphan.mp3").exists());
-        store.index();
+        assert!(store.index.get().is_some());
         assert!(!dir.0.join("orphan.mp3").exists());
         assert!(!dir.0.join("stale.part").exists());
     }
 
     #[test]
-    fn reconciliation_preserves_committed_audio_and_removes_orphans_on_corruption() {
+    fn reconciliation_only_removes_orphans_with_a_trusted_index() {
         let dir = TestDir::new();
         let store = dir.store();
         let value = track("one");
@@ -947,7 +959,9 @@ mod tests {
         assert!(!orphan.exists());
         fs::write(dir.0.join("offline_index.json"), b"{").unwrap();
         assert_eq!(dir.store().cached_track_count(), 0);
-        assert!(!committed.exists());
+        assert!(committed.exists());
+        assert!(dir.store().remove_playlist("A").is_err());
+        assert_eq!(fs::read(dir.0.join("offline_index.json")).unwrap(), b"{");
         assert!(dir.0.join("notes.txt").exists());
     }
 
@@ -960,6 +974,7 @@ mod tests {
         let other = playlist("B", vec![value.clone()]);
         assert_eq!(store.playlist_stats(&other).cached, 1);
         assert_eq!(store.playlist_stats(&other).pinned, 0);
+        assert!(!store.playlist_stats(&other).is_fully_offline);
         assert_eq!(
             store
                 .playlist_stats(&playlist("A", vec![value.clone()]))
@@ -1143,6 +1158,10 @@ mod tests {
             store.lookup_local_path(track_key(&value)),
             Some(path.clone())
         );
+        fs::write(&path, b"a").unwrap();
+        assert_eq!(dir.store().cached_track_count(), 0);
+        assert!(!store.pin_existing("B", track_key(&value)).unwrap());
+        assert_eq!(store.total_cache_bytes(), 0);
         fs::write(&path, b"").unwrap();
         assert!(store.lookup_local_path(track_key(&value)).is_none());
         fs::remove_file(&path).unwrap();
@@ -1225,6 +1244,41 @@ mod tests {
         assert_eq!(manager.progress().failed, 0);
         assert_eq!(store.total_cache_bytes(), 65536);
         assert_eq!(store.cached_track_count(), 1);
+    }
+
+    #[test]
+    fn partial_http_response_cannot_be_published_as_complete_audio() {
+        let dir = TestDir::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/audio.mp3", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/9\r\nContent-Length: 3\r\n\r\nabc").unwrap();
+        });
+        let part = dir.0.join("audio.part");
+        let stream = ResolvedStream { url, ..Default::default() };
+        assert!(stream_http(&stream, &part, &AtomicBool::new(false)).is_err());
+        assert!(!part.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sleeping_track_rechecks_download_and_clear_at_wake() {
+        let dir = TestDir::new();
+        let mut store = dir.store();
+        let value = track("wake");
+        let mut engine = crate::audio_engine::AudioEngine::new(|| {}).unwrap();
+        engine.current_url = value.url.clone();
+        engine.remember_offline_source(&store, &value.url);
+        engine.position = 42.125;
+        assert!(engine.enter_light_sleep());
+        let path = install(&store, "A", &value);
+        assert_eq!(engine.wake_url(), path.to_string_lossy());
+        store.clear_all().unwrap();
+        assert_eq!(engine.wake_url(), value.url);
+        assert_eq!(engine.position, 42.125);
     }
 
     #[test]

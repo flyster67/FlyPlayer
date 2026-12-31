@@ -135,6 +135,11 @@ static void* fp_eof_userdata;
 
 static void fp_clear_progress(void)
 {
+    /* Reset both channels' filter delays on discontinuities, keeping
+       them across pause/resume and gapless adoption. */
+    ma_atomic_spinlock_lock(&fp_eq_lock);
+    if (fp_eq) memset(fp_eq->heap, 0, sizeof(fp_eq->heap));
+    ma_atomic_spinlock_unlock(&fp_eq_lock);
     ma_atomic_bool32_set(&fp_ready, MA_FALSE);
     ma_atomic_bool32_set(&fp_draining, MA_FALSE);
     ma_atomic_bool32_set(&fp_transition, MA_FALSE);
@@ -619,7 +624,7 @@ int32_t fp_ma_seek_seconds(double seconds)
     if (seconds < 0.0) {
         seconds = 0.0;
     }
-    frame = (ma_uint64)(seconds * FP_MA_SAMPLE_RATE);
+    frame = (ma_uint64)(seconds * FP_MA_SAMPLE_RATE + 0.5);
     ma_atomic_spinlock_lock(&fp_control_lock);
     if (fp_initialized && ma_atomic_int32_get(&fp_mode) == FP_MA_MODE_FILE) {
         ma_mutex_lock(&fp_decoder_mutex);
@@ -779,6 +784,31 @@ int32_t fp_ma_test_volume_ramp(float start_gain, float target_gain, float* outpu
     fp_ma_uninit();
     ma_atomic_float_set(&fp_volume, 1.0f);
     fp_ramp_start = fp_current_gain = fp_ramp_target = 1.0f;
+    return 0;
+}
+
+int32_t fp_ma_test_eq(ma_decoder* decoder, float* samples, uint32_t frames)
+{
+    if (decoder != NULL) {
+        if (fp_initialized || !samples || ma_mutex_init(&fp_decoder_mutex) != MA_SUCCESS) return -1;
+        fp_clear_progress();
+        fp_decoder = decoder; /* Borrow for one callback. */
+        ma_atomic_int32_set(&fp_mode, FP_MA_MODE_FILE);
+        ma_atomic_bool32_set(&fp_playing, MA_TRUE);
+        fp_data_callback(NULL, samples, NULL, frames);
+        ma_atomic_bool32_set(&fp_playing, MA_FALSE);
+        ma_atomic_int32_set(&fp_mode, FP_MA_MODE_NONE);
+        fp_decoder = NULL;
+        ma_mutex_uninit(&fp_decoder_mutex);
+        return 0;
+    }
+    if (fp_initialized || !samples || frames > FP_MA_RING_FRAMES || !fp_ensure_ring_locked()) return -1;
+    fp_clear_progress();
+    ma_atomic_int32_set(&fp_mode, FP_MA_MODE_PCM);
+    if (fp_ma_pcm_push(samples, frames * FP_MA_CHANNELS) != frames * FP_MA_CHANNELS) return -1;
+    ma_atomic_bool32_set(&fp_playing, MA_TRUE);
+    fp_data_callback(NULL, samples, NULL, frames);
+    ma_atomic_bool32_set(&fp_playing, MA_FALSE);
     return 0;
 }
 

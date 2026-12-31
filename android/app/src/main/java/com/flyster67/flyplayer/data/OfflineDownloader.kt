@@ -79,6 +79,7 @@ class OfflineDownloadManager(
                                 downloader(stream, part) { http -> attach(http) }
                                 currentCoroutineContext().ensureActive()
                                 FileOutputStream(part, true).use { it.fd.sync() }
+                                currentCoroutineContext().ensureActive()
                                 store.install(playlist.id, key, ext, part)
                             }
                             mutableState.value = mutableState.value.copy(completed = mutableState.value.completed + 1)
@@ -148,6 +149,11 @@ internal fun offlineExtension(stream: ResolvedStream): String {
         .getOrNull()?.takeIf { it in OFFLINE_EXTENSIONS } ?: "m4a"
 }
 
+internal fun completeAudioResponse(status: Int, range: String?, vararg types: String?): Boolean =
+    status == 200 && range == null && types.filterNotNull().none { type ->
+        listOf("mpegurl", "dash+xml", "text/", "json").any { type.contains(it, ignoreCase = true) }
+    }
+
 @OptIn(UnstableApi::class)
 private suspend fun downloadOfflineStream(stream: ResolvedStream, part: File, attach: (HttpURLConnection?) -> Unit) {
     val request = YouTubeRequests(stream).resolveDataSpec(DataSpec.Builder()
@@ -166,9 +172,8 @@ private suspend fun downloadOfflineStream(stream: ResolvedStream, part: File, at
             connection.doOutput = true
             request.httpBody?.let { body -> connection.outputStream.use { it.write(body) } }
         }
-        if (connection.responseCode !in 200..299) throw IOException("HTTP ${connection.responseCode}")
-        if (connection.contentType?.contains("mpegurl", true) == true || stream.mimeType?.contains("mpegurl", true) == true) {
-            throw IOException("Segmented streams cannot be downloaded offline")
+        if (!completeAudioResponse(connection.responseCode, connection.getHeaderField("Content-Range"), connection.contentType, stream.mimeType)) {
+            throw IOException("Expected a complete audio download (HTTP ${connection.responseCode})")
         }
         connection.inputStream.use { input ->
             FileOutputStream(part).use { output ->
